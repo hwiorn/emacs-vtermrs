@@ -84,10 +84,6 @@ impl EventSender {
         let _ = self.sender.send(event);
         
         unsafe {
-            if (*self.signal_pending).swap(true, Ordering::AcqRel) {
-                return;
-            }
-            
             let fd = (*self.channel_fd).load(Ordering::Acquire);
             if fd >= 0 {
                 notify_emacs(fd);

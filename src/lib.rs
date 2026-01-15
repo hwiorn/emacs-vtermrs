@@ -289,8 +289,49 @@ fn get_icrnl(_env: &Env, _term_handle: Value<'_>) -> Result<bool> {
 #[repr(C)]
 struct EmacsEnv28 {
     size: isize,
-    _padding: [*mut c_void; 50],
-    open_channel: Option<unsafe extern "C" fn(*mut c_void, emacs_value) -> RawFd>,
+    private_members: *mut c_void,
+    
+    make_global_ref: *mut c_void,
+    free_global_ref: *mut c_void,
+    non_local_exit_check: *mut c_void,
+    non_local_exit_clear: *mut c_void,
+    non_local_exit_get: *mut c_void,
+    non_local_exit_signal: *mut c_void,
+    non_local_exit_throw: *mut c_void,
+    make_function: *mut c_void,
+    funcall: *mut c_void,
+    intern: *mut c_void,
+    type_of: *mut c_void,
+    is_not_nil: *mut c_void,
+    eq: *mut c_void,
+    extract_integer: *mut c_void,
+    make_integer: *mut c_void,
+    extract_float: *mut c_void,
+    make_float: *mut c_void,
+    copy_string_contents: *mut c_void,
+    make_string: *mut c_void,
+    make_user_ptr: *mut c_void,
+    get_user_ptr: *mut c_void,
+    set_user_ptr: *mut c_void,
+    get_user_finalizer: *mut c_void,
+    set_user_finalizer: *mut c_void,
+    vec_get: *mut c_void,
+    vec_set: *mut c_void,
+    vec_size: *mut c_void,
+    
+    should_quit: *mut c_void,
+    
+    process_input: *mut c_void,
+    extract_time: *mut c_void,
+    make_time: *mut c_void,
+    extract_big_integer: *mut c_void,
+    make_big_integer: *mut c_void,
+    
+    get_function_finalizer: *mut c_void,
+    set_function_finalizer: *mut c_void,
+    open_channel: Option<unsafe extern "C" fn(*mut c_void, emacs_value) -> i32>,
+    make_interactive: *mut c_void,
+    make_unibyte_string: *mut c_void,
 }
 
 #[defun]
@@ -307,28 +348,69 @@ fn set_channel<'a>(env: &'a Env, term_handle: Value<'a>, pipe_process: Value<'a>
 
 fn open_channel_raw(env: &Env, process: Value<'_>) -> Result<RawFd> {
     unsafe {
-        let raw_env = env.raw() as *mut c_void;
-        let env28 = raw_env as *const EmacsEnv28;
+        let raw_env = env.raw();
         
-        let required_size = std::mem::size_of::<EmacsEnv28>() as isize;
-        if (*env28).size < required_size {
-            return Err(emacs::Error::msg("open_channel requires Emacs 28+"));
+        let size_ptr = raw_env as *const isize;
+        let actual_size = *size_ptr;
+        let ptr_size = std::mem::size_of::<*mut c_void>();
+        
+        let open_channel_index = 37;
+        let open_channel_offset = ptr_size * open_channel_index;
+        
+        if (actual_size as usize) <= open_channel_offset {
+            return Err(emacs::Error::msg(format!(
+                "open_channel requires Emacs 28+ (env size: {}, offset: {})",
+                actual_size, open_channel_offset
+            )));
         }
         
-        if let Some(open_channel_fn) = (*env28).open_channel {
-            #[repr(C)]
-            struct RawValue {
-                raw: emacs_value,
-                _env: *const c_void,
+        type OpenChannelFn = unsafe extern "C" fn(*mut c_void, emacs_value) -> i32;
+        let fn_ptr = (raw_env as *const u8).add(open_channel_offset) as *const Option<OpenChannelFn>;
+        
+        if let Some(open_channel_fn) = *fn_ptr {
+            // Value<'e> struct layout: { env: &'e Env, raw: emacs_value } (Rust reordered fields)
+            // raw is at offset 8 (after the env pointer)
+            let value_ptr = &process as *const Value<'_> as *const u8;
+            let process_raw = *((value_ptr.add(8)) as *const emacs_value);
+            
+            // Clear any pending non-local exit before calling
+            let non_local_exit_clear_index = 5;
+            let non_local_exit_clear_offset = ptr_size * non_local_exit_clear_index;
+            type NonLocalExitClearFn = unsafe extern "C" fn(*mut c_void);
+            let clear_fn_ptr = (raw_env as *const u8).add(non_local_exit_clear_offset) as *const Option<NonLocalExitClearFn>;
+            if let Some(clear_fn) = *clear_fn_ptr {
+                clear_fn(raw_env as *mut c_void);
             }
-            let process_raw = std::mem::transmute::<Value<'_>, RawValue>(process).raw;
-            let fd = open_channel_fn(raw_env, process_raw);
+            
+            let fd = open_channel_fn(raw_env as *mut c_void, process_raw);
+            
+            // Check for non-local exit after the call
+            let non_local_exit_check_index = 4;
+            let non_local_exit_check_offset = ptr_size * non_local_exit_check_index;
+            type NonLocalExitCheckFn = unsafe extern "C" fn(*mut c_void) -> i32;
+            let check_fn_ptr = (raw_env as *const u8).add(non_local_exit_check_offset) as *const Option<NonLocalExitCheckFn>;
+            if let Some(check_fn) = *check_fn_ptr {
+                let exit_status = check_fn(raw_env as *mut c_void);
+                if exit_status != 0 {
+                    if let Some(clear_fn) = *clear_fn_ptr {
+                        clear_fn(raw_env as *mut c_void);
+                    }
+                    return Err(emacs::Error::msg(format!(
+                        "open_channel signaled error (exit_status={}, fd={})",
+                        exit_status, fd
+                    )));
+                }
+            }
+            
             if fd < 0 {
-                return Err(emacs::Error::msg("open_channel failed"));
+                return Err(emacs::Error::msg(format!("open_channel returned fd={}", fd)));
             }
             Ok(fd)
         } else {
-            Err(emacs::Error::msg("open_channel not available"))
+            Err(emacs::Error::msg(format!(
+                "open_channel at index {} is null (env_size={}, offset={})",
+                open_channel_index, actual_size, open_channel_offset
+            )))
         }
     }
 }
