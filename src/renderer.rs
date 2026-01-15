@@ -133,6 +133,10 @@ impl BatchRenderer {
             return Ok(());
         }
 
+        if self.alt_screen && damage.is_full_redraw {
+            return self.refresh_screen_text_property(env, backend, height as i32, cols);
+        }
+
         self.delete_overlays_in_region(env, start_row, end_row)?;
 
         let linenr = self.row_to_linenr(start_row);
@@ -142,6 +146,94 @@ impl BatchRenderer {
         self.delete_lines(env, lines_to_delete)?;
 
         self.refresh_lines(env, backend, start_row, end_row, cols)?;
+
+        Ok(())
+    }
+
+    fn refresh_screen_text_property(
+        &self,
+        env: &Env,
+        backend: &dyn VtBackend,
+        rows: i32,
+        cols: u16,
+    ) -> Result<()> {
+        let mut text = String::with_capacity((rows as usize) * (cols as usize + 1));
+        let mut spans: Vec<(usize, usize, Color, Color, CellAttrs)> = Vec::new();
+
+        let mut pos = 0usize;
+        for row in 0..rows {
+            let mut col = 0u16;
+            let mut span_start = pos;
+            let mut last_fg = Color::Default;
+            let mut last_bg = Color::Default;
+            let mut last_attrs = CellAttrs::empty();
+            let mut first_cell = true;
+
+            while col < cols {
+                let cell = backend.get_cell(row, col);
+
+                if !first_cell
+                    && (cell.fg != last_fg || cell.bg != last_bg || cell.attrs != last_attrs)
+                {
+                    if pos > span_start {
+                        spans.push((
+                            span_start,
+                            pos,
+                            last_fg.clone(),
+                            last_bg.clone(),
+                            last_attrs,
+                        ));
+                    }
+                    span_start = pos;
+                }
+
+                last_fg = cell.fg.clone();
+                last_bg = cell.bg.clone();
+                last_attrs = cell.attrs;
+                first_cell = false;
+
+                let ch = if cell.char == '\0' { ' ' } else { cell.char };
+                text.push(ch);
+                pos += ch.len_utf8();
+
+                col += cell.width.max(1) as u16;
+            }
+
+            if pos > span_start {
+                spans.push((
+                    span_start,
+                    pos,
+                    last_fg.clone(),
+                    last_bg.clone(),
+                    last_attrs,
+                ));
+            }
+
+            if row < rows - 1 {
+                text.push('\n');
+                pos += 1;
+            }
+        }
+
+        env.call("erase-buffer", [])?;
+        env.call("insert", [text.as_str().into_lisp(env)?])?;
+
+        for (start, end, fg, bg, attrs) in spans {
+            let face = self.build_face(env, &fg, &bg, &attrs)?;
+            if face.is_not_nil() {
+                let start_pos = (start + 1) as i64;
+                let end_pos = (end + 1) as i64;
+                env.call(
+                    "put-text-property",
+                    [
+                        start_pos.into_lisp(env)?,
+                        end_pos.into_lisp(env)?,
+                        env.intern("face")?,
+                        face,
+                    ],
+                )?;
+            }
+        }
 
         Ok(())
     }

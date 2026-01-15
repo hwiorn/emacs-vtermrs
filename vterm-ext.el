@@ -11,21 +11,19 @@
   "Pipe process for receiving async notifications from Rust module.")
 
 (defun vterm-ext--send-key (key &optional shift meta ctrl accept-proc-output)
-  "Send KEY to libvterm with immediate redraw."
+  "Send KEY to libvterm with coalesced redraw."
   (deactivate-mark)
   (when vterm--term
     (let ((inhibit-read-only t))
       (vterm--update vterm--term key shift meta ctrl)
-      ;; Force immediate redraw instead of relying on timer
-      (vterm--redraw vterm--term))))
+      (vterm-ext--schedule-render))))
 
 (defun vterm-ext--pipe-filter (_proc _output buf)
-  "Filter function for pipe process. Triggers redraw when notified."
+  "Filter function for pipe process. Triggers coalesced redraw when notified."
   (when (buffer-live-p buf)
     (with-current-buffer buf
       (when vterm--term
-        (let ((inhibit-read-only t))
-          (vterm--redraw vterm--term))))))
+        (vterm-ext--schedule-render)))))
 
 (defun vterm-ext--setup-channel ()
   "Set up the pipe channel for async notifications from Rust module."
@@ -87,6 +85,67 @@ BACKEND should be one of: `libvterm', `termwiz', `ghostty'."
   (setq vterm-ext-backend backend)
   (message "vterm backend set to: %s (affects new buffers only)" backend))
 
+;;; ============================================================
+;;; Frame Coalescing - Batch rapid renders into single frame
+;;; ============================================================
+
+(defcustom vterm-ext-frame-rate 60
+  "Maximum frame rate for terminal rendering.
+Higher values give smoother updates but use more CPU.
+Set to 0 to disable frame coalescing (render immediately)."
+  :type 'integer
+  :group 'vterm)
+
+(defvar-local vterm-ext--render-timer nil
+  "Timer for coalesced rendering.")
+
+(defvar-local vterm-ext--render-pending nil
+  "Non-nil when a render is pending.")
+
+(defvar-local vterm-ext--last-render-time 0
+  "Time of last render (float-time).")
+
+(defun vterm-ext--frame-interval ()
+  "Return frame interval in seconds, or nil if coalescing disabled."
+  (when (> vterm-ext-frame-rate 0)
+    (/ 1.0 vterm-ext-frame-rate)))
+
+(defun vterm-ext--do-render ()
+  "Execute pending render."
+  (setq vterm-ext--render-timer nil)
+  (when (and vterm-ext--render-pending
+             vterm--term
+             (buffer-live-p (current-buffer)))
+    (setq vterm-ext--render-pending nil
+          vterm-ext--last-render-time (float-time))
+    (let ((inhibit-read-only t))
+      (vterm--redraw vterm--term))))
+
+(defun vterm-ext--schedule-render ()
+  "Schedule a render, coalescing rapid updates."
+  (setq vterm-ext--render-pending t)
+  (let ((interval (vterm-ext--frame-interval)))
+    (cond
+     ((null interval)
+      (vterm-ext--do-render))
+     (vterm-ext--render-timer
+      nil)
+     (t
+      (let* ((elapsed (- (float-time) vterm-ext--last-render-time))
+             (delay (max 0 (- interval elapsed))))
+        (setq vterm-ext--render-timer
+              (run-at-time delay nil
+                           (lambda ()
+                             (when (buffer-live-p (current-buffer))
+                               (with-current-buffer (current-buffer)
+                                 (vterm-ext--do-render)))))))))))
+
+(defun vterm-ext--cancel-render-timer ()
+  "Cancel pending render timer."
+  (when vterm-ext--render-timer
+    (cancel-timer vterm-ext--render-timer)
+    (setq vterm-ext--render-timer nil)))
+
 (defun vterm-ext--setup-buffer-face ()
   "Set up buffer face to match terminal default colors.
 When `vterm-ext-use-color-white-and-black' is non-nil, uses vterm-color-black
@@ -105,6 +164,7 @@ background and vterm-color-white foreground for traditional terminal appearance.
 
 (add-hook 'vterm-mode-hook #'vterm-ext--mode-hook)
 (add-hook 'kill-buffer-hook #'vterm-ext--cleanup-channel nil t)
+(add-hook 'kill-buffer-hook #'vterm-ext--cancel-render-timer nil t)
 
 (advice-add 'vterm-send-key :override #'vterm-ext--send-key)
 

@@ -61,67 +61,40 @@
 
 ## Fast Rendering Optimization Plan
 
-### Phase 1: Frame Coalescing (Elisp only)
+### ✅ Phase 1: Frame Coalescing (Elisp only)
 **목표**: 빠른 연속 업데이트를 하나로 병합하여 불필요한 redraw 방지
 
-```elisp
-(defvar vterm--render-timer nil)
-(defvar vterm--render-pending nil)
-(defvar vterm--frame-interval 0.016)  ; 60fps max
+**구현 완료**: `vterm-ext.el`에 추가
+- `vterm-ext-frame-rate`: 최대 프레임 레이트 설정 (기본 60fps)
+- `vterm-ext--schedule-render`: 타이머 기반 렌더 스케줄링
+- `vterm-ext--do-render`: 실제 렌더 실행
 
-(defun vterm--schedule-render ()
-  (setq vterm--render-pending t)
-  (unless vterm--render-timer
-    (setq vterm--render-timer
-          (run-at-time vterm--frame-interval nil #'vterm--do-render))))
-```
-
-**상태**: 미구현
+**상태**: ✅ 완료
 **난이도**: 낮음
 **효과**: 높음 (ratatui 같은 고속 TUI에서 CPU 사용량 대폭 감소)
 
 ### Phase 2: Damage-based Diff Rendering
 **목표**: 변경된 셀만 업데이트
 
-```rust
-struct CellCache {
-    cells: Vec<Vec<CachedCell>>,
-    generation: u64,
-}
+**상태**: 연기
+**이유**: 벤치마크 결과 full screen overlay가 116fps로 충분히 빠름. 
+        현재 구조에서 셀 단위 diff는 복잡도 대비 효과가 낮음.
+**난이도**: 높음
+**효과**: 낮음 (현재 성능으로 충분)
 
-struct CachedCell {
-    cell: Cell,
-    dirty: bool,
-}
-```
-
-**상태**: 미구현
-**난이도**: 중간
-**효과**: 중간 (partial update 시나리오에서 효과적)
-
-### Phase 3: Alt Screen Fast Path (Text-Property)
+### ✅ Phase 3: Alt Screen Fast Path (Text-Property)
 **목표**: Alt screen에서 text-property 기반 배치 렌더링
 
-벤치마크 결과 분석:
-- Full screen: Overlay가 2x 빠름 (기존 텍스트 위에 속성만 덮어씌움)
-- Partial/Progress: Text-prop이 4-16x 빠름 (overlay 생성/삭제 오버헤드 없음)
+**구현 완료**: `src/renderer.rs`의 `refresh_screen_text_property()`
+- Alt screen + full redraw 시 자동으로 text-property 방식 사용
+- 전체 화면을 한 번에 문자열로 생성 후 insert
+- span 단위로 face 속성 적용
 
 **전략**: 
 - Normal screen: Overlay 유지 (scrollback과 호환)
 - Alt screen: Text-property 사용 (매 프레임 전체 교체)
 
-```rust
-fn render_alt_screen(&self, env: &Env, backend: &dyn VtBackend) -> Result<()> {
-    let frame = self.build_frame_string(backend);
-    env.call("erase-buffer", [])?;
-    env.call("insert", [frame.text])?;
-    for span in frame.spans {
-        env.call("put-text-property", [span.start, span.end, "face", span.face])?;
-    }
-}
-```
-
-**상태**: 미구현
+**상태**: ✅ 완료
 **난이도**: 중간
 **효과**: 높음 (ratatui, htop 등에서 체감 성능 향상)
 

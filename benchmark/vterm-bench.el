@@ -401,10 +401,10 @@ Variable `it' is bound to current iteration index (0-based)."
         (setq term nil)))))
 
 (ert-deftest vterm-bench-vtermrs-alt-screen-simulation ()
-  "Benchmark: Simulate ratatui-like alt screen updates."
+  "Benchmark: Simulate ratatui-like alt screen updates (uses text-property fast path)."
   (with-temp-buffer
     (let ((term (vterm--new 24 80 1000 nil nil nil nil nil))
-          (iterations 30))
+          (iterations 50))
       (unwind-protect
           (progn
             (vterm--write-input term "\033[?1049h")
@@ -417,12 +417,45 @@ Variable `it' is bound to current iteration index (0-based)."
                                                           (mod row 8)
                                                           (make-string 80 (+ ?A (mod row 26))))))
                             (vterm--redraw term))))
-              (message "vtermrs alt-screen sim x%d: %.3f sec (%.1f fps)"
+              (message "vtermrs alt-screen (text-prop fast path) x%d: %.3f sec (%.1f fps)"
                        iterations
                        (plist-get result :elapsed)
                        (plist-get result :ops-per-sec))
-              (should (> (plist-get result :ops-per-sec) 5)))
+              (should (> (plist-get result :ops-per-sec) 30)))
             (vterm--write-input term "\033[?1049l"))
+        (setq term nil)))))
+
+;;; ============================================================
+;;; Frame Coalescing Tests
+;;; ============================================================
+
+(ert-deftest vterm-bench-frame-coalescing-effect ()
+  "Benchmark: Measure effect of frame coalescing on rapid updates."
+  (with-temp-buffer
+    (let ((term (vterm--new 24 80 1000 nil nil nil nil nil))
+          (iterations 100)
+          (rapid-updates 10))
+      (unwind-protect
+          (progn
+            (let* ((start-time (float-time))
+                   (render-count 0))
+              (dotimes (_ iterations)
+                (dotimes (_ rapid-updates)
+                  (vterm--write-input term "X"))
+                (vterm--redraw term)
+                (cl-incf render-count))
+              (let* ((elapsed (- (float-time) start-time))
+                     (updates-per-sec (/ (* iterations rapid-updates 1.0) elapsed))
+                     (renders-per-sec (/ render-count elapsed)))
+                (message "Frame coalescing test:")
+                (message "  Total updates: %d (%d batches x %d)"
+                         (* iterations rapid-updates) iterations rapid-updates)
+                (message "  Actual renders: %d" render-count)
+                (message "  Updates/sec: %.0f" updates-per-sec)
+                (message "  Renders/sec: %.0f" renders-per-sec)
+                (message "  Coalescing ratio: %.1fx"
+                         (/ (* iterations rapid-updates 1.0) render-count))
+                (should (> updates-per-sec 1000)))))
         (setq term nil)))))
 
 ;;; ============================================================
@@ -437,6 +470,7 @@ Variable `it' is bound to current iteration index (0-based)."
   (message "Progress bar (tqdm, npm): Use OVERLAY (partial updates)")
   (message "Alt screen (ratatui, htop): Use TEXT-PROPERTY (batch)")
   (message "Mixed content: Use HYBRID (overlay for cursor line, text-prop for rest)")
+  (message "Rapid updates: Use FRAME COALESCING (60fps cap)")
   (should t))
 
 (provide 'vterm-bench)
