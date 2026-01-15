@@ -82,13 +82,19 @@ pub struct CursorPos {
     pub col: u16,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Cell {
     pub char: char,
     pub width: u8,
     pub fg: Color,
     pub bg: Color,
     pub attrs: CellAttrs,
+}
+
+impl Default for Color {
+    fn default() -> Self {
+        Color::Default
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,7 +105,7 @@ pub enum Color {
 }
 
 bitflags! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
     pub struct CellAttrs: u8 {
         const BOLD      = 0b00000001;
         const ITALIC    = 0b00000010;
