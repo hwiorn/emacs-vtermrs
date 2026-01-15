@@ -103,6 +103,10 @@ vterm_get_size(), vterm_set_size()
 
 ## 2. 기술 스택 및 의존성
 
+**[POLICY] 동적 라이브러리 의존성 최소화 (Static Linking Preferred)**
+- 배포 편의성과 런타임 안정성을 위해 외부 C 라이브러리는 가능한 한 **정적 링크(Static Linking)**한다.
+- `libvterm` 등 외부 의존성은 `build.rs`에서 `static` 옵션을 사용하여 빌드 결과물에 포함시킨다.
+
 ### 2.1 Rust Emacs Module
 
 **Primary: `emacs` crate (ubolonton/emacs-module-rs)**

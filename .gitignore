@@ -15,4 +15,5 @@ emacs-vtermrs.dylib
 
 # Added
 /vendor
+/reference
 .DS_Store
