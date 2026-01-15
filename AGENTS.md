@@ -1,0 +1,582 @@
+# emacs-vterm(e)rs - Rust 기반 Emacs Terminal Emulator
+
+## 프로젝트 개요
+
+emacs-libvterm의 C 모듈을 Rust로 재작성하고, 멀티스레드 구조와 추상화된 VT 백엔드를 지원하는 고성능 터미널 에뮬레이터.
+
+---
+
+## 1. 현재 C 모듈 분석 및 비효율성 포인트
+
+### 1.1 아키텍처 개요
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                      Emacs (elisp)                          │
+├─────────────────────────────────────────────────────────────┤
+│                   vterm-module.c (C)                        │
+│  ┌─────────────┐  ┌─────────────┐  ┌─────────────────────┐  │
+│  │ Term struct │  │ Scrollback  │  │ Emacs Interface     │  │
+│  │ (state)     │  │ Buffer      │  │ (elisp.c)           │  │
+│  └─────────────┘  └─────────────┘  └─────────────────────┘  │
+├─────────────────────────────────────────────────────────────┤
+│                    libvterm (C library)                     │
+└─────────────────────────────────────────────────────────────┘
+```
+
+### 1.2 주요 비효율성 포인트
+
+#### **[CRITICAL] 버퍼 업데이트 비효율성**
+
+| 위치 | 문제점 | 영향 | 개선 방향 |
+|------|--------|------|-----------|
+| `refresh_lines()` (L296-390) | 셀 단위로 순회하며 매번 `fetch_cell()` 호출 | O(rows × cols) 복잡도, 캐시 미스 빈번 | 행 단위 배치 처리, SIMD 활용 |
+| `render_text()` (L762-819) | 매 텍스트 청크마다 Emacs funcall 호출 | FFI 오버헤드 누적 | 프레임 내 배치 후 일괄 전송 (시간 지연 없음) |
+| `PUSH_BUFFER` 매크로 (L303-311) | 동적 realloc으로 버퍼 확장 | 메모리 단편화, 복사 비용 | 사전 할당 또는 arena allocator |
+
+#### **[HIGH] Scrollback 관리 비효율성**
+
+| 위치 | 문제점 | 영향 | 개선 방향 |
+|------|--------|------|-----------|
+| `term_sb_push()` (L29-109) | `memmove`로 전체 버퍼 시프트 | O(sb_size) 복잡도 | Ring buffer 구조로 변경 |
+| `term_sb_pop()` (L115-155) | 매번 새 LineInfo 배열 malloc/free | GC 압박, 단편화 | Pool allocator 사용 |
+| `term_sb_clear()` (L157-181) | 순차적 free 루프 | 대량 scrollback 시 지연 | Bulk deallocation |
+
+#### **[MEDIUM] Emacs FFI 오버헤드**
+
+| 위치 | 문제점 | 영향 | 개선 방향 |
+|------|--------|------|-----------|
+| `elisp.c` 전체 | 모든 Emacs 호출이 동기적 | UI 블로킹 | 비동기 메시지 큐 |
+| `insert()` 반복 호출 | 작은 문자열 다수 삽입 | funcall 오버헤드 | 배치 삽입 |
+| `put_text_property()` | 프로퍼티마다 개별 호출 | 중복 순회 | 프로퍼티 병합 후 일괄 적용 |
+
+#### **[MEDIUM] 메모리 관리 문제**
+
+| 위치 | 문제점 | 영향 | 개선 방향 |
+|------|--------|------|-----------|
+| `LineInfo` 할당 | 개별 malloc/free | 단편화 | Object pool |
+| `ScrollbackLine` | 가변 크기 구조체 | 캐시 비효율 | 고정 크기 + 별도 데이터 |
+| `concat()` (L692-709) | 매번 새 버퍼 할당 | 임시 할당 과다 | StringBuilder 패턴 |
+
+#### **[LOW] 단일 스레드 병목**
+
+| 위치 | 문제점 | 영향 | 개선 방향 |
+|------|--------|------|-----------|
+| `Fvterm_write_input()` | PTY I/O가 메인 스레드에서 실행 | 대량 출력 시 블로킹 | 별도 I/O 스레드 |
+| `term_redraw()` | 렌더링이 동기적 | 프레임 드롭 | 더블 버퍼링 + 비동기 렌더 |
+
+### 1.3 libvterm 인터페이스 분석
+
+**사용 중인 API (추상화 필요):**
+
+```c
+// Terminal lifecycle
+vterm_new(), vterm_free(), vterm_set_utf8()
+
+// Screen management  
+vterm_obtain_screen(), vterm_screen_reset()
+vterm_screen_set_callbacks(), vterm_screen_flush_damage()
+vterm_screen_get_cell(), vterm_screen_is_eol()
+
+// State management
+vterm_obtain_state(), vterm_state_get_default_colors()
+vterm_state_get_cursorpos(), vterm_state_get_palette_color()
+
+// I/O
+vterm_input_write(), vterm_output_read()
+vterm_output_get_buffer_current()
+
+// Keyboard
+vterm_keyboard_key(), vterm_keyboard_unichar()
+vterm_keyboard_start_paste(), vterm_keyboard_end_paste()
+
+// Size
+vterm_get_size(), vterm_set_size()
+```
+
+**콜백 구조:**
+- `VTermScreenCallbacks`: damage, moverect, movecursor, settermprop, resize, sb_pushline, sb_popline, sb_clear
+- `VTermStateFallbacks`: osc, csi, control, dcs
+- `VTermSelectionCallbacks`: set, query
+
+---
+
+## 2. 기술 스택 및 의존성
+
+### 2.1 Rust Emacs Module
+
+**Primary: `emacs` crate (ubolonton/emacs-module-rs)**
+- GitHub: https://github.com/ubolonton/emacs-module-rs
+- Crates.io: https://crates.io/crates/emacs
+- 버전: 0.19.0
+- 특징:
+  - `#[defun]` 매크로로 Emacs 함수 정의
+  - `emacs::Value` 타입으로 안전한 값 처리
+  - `emacs::Env`로 환경 접근
+  - GPL 호환성 선언 매크로 제공
+
+```rust
+use emacs::{defun, Env, Result, Value};
+
+emacs::plugin_is_GPL_compatible!();
+
+#[emacs::module(name = "vterm-module")]
+fn init(_: &Env) -> Result<()> { Ok(()) }
+
+#[defun]
+fn vterm_new(env: &Env, rows: i64, cols: i64) -> Result<Value<'_>> {
+    // ...
+}
+```
+
+### 2.2 VT Backend 및 PTY 전략
+
+**핵심 전략: PTY와 VT의 분리**
+- **PTY Layer**: `portable-pty` 크레이트로 통일 (Cross-platform, WezTerm 기반)
+- **VT Layer**: `VtBackend` 트레이트를 통해 다양한 파서/상태 관리 라이브러리 교체 가능
+
+#### 1. PTY Layer (Standard)
+- **Crate**: `portable-pty`
+- **역할**: 프로세스 실행, Master/Slave PTY 관리, I/O 스트림 제공
+- **이유**: Windows/macOS/Linux 완벽 지원, 비동기 I/O(`async-io` feature) 지원
+
+#### 2. VT Backend Options
+
+| 백엔드 | 기반 라이브러리 | 특징 | 개발 전략 | 참고 소스 |
+|--------|----------------|------|-----------|-----------|
+| **Termwiz** (Primary) | `termwiz` | Rust Native, Surface Diff | `Surface` 구조체 활용. 현재 기본 백엔드로 사용 중. | `wezterm/termwiz` |
+| **Libvterm** (Secondary) | `libvterm` (C) | 기존 호환성 | `build.rs`에서 소스 빌드 시도하나 Perl 스크립트 문제로 보류 중. | `emacs-libvterm` |
+| **Ghostty** (Target) | `ghostty` crate | Zig 기반, 최신 기능 | `ghostty` crate 사용 (Zig 컴파일러 필요). | `ghostty` crate docs |
+
+### 2.3 병렬 처리
+
+### 2.3 병렬 처리
+
+**Rayon** (데이터 병렬 처리)
+```rust
+use rayon::prelude::*;
+
+// 행 단위 병렬 렌더링
+rows.par_iter()
+    .map(|row| render_row(row))
+    .collect()
+```
+
+**Tokio/async-std** (I/O 비동기 처리)
+```rust
+// PTY I/O를 별도 태스크로
+tokio::spawn(async move {
+    loop {
+        let data = pty.read().await?;
+        tx.send(data).await?;
+    }
+});
+```
+
+---
+
+## 3. 아키텍처 설계
+
+### 3.1 전체 구조
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                        Emacs (elisp)                            │
+├─────────────────────────────────────────────────────────────────┤
+│                    vterm-module (Rust)                          │
+│  ┌──────────────────────────────────────────────────────────┐   │
+│  │                   Emacs Interface Layer                   │   │
+│  │  (emacs crate, #[defun] functions, Value conversion)      │   │
+│  └──────────────────────────────────────────────────────────┘   │
+│  ┌──────────────────────────────────────────────────────────┐   │
+│  │                    Core Terminal Layer                    │   │
+│  │  ┌─────────────┐  ┌─────────────┐  ┌─────────────────┐   │   │
+│  │  │TermState    │  │ Scrollback  │  │ Renderer        │   │   │
+│  │  │(thread-safe)│  │ (ring buf)  │  │ (double buffer) │   │   │
+│  │  └─────────────┘  └─────────────┘  └─────────────────┘   │   │
+│  └──────────────────────────────────────────────────────────┘   │
+│  ┌──────────────────────────────────────────────────────────┐   │
+│  │                   VT Backend Trait                        │   │
+│  │  ┌─────────────────┐  ┌─────────────────────────────┐    │   │
+│  │  │ LibvtermBackend │  │ GhosttyBackend              │    │   │
+│  │  │ (libvterm-rs)   │  │ (ghostty crate)             │    │   │
+│  │  └─────────────────┘  └─────────────────────────────┘    │   │
+│  │  ┌──────────────────────────────────────────────────┐    │   │
+│  │  │ TermwizBackend (termwiz crate)                   │    │   │
+│  │  └──────────────────────────────────────────────────┘    │   │
+│  └──────────────────────────────────────────────────────────┘   │
+│  ┌──────────────────────────────────────────────────────────┐   │
+│  │                    I/O Layer (async)                      │   │
+│  │  ┌─────────────┐  ┌─────────────┐  ┌─────────────────┐   │   │
+│  │  │ PTY Reader  │  │ PTY Writer  │  │ Event Queue     │   │   │
+│  │  │ (tokio)     │  │ (tokio)     │  │ (crossbeam)     │   │   │
+│  │  └─────────────┘  └─────────────┘  └─────────────────┘   │   │
+│  └──────────────────────────────────────────────────────────┘   │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+### 3.2 VT vs PTY 개념 정리
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                      Shell (bash, zsh)                       │
+└─────────────────────────────────────────────────────────────┘
+                              ↕ (stdin/stdout)
+┌─────────────────────────────────────────────────────────────┐
+│                    PTY (Pseudo-Terminal)                     │
+│   - 프로세스 간 I/O 파이프 (master/slave 쌍)                  │
+│   - 바이트 스트림 전달만 담당                                 │
+│   - 예: portable-pty crate                                   │
+└─────────────────────────────────────────────────────────────┘
+                              ↕ (raw bytes: "\x1b[32mtext\x1b[0m")
+┌─────────────────────────────────────────────────────────────┐
+│                 VT Parser (Virtual Terminal)                 │
+│   - 이스케이프 시퀀스 해석                                    │
+│   - "\x1b[32m" → "초록색으로 변경"                            │
+│   - 화면 상태(Cell grid) 관리                                 │
+│   - 예: libvterm, termwiz, alacritty_terminal                │
+└─────────────────────────────────────────────────────────────┘
+                              ↕ (cells, colors, attrs)
+┌─────────────────────────────────────────────────────────────┐
+│                         Renderer                             │
+│   - VT 상태 → Emacs 버퍼 텍스트 + face 변환                  │
+└─────────────────────────────────────────────────────────────┘
+```
+
+| 구분 | PTY | VT |
+|------|-----|-----|
+| 역할 | I/O 파이프 | 이스케이프 시퀀스 파서 + 상태 관리 |
+| 입력 | 바이트 스트림 | 바이트 스트림 |
+| 출력 | 바이트 스트림 | Cell 그리드 (문자 + 색상 + 속성) |
+| Crate 예시 | `portable-pty` | `libvterm`, `termwiz`, `alacritty_terminal` |
+
+### 3.3 스크롤백 전략: 하이브리드 접근
+
+스크롤백은 **Emacs 버퍼** 또는 **VT 백엔드** 중 선택 가능:
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                    Scrollback 모드 선택                      │
+├─────────────────────────────┬───────────────────────────────┤
+│   Mode A: Emacs 버퍼        │   Mode B: VT 백엔드 내장       │
+│   (현재 vterm 방식)         │   (새로운 옵션)                │
+├─────────────────────────────┼───────────────────────────────┤
+│ • 스크롤: Emacs 네이티브    │ • 스크롤: 별도 명령 필요       │
+│ • 검색: isearch 사용 가능   │ • 검색: 백엔드 API 사용        │
+│ • 메모리: Emacs GC 관리     │ • 메모리: Rust 관리 (효율적)   │
+│ • 복사: 일반 텍스트         │ • 복사: 원본 속성 보존         │
+│ • 대용량: 느려질 수 있음    │ • 대용량: 일정한 성능          │
+└─────────────────────────────┴───────────────────────────────┘
+```
+
+#### 스크롤백 모드 구현
+
+```rust
+pub enum ScrollbackMode {
+    /// Emacs 버퍼가 스크롤백 관리 (기존 방식, 기본값)
+    EmacsBuffer,
+    /// VT 백엔드가 스크롤백 관리
+    Backend { max_lines: usize },
+    /// 둘 다 사용 (백엔드 primary, Emacs에 동기화)
+    Hybrid { max_lines: usize },
+}
+```
+
+#### Emacs 사용자 설정
+
+```elisp
+;; 사용자 설정
+(setq vterm-scrollback-mode 'emacs)   ; 기존 방식 (기본값)
+(setq vterm-scrollback-mode 'backend) ; 백엔드 내장 (대용량 로그용)
+(setq vterm-scrollback-mode 'hybrid)  ; 하이브리드
+
+;; 백엔드 스크롤백 사용 시 추가 명령
+(vterm-scrollback-search "pattern")   ; 백엔드 내 검색
+(vterm-scrollback-get-line 100)       ; 특정 라인 가져오기
+```
+
+#### 각 모드 비교
+
+| 기능 | Emacs 버퍼 | Backend | Hybrid |
+|------|------------|---------|--------|
+| Emacs 검색 (C-s) | ✅ | ❌ | ✅ |
+| 대용량 성능 | ❌ 느림 | ✅ 빠름 | ✅ 빠름 |
+| 메모리 효율 | ❌ | ✅ | ⚠️ 중복 |
+| 구현 복잡도 | 낮음 | 중간 | 높음 |
+| 기존 호환성 | ✅ | ❌ | ✅ |
+
+### 3.4 VT Backend Trait 설계
+
+`VtBackend`는 PTY I/O를 직접 다루지 않고, **입력된 바이트를 해석하여 화면 상태를 갱신**하는 역할에 집중합니다.
+
+```rust
+pub trait VtBackend: Send + Sync {
+    // Lifecycle
+    fn new(rows: u16, cols: u16) -> Result<Self> where Self: Sized;
+    fn resize(&mut self, rows: u16, cols: u16) -> Result<()>;
+    
+    // Core Logic: PTY -> VT (Parsing)
+    // PTY에서 읽은 바이트를 VT 파서에 주입
+    fn process_input(&mut self, data: &[u8]) -> Result<()>;
+
+    // Core Logic: VT -> PTY (Encoding)
+    // 사용자 키 입력을 터미널 시퀀스로 변환 (예: Enter -> \r)
+    fn encode_key(&self, key: Key, mods: Modifiers) -> Vec<u8>;
+    
+    // Screen Access (Rendering)
+    fn get_cell(&self, row: i32, col: i32) -> Cell;
+    fn get_cursor(&self) -> CursorPos;
+    fn is_eol(&self, row: i32, col: i32) -> bool;
+    
+    // State
+    fn get_title(&self) -> Option<&str>;
+    fn get_directory(&self) -> Option<&str>;
+    
+    // Damage Tracking (For Batch Rendering)
+    // 변경된 영역만 Emacs에 전송하기 위함
+    fn get_damage(&mut self) -> DamageRegion;
+    fn clear_damage(&mut self);
+    
+    // Scrollback Integration
+    fn set_scroll_callback(&mut self, cb: Option<Box<dyn Fn(ScrollbackLine) + Send>>);
+    
+    // Optional: Backend-specific features
+    fn scrollback_supported(&self) -> bool { false }
+    fn scrollback_search(&self, pattern: &str) -> Vec<ScrollbackMatch> { vec![] }
+}
+```
+
+pub struct Cell {
+    pub chars: [char; 6],
+    pub width: u8,
+    pub fg: Color,
+    pub bg: Color,
+    pub attrs: CellAttrs,
+}
+
+pub struct CellAttrs {
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
+    pub reverse: bool,
+    pub blink: bool,
+}
+
+pub struct ScrollbackLine {
+    pub cells: Vec<Cell>,
+    pub wrapped: bool,
+}
+
+pub struct ScrollbackMatch {
+    pub line_index: usize,
+    pub col_start: usize,
+    pub col_end: usize,
+}
+```
+
+### 3.5 개선된 버퍼 업데이트 구조
+
+```rust
+// 기존: 셀 단위 순회 + 즉시 Emacs 호출
+// 개선: 행 단위 배치 + 버퍼링 후 일괄 전송
+
+pub struct RenderBuffer {
+    text: String,
+    properties: Vec<TextProperty>,
+    capacity: usize,
+}
+
+impl RenderBuffer {
+    pub fn render_row(&mut self, backend: &dyn VtBackend, row: i32, cols: i32) {
+        let mut col = 0;
+        let mut current_attrs = CellAttrs::default();
+        let mut span_start = 0;
+        
+        while col < cols {
+            let cell = backend.get_cell(row, col);
+            
+            if cell.attrs != current_attrs && !self.text[span_start..].is_empty() {
+                // 속성 변경 시 이전 span 저장
+                self.properties.push(TextProperty {
+                    start: span_start,
+                    end: self.text.len(),
+                    attrs: current_attrs.clone(),
+                });
+                span_start = self.text.len();
+                current_attrs = cell.attrs.clone();
+            }
+            
+            // UTF-8 문자 추가
+            for &c in &cell.chars {
+                if c == '\0' { break; }
+                self.text.push(c);
+            }
+            
+            col += cell.width as i32;
+        }
+    }
+    
+    pub fn flush_to_emacs(&self, env: &Env) -> Result<()> {
+        // 한 번의 funcall로 전체 텍스트 삽입
+        let text = env.make_string(&self.text)?;
+        
+        // 프로퍼티 일괄 적용
+        for prop in &self.properties {
+            // batch property application
+        }
+        
+        env.call("vterm--insert-batch", [text, properties])?;
+        Ok(())
+    }
+}
+```
+
+### 3.6 Ring Buffer Scrollback
+
+```rust
+pub struct RingScrollback<const N: usize> {
+    buffer: Box<[Option<ScrollbackLine>; N]>,
+    head: usize,
+    tail: usize,
+    len: usize,
+}
+
+impl<const N: usize> RingScrollback<N> {
+    pub fn push(&mut self, line: ScrollbackLine) {
+        // O(1) 삽입, memmove 불필요
+        self.buffer[self.head] = Some(line);
+        self.head = (self.head + 1) % N;
+        if self.len < N {
+            self.len += 1;
+        } else {
+            self.tail = (self.tail + 1) % N;
+        }
+    }
+    
+    pub fn pop(&mut self) -> Option<ScrollbackLine> {
+        // O(1) 제거
+        if self.len == 0 { return None; }
+        self.head = (self.head + N - 1) % N;
+        self.len -= 1;
+        self.buffer[self.head].take()
+    }
+}
+```
+
+---
+
+## 4. 구현 계획
+
+### Phase 1: 기반 구축 (2-3주)
+
+| Task | 설명 | 우선순위 |
+|------|------|----------|
+| 1.1 | Rust 프로젝트 구조 설정 (Cargo.toml, build.rs) | P0 |
+| 1.2 | emacs crate 통합 및 기본 모듈 로딩 테스트 | P0 |
+| 1.3 | VtBackend trait 정의 | P0 |
+| 1.4 | LibvtermBackend 구현 (libvterm-rs 래핑) | P0 |
+| 1.5 | 기본 Term 구조체 및 상태 관리 | P0 |
+
+### Phase 2: 핵심 기능 (3-4주)
+
+| Task | 설명 | 우선순위 |
+|------|------|----------|
+| 2.1 | Emacs 인터페이스 함수 구현 (vterm--new, vterm--update 등) | P0 |
+| 2.2 | Ring buffer scrollback 구현 | P1 |
+| 2.3 | 배치 렌더링 시스템 구현 | P1 |
+| 2.4 | PTY I/O 비동기화 (tokio) | P1 |
+| 2.5 | 기존 vterm.el과 호환성 테스트 | P0 |
+
+### Phase 3: 성능 최적화 (2-3주)
+
+| Task | 설명 | 우선순위 |
+|------|------|----------|
+| 3.1 | 더블 버퍼링 렌더러 구현 | P1 |
+| 3.2 | 행 단위 병렬 렌더링 (Rayon) | P2 |
+| 3.3 | Object pool allocator 적용 | P2 |
+| 3.4 | 벤치마크 및 프로파일링 | P1 |
+
+### Phase 4: Ghostty 백엔드 (3-4주)
+
+| Task | 설명 | 우선순위 |
+|------|------|----------|
+| 4.1 | `ghostty` crate 통합 및 Zig 빌드 설정 | P1 |
+| 4.2 | GhosttyBackend 구현 | P1 |
+| 4.3 | 백엔드 런타임 선택 기능 | P2 |
+| 4.4 | Ghostty 고유 기능 지원 (이미지, 하이퍼링크 등) | P2 |
+
+### Phase 5: 안정화 및 배포 (2주)
+
+| Task | 설명 | 우선순위 |
+|------|------|----------|
+| 5.1 | 에러 처리 강화 | P0 |
+| 5.2 | 문서화 | P1 |
+| 5.3 | CI/CD 설정 | P1 |
+| 5.4 | MELPA 패키징 | P2 |
+
+---
+
+## 5. 파일 구조
+
+```
+emacs-vtermrs/
+├── Cargo.toml
+├── build.rs
+├── src/
+│   ├── lib.rs                 # 모듈 진입점
+│   ├── emacs_interface.rs     # Emacs 함수 정의 (#[defun])
+│   ├── term.rs                # Term 구조체 및 상태 관리
+│   ├── scrollback.rs          # Ring buffer scrollback
+│   ├── renderer.rs            # 배치 렌더링 시스템
+│   ├── backend/
+│   │   ├── mod.rs             # VtBackend trait
+│   │   ├── libvterm.rs        # libvterm 백엔드
+│   │   └── ghostty.rs         # ghostty 백엔드
+│   ├── io/
+│   │   ├── mod.rs
+│   │   ├── pty.rs             # PTY 관리
+│   │   └── async_io.rs        # 비동기 I/O
+│   └── utils/
+│       ├── mod.rs
+│       ├── utf8.rs            # UTF-8 유틸리티
+│       └── color.rs           # 색상 변환
+├── vterm.el                   # Emacs Lisp 인터페이스 (기존 호환)
+└── tests/
+    ├── integration_tests.rs
+    └── benchmark.rs
+```
+
+---
+
+## 6. 성능 목표
+
+| 메트릭 | 현재 (C) | 목표 (Rust) | 개선율 |
+|--------|----------|-------------|--------|
+| 대량 출력 처리 (cat large_file) | ~50MB/s | ~200MB/s | 4x |
+| 스크롤백 push/pop | O(n) | O(1) | n배 |
+| 메모리 사용량 (10k scrollback) | ~40MB | ~25MB | 40% 감소 |
+| 렌더링 지연 | ~16ms | ~4ms | 4x |
+| Emacs funcall 횟수/프레임 | ~100+ | ~10 | 10x 감소 |
+
+---
+
+## 7. 리스크 및 대응
+
+| 리스크 | 영향 | 대응 |
+|--------|------|------|
+| libghostty-vt 미공개 | Phase 4 지연 | libvterm 백엔드 우선 완성, vte crate 대안 |
+| emacs crate 버그 | 개발 지연 | 직접 패치 또는 raw FFI 폴백 |
+| Emacs 버전 호환성 | 사용자 제한 | Emacs 27+ 타겟, 조건부 컴파일 |
+| 성능 목표 미달 | 가치 감소 | 점진적 최적화, 프로파일링 기반 개선 |
+
+---
+
+## 8. 참고 자료
+
+- [emacs-module-rs](https://github.com/ubolonton/emacs-module-rs)
+- [libvterm-rs](https://github.com/ajh/libvterm-rs)
+- [vte crate](https://crates.io/crates/vte)
+- [libghostty-vt announcement](https://mitchellh.com/writing/libghostty-is-coming)
+- [Emacs Dynamic Modules](https://www.gnu.org/software/emacs/manual/html_node/elisp/Dynamic-Modules.html)
+- [Original emacs-libvterm](https://github.com/akermu/emacs-libvterm)

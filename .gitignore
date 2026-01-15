@@ -1,0 +1,18 @@
+/build
+/vterm-module.so
+*.elc
+Cargo.lock
+
+/target
+*.so
+*.dylib
+*.a
+*~
+~*
+*.bak
+emacs-vtermrs.so
+emacs-vtermrs.dylib
+
+# Added
+/vendor
+.DS_Store

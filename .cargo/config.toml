@@ -1,0 +1,12 @@
+# Configuration for faster local builds using Cranelift
+# Requirement: 
+# 1. Nightly toolchain: rustup toolchain install nightly
+# 2. Cranelift component: rustup component add rustc-codegen-cranelift-preview --toolchain nightly
+
+[alias]
+# Usage: cargo +nightly b-fast
+b-fast = ["build", "-Z", "codegen-backend=cranelift"]
+# Usage: cargo +nightly r-fast
+r-fast = ["run", "-Z", "codegen-backend=cranelift"]
+# Usage: cargo +nightly c-fast
+c-fast = ["check", "-Z", "codegen-backend=cranelift"]

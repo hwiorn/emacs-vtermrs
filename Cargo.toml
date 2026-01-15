@@ -1,0 +1,61 @@
+[package]
+name = "emacs-vtermrs"
+version = "0.1.0"
+edition = "2024"
+authors = ["Tim Lee <hwiorn@gmail.com>"]
+description = "Emacs Vterm(e)rs: High-performance terminal emulator module for Emacs in Rust"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# Emacs Module Interface
+emacs = "0.19.0"
+
+# PTY Management
+portable-pty = "0.8"
+
+# Parallel Processing
+rayon = "1.8"
+
+# Async Runtime (for I/O)
+tokio = { version = "1.35", features = ["full"] }
+
+# Error Handling
+anyhow = "1.0"
+thiserror = "1.0"
+
+# Serialization
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# Utilities
+lazy_static = "1.4"
+parking_lot = "0.12" # Better Mutex
+bitflags = "2.4"
+
+# Backend Options (Optional features)
+termwiz = { version = "0.22", optional = true }
+# libvterm is built from source (vendor/libvterm) or linked from system
+# ghostty = { git = "https://github.com/ghostty-org/ghostty", optional = true }
+
+[features]
+default = ["backend-libvterm"]
+backend-libvterm = []
+backend-ghostty = []
+backend-termwiz = ["dep:termwiz"]
+
+[build-dependencies]
+cc = "1.0"
+
+[profile.dev]
+opt-level = 0
+debug = 0 # Speed up linking by reducing debug info
+strip = "debuginfo"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+# panic = "abort" # Do NOT use abort; we want emacs-module-rs to catch panics
