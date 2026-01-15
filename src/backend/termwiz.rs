@@ -72,7 +72,7 @@ impl VtBackend for TermwizBackend {
         None
     }
 
-    fn get_damage(&mut self) -> DamageRegion {
+    fn get_damage(&self) -> DamageRegion {
         DamageRegion::default()
     }
 

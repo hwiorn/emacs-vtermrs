@@ -74,60 +74,69 @@ impl ScrollbackLine {
 
 #[cfg(feature = "backend-libvterm")]
 fn convert_vterm_color(c: &crate::backend::vterm_ffi::VTermColor) -> Color {
-    const VTERM_COLOR_DEFAULT_FG: u8 = 1;
-    const VTERM_COLOR_DEFAULT_BG: u8 = 2;
-    const VTERM_COLOR_INDEXED: u8 = 4;
-    const VTERM_COLOR_RGB: u8 = 8;
+    const VTERM_COLOR_TYPE_MASK: u8 = 0x01;
+    const VTERM_COLOR_RGB: u8 = 0x00;
+    const VTERM_COLOR_INDEXED: u8 = 0x01;
+    const VTERM_COLOR_DEFAULT_FG: u8 = 0x02;
+    const VTERM_COLOR_DEFAULT_BG: u8 = 0x04;
     
-    if (c.type_ & VTERM_COLOR_DEFAULT_FG) != 0 || (c.type_ & VTERM_COLOR_DEFAULT_BG) != 0 {
-        return Color::Default;
+    unsafe {
+        let type_ = c.type_;
+        
+        if (type_ & VTERM_COLOR_DEFAULT_FG) != 0 || (type_ & VTERM_COLOR_DEFAULT_BG) != 0 {
+            return Color::Default;
+        }
+        
+        let color_type = type_ & VTERM_COLOR_TYPE_MASK;
+        if color_type == VTERM_COLOR_INDEXED {
+            return Color::Indexed(c.indexed.idx);
+        }
+        if color_type == VTERM_COLOR_RGB {
+            let rgb = c.rgb;
+            return Color::Rgb(rgb.red, rgb.green, rgb.blue);
+        }
+        
+        Color::Default
     }
-    if (c.type_ & VTERM_COLOR_RGB) != 0 {
-        return Color::Rgb(c.red, c.green, c.blue);
-    }
-    if (c.type_ & VTERM_COLOR_INDEXED) != 0 {
-        return Color::Indexed(c.index);
-    }
-    Color::Default
 }
 
 #[cfg(feature = "backend-libvterm")]
 fn convert_vterm_attrs(a: &crate::backend::vterm_ffi::VTermScreenCellAttrs) -> CellAttrs {
     let mut attrs = CellAttrs::empty();
-    if a.bold != 0 { attrs |= CellAttrs::BOLD; }
-    if a.italic != 0 { attrs |= CellAttrs::ITALIC; }
-    if a.underline != 0 { attrs |= CellAttrs::UNDERLINE; }
-    if a.blink != 0 { attrs |= CellAttrs::BLINK; }
-    if a.reverse != 0 { attrs |= CellAttrs::REVERSE; }
-    if a.strike != 0 { attrs |= CellAttrs::STRIKE; }
+    if a.bold() { attrs |= CellAttrs::BOLD; }
+    if a.italic() { attrs |= CellAttrs::ITALIC; }
+    if a.underline() != 0 { attrs |= CellAttrs::UNDERLINE; }
+    if a.blink() { attrs |= CellAttrs::BLINK; }
+    if a.reverse() { attrs |= CellAttrs::REVERSE; }
+    if a.strike() { attrs |= CellAttrs::STRIKE; }
     attrs
 }
 
 #[cfg(feature = "backend-libvterm")]
 fn color_to_vterm(c: &Color) -> crate::backend::vterm_ffi::VTermColor {
-    use crate::backend::vterm_ffi::VTermColor;
+    use crate::backend::vterm_ffi::{VTermColor, VTermColorRgb, VTermColorIndexed};
     match c {
-        Color::Default => VTermColor { type_: 1, red: 0, green: 0, blue: 0, index: 0 },
-        Color::Indexed(i) => VTermColor { type_: 4, red: 0, green: 0, blue: 0, index: *i },
-        Color::Rgb(r, g, b) => VTermColor { type_: 8, red: *r, green: *g, blue: *b, index: 0 },
+        Color::Default => VTermColor { type_: 0x02 },
+        Color::Indexed(i) => VTermColor { 
+            indexed: VTermColorIndexed { type_: 0x01, idx: *i } 
+        },
+        Color::Rgb(r, g, b) => VTermColor { 
+            rgb: VTermColorRgb { type_: 0x00, red: *r, green: *g, blue: *b } 
+        },
     }
 }
 
 #[cfg(feature = "backend-libvterm")]
 fn attrs_to_vterm(a: &CellAttrs) -> crate::backend::vterm_ffi::VTermScreenCellAttrs {
     use crate::backend::vterm_ffi::VTermScreenCellAttrs;
-    VTermScreenCellAttrs {
-        bold: if a.contains(CellAttrs::BOLD) { 1 } else { 0 },
-        underline: if a.contains(CellAttrs::UNDERLINE) { 1 } else { 0 },
-        italic: if a.contains(CellAttrs::ITALIC) { 1 } else { 0 },
-        blink: if a.contains(CellAttrs::BLINK) { 1 } else { 0 },
-        reverse: if a.contains(CellAttrs::REVERSE) { 1 } else { 0 },
-        conceal: 0,
-        strike: if a.contains(CellAttrs::STRIKE) { 1 } else { 0 },
-        font: 0,
-        dwl: 0,
-        dhl: 0,
-    }
+    let mut bits: u32 = 0;
+    if a.contains(CellAttrs::BOLD) { bits |= 1 << 0; }
+    if a.contains(CellAttrs::UNDERLINE) { bits |= 1 << 1; }
+    if a.contains(CellAttrs::ITALIC) { bits |= 1 << 3; }
+    if a.contains(CellAttrs::BLINK) { bits |= 1 << 4; }
+    if a.contains(CellAttrs::REVERSE) { bits |= 1 << 5; }
+    if a.contains(CellAttrs::STRIKE) { bits |= 1 << 7; }
+    VTermScreenCellAttrs::from_bits(bits)
 }
 
 pub struct RingScrollback {

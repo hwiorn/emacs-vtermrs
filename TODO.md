@@ -1,36 +1,24 @@
 # TODO
 
+## Completed
+
+### ✅ Rayon 병렬 렌더링 Thread-Safety
+**해결됨**: `snapshot_screen()` 및 `snapshot_damage()` 메서드를 `VtBackend` trait에 추가.
+- 단일 스레드에서 모든 cell을 `ScreenSnapshot`으로 수집
+- `ScreenSnapshot`은 `Send + Sync`이므로 Rayon에서 안전하게 병렬 처리 가능
+- `BatchRenderer`가 snapshot 기반으로 동작하도록 업데이트됨
+
+### ✅ settermprop callback 구현
+**해결됨**: `settermprop_callback` 구현 완료.
+- `VTERM_PROP_TITLE`: 타이틀 변경 이벤트 (`TermEvent::TitleChanged`)
+- `VTERM_PROP_CURSORVISIBLE`: 커서 가시성 변경 (`TermEvent::CursorVisibilityChanged`)
+- `VTERM_PROP_ALTSCREEN`: 대체 화면 전환 (`TermEvent::AltScreenChanged`)
+- `VTERM_PROP_REVERSE`: 역상 비디오 모드 (`TermEvent::ReverseVideoChanged`)
+
+### ✅ bell callback 구현
+**해결됨**: `bell_callback` 구현 완료. `TermEvent::Bell` 이벤트 발생.
+
 ## High Priority
-
-### Rayon 병렬 렌더링 Thread-Safety
-libvterm은 thread-safe하지 않아서 Rayon 병렬 렌더링 시 race condition 발생 가능.
-
-**현재 문제:**
-```rust
-// 여러 스레드에서 동시에 호출 - 위험!
-rows.par_iter().map(|row| backend.get_cell(row, col))
-```
-
-**해결 방안:**
-1. 스냅샷 방식 - 단일 스레드에서 모든 cell을 먼저 수집 후 병렬 처리
-```rust
-// 단일 스레드에서 cell 수집
-let cells: Vec<Vec<Cell>> = (0..rows)
-    .map(|row| (0..cols).map(|col| backend.get_cell(row, col)).collect())
-    .collect();
-
-// 이제 병렬 처리 가능
-let rendered: Vec<String> = cells.par_iter()
-    .map(|row_cells| render_row(row_cells))
-    .collect();
-```
-
-2. VtBackend trait에 `snapshot_screen()` 메서드 추가
-```rust
-pub trait VtBackend: Send + Sync {
-    fn snapshot_screen(&self) -> ScreenSnapshot;
-}
-```
 
 ### Emacs 27 Fallback
 `open_channel`은 Emacs 28+에서만 사용 가능. Emacs 27 지원을 위해 timer polling fallback 필요.
@@ -45,12 +33,6 @@ pub trait VtBackend: Send + Sync {
 ```
 
 ## Medium Priority
-
-### settermprop callback 구현
-현재 `settermprop` callback이 None으로 설정되어 있음. 터미널 속성 변경 (title, icon 등) 처리 필요.
-
-### bell callback 구현
-벨 소리 이벤트 처리 (`TermEvent::Bell` 사용).
 
 ### resize callback 구현
 터미널 크기 변경 시 콜백 처리.
@@ -79,6 +61,7 @@ pub trait VtBackend: Send + Sync {
 | EventChannel | ✅ | crossbeam-channel + AtomicBool |
 | RingScrollback | ✅ | RwLock으로 보호 |
 | libvterm FFI | ❌ | 단일 스레드에서만 호출 |
+| ScreenSnapshot | ✅ | 불변 데이터, Rayon 병렬 처리 가능 |
 | termwiz Surface | ✅ | Rust native |
 
 ### Emacs API 버전 요구사항

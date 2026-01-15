@@ -1,4 +1,4 @@
-use emacs::{defun, Env, Result, Value};
+use emacs::{defun, Env, Result, Value, IntoLisp};
 use emacs::raw::emacs_value;
 use emacs::func::Manage;
 use std::sync::Arc;
@@ -65,14 +65,42 @@ fn init(env: &Env) -> Result<()> {
                     let mut backend = term.backend.write();
                     process_key(&mut *backend, &key_str, modifiers);
                 }
-                
-                if let Err(e) = term.flush_backend_output() {
-                    eprintln!("vterm: failed to flush output: {}", e);
-                }
             }
         }
         
-        unsafe { (env_ref.intern.unwrap())(env, b"nil\0".as_ptr() as *const i8) }
+        let intern = env_ref.intern.unwrap();
+        let funcall = env_ref.funcall.unwrap();
+        let make_string = env_ref.make_string.unwrap();
+        let make_integer = env_ref.make_integer.unwrap();
+        
+        let mut buf = [0u8; 4096];
+        let mut output = Vec::new();
+        loop {
+            let n = term.read_output(&mut buf);
+            if n == 0 {
+                break;
+            }
+            output.extend_from_slice(&buf[..n]);
+        }
+        
+        if !output.is_empty() {
+            let flush_output_sym = unsafe { intern(env, b"vterm--flush-output\0".as_ptr() as *const i8) };
+            let output_str = unsafe { make_string(env, output.as_ptr() as *const i8, output.len() as isize) };
+            let mut args = [output_str];
+            unsafe { funcall(env, flush_output_sym, 1, args.as_mut_ptr()) };
+        }
+        
+        let is_invalidated = {
+            let backend = term.backend.read();
+            backend.is_invalidated()
+        };
+        
+        if is_invalidated {
+            let invalidate_sym = unsafe { intern(env, b"vterm--invalidate\0".as_ptr() as *const i8) };
+            unsafe { funcall(env, invalidate_sym, 0, std::ptr::null_mut()) };
+        }
+        
+        unsafe { make_integer(env, 0) }
     }
     
     let func = unsafe { env.make_function(raw_update, 1..5, "Process key and update terminal.", std::ptr::null_mut())? };
@@ -114,6 +142,7 @@ fn process_key(backend: &mut LibvtermBackend, key: &str, modifiers: Modifiers) {
         "<backtab>" | "<iso-lefttab>" => backend.keyboard_key(TermKey::Tab, Modifiers::SHIFT),
         "<backspace>" => backend.keyboard_key(TermKey::Backspace, modifiers),
         "<escape>" => backend.keyboard_key(TermKey::Escape, modifiers),
+        "<return>" | "RET" => backend.keyboard_unichar('\r', modifiers),
         "<up>" => backend.keyboard_key(TermKey::Up, modifiers),
         "<down>" => backend.keyboard_key(TermKey::Down, modifiers),
         "<left>" => backend.keyboard_key(TermKey::Left, modifiers),
@@ -157,9 +186,9 @@ fn write_input<'a>(env: &'a Env, term_handle: Value<'a>, input: String) -> Resul
     let handle = unsafe { &*(ptr as *mut TermHandle) };
     let term = handle.read();
     
-    term.write_to_pty(input.as_bytes())?;
+    term.write_input(input.as_bytes())?;
     
-    env.intern("nil")
+    0i64.into_lisp(env)
 }
 
 #[defun]
@@ -169,12 +198,15 @@ fn redraw<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
     let term = handle.read();
     
     let mut backend = term.backend.write();
-    let damage = backend.get_damage();
     
-    if damage.is_full_redraw {
-        let mut renderer = term.renderer.lock();
-        renderer.render_and_flush(env, &*backend, &damage)?;
-        backend.clear_damage();
+    if backend.is_invalidated() {
+        let damage = backend.get_damage();
+        if damage.is_full_redraw {
+            let mut renderer = term.renderer.lock();
+            renderer.render_and_flush(env, &*backend, &damage)?;
+            backend.clear_damage();
+        }
+        backend.clear_invalidated();
     }
     
     env.intern("nil")

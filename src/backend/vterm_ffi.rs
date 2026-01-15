@@ -63,13 +63,37 @@ pub struct VTermRect {
 }
 
 #[repr(C)]
+#[derive(Copy, Clone)]
+pub union VTermColor {
+    pub type_: u8,
+    pub rgb: VTermColorRgb,
+    pub indexed: VTermColorIndexed,
+}
+
+#[repr(C)]
 #[derive(Debug, Copy, Clone)]
-pub struct VTermColor {
+pub struct VTermColorRgb {
     pub type_: u8,
     pub red: u8,
     pub green: u8,
     pub blue: u8,
-    pub index: u8,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct VTermColorIndexed {
+    pub type_: u8,
+    pub idx: u8,
+}
+
+impl std::fmt::Debug for VTermColor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        unsafe {
+            f.debug_struct("VTermColor")
+                .field("type_", &self.type_)
+                .finish()
+        }
+    }
 }
 
 #[repr(C)]
@@ -85,22 +109,45 @@ pub struct VTermScreenCell {
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct VTermScreenCellAttrs {
-    pub bold: u8,
-    pub underline: u8,
-    pub italic: u8,
-    pub blink: u8,
-    pub reverse: u8,
-    pub conceal: u8,
-    pub strike: u8,
-    pub font: u8,
-    pub dwl: u8,
-    pub dhl: u8,
+    bits: u32,
+}
+
+impl VTermScreenCellAttrs {
+    pub fn from_bits(bits: u32) -> Self { Self { bits } }
+    pub fn bold(&self) -> bool { (self.bits & 0x1) != 0 }
+    pub fn underline(&self) -> u8 { ((self.bits >> 1) & 0x3) as u8 }
+    pub fn italic(&self) -> bool { ((self.bits >> 3) & 0x1) != 0 }
+    pub fn blink(&self) -> bool { ((self.bits >> 4) & 0x1) != 0 }
+    pub fn reverse(&self) -> bool { ((self.bits >> 5) & 0x1) != 0 }
+    pub fn conceal(&self) -> bool { ((self.bits >> 6) & 0x1) != 0 }
+    pub fn strike(&self) -> bool { ((self.bits >> 7) & 0x1) != 0 }
+    pub fn font(&self) -> u8 { ((self.bits >> 8) & 0xf) as u8 }
+    pub fn dwl(&self) -> bool { ((self.bits >> 12) & 0x1) != 0 }
+    pub fn dhl(&self) -> u8 { ((self.bits >> 13) & 0x3) as u8 }
+    pub fn small(&self) -> bool { ((self.bits >> 15) & 0x1) != 0 }
+    pub fn baseline(&self) -> u8 { ((self.bits >> 16) & 0x3) as u8 }
 }
 
 pub const VTERM_DAMAGE_CELL: c_int = 0;
 pub const VTERM_DAMAGE_ROW: c_int = 1;
 pub const VTERM_DAMAGE_SCREEN: c_int = 2;
 pub const VTERM_DAMAGE_SCROLL: c_int = 3;
+
+// VTermProp constants
+pub const VTERM_PROP_CURSORVISIBLE: c_int = 1;
+pub const VTERM_PROP_CURSORBLINK: c_int = 2;
+pub const VTERM_PROP_ALTSCREEN: c_int = 3;
+pub const VTERM_PROP_TITLE: c_int = 4;
+pub const VTERM_PROP_ICONNAME: c_int = 5;
+pub const VTERM_PROP_REVERSE: c_int = 6;
+pub const VTERM_PROP_CURSORSHAPE: c_int = 7;
+pub const VTERM_PROP_MOUSE: c_int = 8;
+pub const VTERM_PROP_FOCUSREPORT: c_int = 9;
+
+// Cursor shapes
+pub const VTERM_PROP_CURSORSHAPE_BLOCK: c_int = 1;
+pub const VTERM_PROP_CURSORSHAPE_UNDERLINE: c_int = 2;
+pub const VTERM_PROP_CURSORSHAPE_BAR_LEFT: c_int = 3;
 
 #[repr(C)]
 pub struct VTermScreenCallbacks {
@@ -161,4 +208,7 @@ unsafe extern "C" {
     pub fn vterm_keyboard_key(vt: *mut VTerm, key: c_int, modifier: VTermModifier);
     pub fn vterm_keyboard_start_paste(vt: *mut VTerm);
     pub fn vterm_keyboard_end_paste(vt: *mut VTerm);
+    
+    pub fn vterm_state_get_palette_color(state: *const VTermState, index: c_int, col: *mut VTermColor);
+    pub fn vterm_state_convert_color_to_rgb(state: *const VTermState, col: *mut VTermColor);
 }

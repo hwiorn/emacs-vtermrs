@@ -1,0 +1,620 @@
+;;; vterm-test.el --- ERT tests for vterm-module -*- lexical-binding: t; -*-
+
+(require 'ert)
+
+(defvar vterm-test-dir (file-name-directory (or load-file-name buffer-file-name)))
+(add-to-list 'load-path (expand-file-name ".." vterm-test-dir))
+
+(require 'vterm-module)
+
+(unless (fboundp 'vterm--flush-output)
+  (defun vterm--flush-output (_output) nil))
+(unless (fboundp 'vterm--invalidate)
+  (defun vterm--invalidate () nil))
+(unless (fboundp 'vterm--goto-line)
+  (defun vterm--goto-line (n)
+    (goto-char (point-min))
+    (forward-line (1- n))))
+(unless (fboundp 'vterm--get-color)
+  (defun vterm--get-color (idx _args)
+    (when (>= idx 0)
+      (nth idx '("black" "red" "green" "yellow" "blue" "magenta" "cyan" "white"
+                 "brightblack" "brightred" "brightgreen" "brightyellow"
+                 "brightblue" "brightmagenta" "brightcyan" "brightwhite")))))
+
+;;; Test Helpers
+
+(defmacro vterm-test-with-term (rows cols &rest body)
+  "Create a term with ROWS and COLS, execute BODY, then clean up."
+  (declare (indent 2))
+  `(let ((term (vterm--new ,rows ,cols 1000 nil nil nil nil nil)))
+     (unwind-protect
+         (progn ,@body)
+       (setq term nil))))
+
+(defmacro vterm-test-measure-time (&rest body)
+  "Measure execution time of BODY, return (time . result)."
+  `(let ((start (float-time))
+         (result (progn ,@body)))
+     (cons (- (float-time) start) result)))
+
+;;; Basic Tests
+
+(ert-deftest vterm-test-create-term ()
+  "Test creating a terminal object."
+  (let ((term (vterm--new 24 80 1000 nil nil nil nil nil)))
+    (should term)
+    (should (user-ptrp term))))
+
+(ert-deftest vterm-test-create-term-various-sizes ()
+  "Test creating terminals with various sizes."
+  (dolist (size '((24 80) (40 120) (10 40) (50 200)))
+    (let ((rows (car size))
+          (cols (cadr size)))
+      (vterm-test-with-term rows cols
+        (should term)))))
+
+;;; Input/Output Tests
+
+(ert-deftest vterm-test-write-input ()
+  "Test writing input to the terminal."
+  (vterm-test-with-term 24 80
+    (should (integerp (vterm--write-input term "hello world")))))
+
+(ert-deftest vterm-test-write-escape-sequence ()
+  "Test writing ANSI escape sequences."
+  (vterm-test-with-term 24 80
+    (should (integerp (vterm--write-input term "\033[32mgreen\033[0m")))
+    (should (integerp (vterm--write-input term "\033[1mbold\033[0m")))
+    (should (integerp (vterm--write-input term "\033[4munderline\033[0m")))))
+
+(ert-deftest vterm-test-write-multiline ()
+  "Test writing multiple lines."
+  (vterm-test-with-term 24 80
+    (should (integerp (vterm--write-input term "line1\nline2\nline3\n")))))
+
+(ert-deftest vterm-test-write-unicode ()
+  "Test writing unicode characters."
+  (vterm-test-with-term 24 80
+    (should (integerp (vterm--write-input term "한글 테스트")))
+    (should (integerp (vterm--write-input term "日本語")))
+    (should (integerp (vterm--write-input term "emoji: 🎉")))))
+
+;;; Keyboard Input Tests
+
+(ert-deftest vterm-test-update-single-char ()
+  "Test sending a single character."
+  (vterm-test-with-term 24 80
+    (let ((result (vterm--update term "a")))
+      (should (integerp result))
+      (should (= result 0)))))
+
+(ert-deftest vterm-test-update-special-keys ()
+  "Test sending special keys."
+  (vterm-test-with-term 24 80
+    (should (integerp (vterm--update term "<tab>")))
+    (should (integerp (vterm--update term "<backspace>")))
+    (should (integerp (vterm--update term "<escape>")))))
+
+(ert-deftest vterm-test-update-with-modifiers ()
+  "Test sending keys with modifiers."
+  (vterm-test-with-term 24 80
+    (should (integerp (vterm--update term "a" nil nil t)))
+    (should (integerp (vterm--update term "a" nil t nil)))))
+
+(ert-deftest vterm-test-update-no-key ()
+  "Test calling update without a key."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "test")
+    (should (integerp (vterm--update term)))))
+
+;;; Resize Tests
+
+(ert-deftest vterm-test-resize ()
+  "Test resizing the terminal."
+  (vterm-test-with-term 24 80
+    (should (null (vterm--set-size term 30 100)))
+    (should (null (vterm--set-size term 40 120)))
+    (should (null (vterm--set-size term 10 40)))))
+
+(ert-deftest vterm-test-resize-after-content ()
+  "Test resizing after writing content."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "some content here\n")
+    (vterm--write-input term "more content\n")
+    (should (null (vterm--set-size term 30 100)))))
+
+;;; Redraw Tests
+
+(ert-deftest vterm-test-redraw ()
+  "Test redrawing the terminal."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "test content")
+    (should (null (vterm--redraw term)))))
+
+;;; Stress Tests
+
+(ert-deftest vterm-test-large-output ()
+  "Test handling large output."
+  (vterm-test-with-term 24 80
+    (let ((large-string (make-string 10000 ?x)))
+      (should (integerp (vterm--write-input term large-string))))))
+
+(ert-deftest vterm-test-rapid-input ()
+  "Test rapid sequential input."
+  (vterm-test-with-term 24 80
+    (dotimes (i 100)
+      (vterm--update term "a"))
+    (should t)))
+
+(ert-deftest vterm-test-many-resize ()
+  "Test many resize operations."
+  (vterm-test-with-term 24 80
+    (dotimes (i 20)
+      (vterm--set-size term (+ 20 i) (+ 80 i)))
+    (should t)))
+
+;;; Edge Cases
+
+(ert-deftest vterm-test-empty-input ()
+  "Test empty input handling."
+  (vterm-test-with-term 24 80
+    (should (integerp (vterm--write-input term "")))))
+
+(ert-deftest vterm-test-control-characters ()
+  "Test control character handling."
+  (vterm-test-with-term 24 80
+    (should (integerp (vterm--write-input term "\r\n")))
+    (should (integerp (vterm--write-input term "\t")))
+    (should (integerp (vterm--write-input term "\b")))))
+
+;;; ANSI Escape Sequence Tests
+
+(ert-deftest vterm-test-ansi-sgr-reset ()
+  "Test SGR reset sequence."
+  (vterm-test-with-term 24 80
+    (should (integerp (vterm--write-input term "\033[0m")))))
+
+(ert-deftest vterm-test-ansi-foreground-colors ()
+  "Test foreground color sequences (30-37)."
+  (vterm-test-with-term 24 80
+    (dolist (color '(30 31 32 33 34 35 36 37))
+      (should (integerp (vterm--write-input term (format "\033[%dmtext\033[0m" color)))))))
+
+(ert-deftest vterm-test-ansi-background-colors ()
+  "Test background color sequences (40-47)."
+  (vterm-test-with-term 24 80
+    (dolist (color '(40 41 42 43 44 45 46 47))
+      (should (integerp (vterm--write-input term (format "\033[%dmtext\033[0m" color)))))))
+
+(ert-deftest vterm-test-ansi-bright-colors ()
+  "Test bright color sequences (90-97, 100-107)."
+  (vterm-test-with-term 24 80
+    (dolist (color '(90 91 92 93 94 95 96 97 100 101 102 103 104 105 106 107))
+      (should (integerp (vterm--write-input term (format "\033[%dmtext\033[0m" color)))))))
+
+(ert-deftest vterm-test-ansi-256-colors ()
+  "Test 256-color sequences."
+  (vterm-test-with-term 24 80
+    (should (integerp (vterm--write-input term "\033[38;5;196mred\033[0m")))
+    (should (integerp (vterm--write-input term "\033[48;5;21mblue-bg\033[0m")))
+    (should (integerp (vterm--write-input term "\033[38;5;250mgray\033[0m")))))
+
+(ert-deftest vterm-test-ansi-truecolor ()
+  "Test 24-bit truecolor sequences."
+  (vterm-test-with-term 24 80
+    (should (integerp (vterm--write-input term "\033[38;2;255;0;0mred\033[0m")))
+    (should (integerp (vterm--write-input term "\033[48;2;0;255;0mgreen-bg\033[0m")))
+    (should (integerp (vterm--write-input term "\033[38;2;128;128;128mgray\033[0m")))))
+
+(ert-deftest vterm-test-ansi-text-attributes ()
+  "Test text attribute sequences."
+  (vterm-test-with-term 24 80
+    (should (integerp (vterm--write-input term "\033[1mbold\033[0m")))
+    (should (integerp (vterm--write-input term "\033[3mitalic\033[0m")))
+    (should (integerp (vterm--write-input term "\033[4munderline\033[0m")))
+    (should (integerp (vterm--write-input term "\033[5mblink\033[0m")))
+    (should (integerp (vterm--write-input term "\033[7mreverse\033[0m")))
+    (should (integerp (vterm--write-input term "\033[9mstrikethrough\033[0m")))))
+
+(ert-deftest vterm-test-ansi-combined-attributes ()
+  "Test combined attribute sequences."
+  (vterm-test-with-term 24 80
+    (should (integerp (vterm--write-input term "\033[1;31mbold-red\033[0m")))
+    (should (integerp (vterm--write-input term "\033[1;4;32mbold-underline-green\033[0m")))
+    (should (integerp (vterm--write-input term "\033[38;5;196;48;5;21;1mcomplex\033[0m")))))
+
+(ert-deftest vterm-test-ansi-cursor-movement ()
+  "Test cursor movement sequences."
+  (vterm-test-with-term 24 80
+    (should (integerp (vterm--write-input term "\033[5A")))
+    (should (integerp (vterm--write-input term "\033[5B")))
+    (should (integerp (vterm--write-input term "\033[5C")))
+    (should (integerp (vterm--write-input term "\033[5D")))
+    (should (integerp (vterm--write-input term "\033[10;20H")))
+    (should (integerp (vterm--write-input term "\033[H")))))
+
+(ert-deftest vterm-test-ansi-erase ()
+  "Test erase sequences."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "some text here")
+    (should (integerp (vterm--write-input term "\033[2J")))
+    (should (integerp (vterm--write-input term "\033[K")))
+    (should (integerp (vterm--write-input term "\033[1K")))
+    (should (integerp (vterm--write-input term "\033[2K")))))
+
+(ert-deftest vterm-test-ansi-scroll ()
+  "Test scroll sequences."
+  (vterm-test-with-term 24 80
+    (should (integerp (vterm--write-input term "\033[5S")))
+    (should (integerp (vterm--write-input term "\033[5T")))))
+
+;;; Benchmark Tests
+
+(ert-deftest vterm-bench-write-input-small ()
+  "Benchmark: write small input 1000 times."
+  (vterm-test-with-term 24 80
+    (let* ((result (vterm-test-measure-time
+                    (dotimes (i 1000)
+                      (vterm--write-input term "x"))))
+           (elapsed (car result)))
+      (message "Small write x1000: %.3f sec (%.0f ops/sec)" elapsed (/ 1000.0 elapsed))
+      (should (< elapsed 1.0)))))
+
+(ert-deftest vterm-bench-write-input-large ()
+  "Benchmark: write large input."
+  (vterm-test-with-term 24 80
+    (let* ((large-string (make-string 100000 ?x))
+           (result (vterm-test-measure-time
+                    (vterm--write-input term large-string)))
+           (elapsed (car result)))
+      (message "Large write (100KB): %.3f sec (%.0f KB/sec)" elapsed (/ 100.0 elapsed))
+      (should (< elapsed 1.0)))))
+
+(ert-deftest vterm-bench-update-chars ()
+  "Benchmark: update with single chars 1000 times."
+  (vterm-test-with-term 24 80
+    (let* ((result (vterm-test-measure-time
+                    (dotimes (i 1000)
+                      (vterm--update term "a"))))
+           (elapsed (car result)))
+      (message "Update char x1000: %.3f sec (%.0f chars/sec)" elapsed (/ 1000.0 elapsed))
+      (should (< elapsed 1.0)))))
+
+(ert-deftest vterm-bench-redraw ()
+  "Benchmark: redraw 100 times."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term (make-string (* 24 80) ?x))
+    (let* ((result (vterm-test-measure-time
+                    (dotimes (i 100)
+                      (vterm--redraw term))))
+           (elapsed (car result)))
+      (message "Redraw x100: %.3f sec (%.0f redraws/sec)" elapsed (/ 100.0 elapsed))
+      (should (< elapsed 2.0)))))
+
+(ert-deftest vterm-bench-resize ()
+  "Benchmark: resize 100 times."
+  (vterm-test-with-term 24 80
+    (let* ((result (vterm-test-measure-time
+                    (dotimes (i 100)
+                      (vterm--set-size term (+ 20 (mod i 30)) (+ 80 (mod i 40))))))
+           (elapsed (car result)))
+      (message "Resize x100: %.3f sec (%.0f resizes/sec)" elapsed (/ 100.0 elapsed))
+      (should (< elapsed 1.0)))))
+
+(ert-deftest vterm-bench-ansi-colors ()
+  "Benchmark: write colored text 1000 times."
+  (vterm-test-with-term 24 80
+    (let* ((colored-text "\033[31mred\033[32mgreen\033[34mblue\033[0m")
+           (result (vterm-test-measure-time
+                    (dotimes (i 1000)
+                      (vterm--write-input term colored-text))))
+           (elapsed (car result)))
+      (message "Colored text x1000: %.3f sec (%.0f ops/sec)" elapsed (/ 1000.0 elapsed))
+      (should (< elapsed 1.0)))))
+
+;;; Color Rendering Verification Tests
+
+(defmacro vterm-test-with-rendered-term (rows cols &rest body)
+  "Create term, render to buffer, execute BODY with term and buffer available."
+  (declare (indent 2))
+  `(with-temp-buffer
+     (let ((term (vterm--new ,rows ,cols 1000 nil nil nil nil nil)))
+       (unwind-protect
+           (progn ,@body)
+         (setq term nil)))))
+
+(defun vterm-test-get-face-at (pos)
+  "Get face property at POS from overlays."
+  (let ((overlays (overlays-at pos)))
+    (when overlays
+      (overlay-get (car overlays) 'face))))
+
+(defun vterm-test-face-has-property (face prop value)
+  "Check if FACE plist has PROP with VALUE."
+  (when (listp face)
+    (equal (plist-get face prop) value)))
+
+(ert-deftest vterm-render-basic-foreground-colors ()
+  "Verify basic foreground colors render correctly."
+  (vterm-test-with-rendered-term 24 80
+    (vterm--write-input term "\033[31mR\033[32mG\033[34mB\033[0m")
+    (vterm--redraw term)
+    (let ((face-r (vterm-test-get-face-at 1))
+          (face-g (vterm-test-get-face-at 2))
+          (face-b (vterm-test-get-face-at 3)))
+      (should (vterm-test-face-has-property face-r :foreground "#E00000"))
+      (should (vterm-test-face-has-property face-g :foreground "#00E000"))
+      (should (vterm-test-face-has-property face-b :foreground "#0000E0")))))
+
+(ert-deftest vterm-render-basic-background-colors ()
+  "Verify basic background colors render correctly."
+  (vterm-test-with-rendered-term 24 80
+    (vterm--write-input term "\033[41mR\033[42mG\033[44mB\033[0m")
+    (vterm--redraw term)
+    (let ((face-r (vterm-test-get-face-at 1))
+          (face-g (vterm-test-get-face-at 2))
+          (face-b (vterm-test-get-face-at 3)))
+      (should (vterm-test-face-has-property face-r :background "#E00000"))
+      (should (vterm-test-face-has-property face-g :background "#00E000"))
+      (should (vterm-test-face-has-property face-b :background "#0000E0")))))
+
+(ert-deftest vterm-render-256-colors ()
+  "Verify 256-color palette renders correctly."
+  (vterm-test-with-rendered-term 24 80
+    (vterm--write-input term "\033[38;5;196mR\033[38;5;46mG\033[38;5;21mB\033[0m")
+    (vterm--redraw term)
+    (let ((face-r (vterm-test-get-face-at 1))
+          (face-g (vterm-test-get-face-at 2))
+          (face-b (vterm-test-get-face-at 3)))
+      (should (vterm-test-face-has-property face-r :foreground "#FF0000"))
+      (should (vterm-test-face-has-property face-g :foreground "#00FF00"))
+      (should (vterm-test-face-has-property face-b :foreground "#0000FF")))))
+
+(ert-deftest vterm-render-truecolor ()
+  "Verify 24-bit truecolor renders correctly."
+  (vterm-test-with-rendered-term 24 80
+    (vterm--write-input term "\033[38;2;255;128;0mO\033[38;2;128;0;255mP\033[0m")
+    (vterm--redraw term)
+    (let ((face-o (vterm-test-get-face-at 1))
+          (face-p (vterm-test-get-face-at 2)))
+      (should (vterm-test-face-has-property face-o :foreground "#FF8000"))
+      (should (vterm-test-face-has-property face-p :foreground "#8000FF")))))
+
+(ert-deftest vterm-render-bold-attribute ()
+  "Verify bold attribute renders correctly."
+  (vterm-test-with-rendered-term 24 80
+    (vterm--write-input term "\033[1mBOLD\033[0m")
+    (vterm--redraw term)
+    (let ((face (vterm-test-get-face-at 1)))
+      (should (vterm-test-face-has-property face :weight 'bold)))))
+
+(ert-deftest vterm-render-italic-attribute ()
+  "Verify italic attribute renders correctly."
+  (vterm-test-with-rendered-term 24 80
+    (vterm--write-input term "\033[3mITALIC\033[0m")
+    (vterm--redraw term)
+    (let ((face (vterm-test-get-face-at 1)))
+      (should (vterm-test-face-has-property face :slant 'italic)))))
+
+(ert-deftest vterm-render-underline-attribute ()
+  "Verify underline attribute renders correctly."
+  (vterm-test-with-rendered-term 24 80
+    (vterm--write-input term "\033[4mUNDERLINE\033[0m")
+    (vterm--redraw term)
+    (let ((face (vterm-test-get-face-at 1)))
+      (should (vterm-test-face-has-property face :underline 't)))))
+
+(ert-deftest vterm-render-strikethrough-attribute ()
+  "Verify strikethrough attribute renders correctly."
+  (vterm-test-with-rendered-term 24 80
+    (vterm--write-input term "\033[9mSTRIKE\033[0m")
+    (vterm--redraw term)
+    (let ((face (vterm-test-get-face-at 1)))
+      (should (vterm-test-face-has-property face :strike-through 't)))))
+
+(ert-deftest vterm-render-combined-attributes ()
+  "Verify combined color and attributes render correctly."
+  (vterm-test-with-rendered-term 24 80
+    (vterm--write-input term "\033[1;31;4mTEST\033[0m")
+    (vterm--redraw term)
+    (let ((face (vterm-test-get-face-at 1)))
+      (should (vterm-test-face-has-property face :foreground "#E00000"))
+      (should (vterm-test-face-has-property face :weight 'bold))
+      (should (vterm-test-face-has-property face :underline 't)))))
+
+(ert-deftest vterm-render-color-spans ()
+  "Verify multiple color spans are created correctly."
+  (vterm-test-with-rendered-term 24 80
+    (vterm--write-input term "\033[31mAAA\033[32mBBB\033[34mCCC\033[0m")
+    (vterm--redraw term)
+    (let ((overlays (overlays-in 1 10)))
+      (should (>= (length overlays) 3)))))
+
+(ert-deftest vterm-render-default-colors ()
+  "Verify default foreground/background colors."
+  (vterm-test-with-rendered-term 24 80
+    (vterm--write-input term "NORMAL")
+    (vterm--redraw term)
+    (let ((face (vterm-test-get-face-at 1)))
+      (should (vterm-test-face-has-property face :foreground "#F0F0F0"))
+      (should (vterm-test-face-has-property face :background "#000000")))))
+
+(ert-deftest vterm-render-sgr-reset ()
+  "Verify SGR reset clears attributes."
+  (vterm-test-with-rendered-term 24 80
+    (vterm--write-input term "\033[1;31mRED\033[0mNORMAL")
+    (vterm--redraw term)
+    (let ((face-red (vterm-test-get-face-at 1))
+          (face-normal (vterm-test-get-face-at 4)))
+      (should (vterm-test-face-has-property face-red :foreground "#E00000"))
+      (should (vterm-test-face-has-property face-normal :foreground "#F0F0F0")))))
+
+;;; Cursor Movement Verification Tests
+
+(ert-deftest vterm-cursor-home ()
+  "Verify cursor home sequence."
+  (vterm-test-with-rendered-term 24 80
+    (vterm--write-input term "XXXXXX\033[HHOME")
+    (vterm--redraw term)
+    (should (string-prefix-p "HOME" (buffer-substring-no-properties 1 5)))))
+
+(ert-deftest vterm-cursor-position ()
+  "Verify cursor position sequence."
+  (vterm-test-with-rendered-term 24 80
+    (vterm--write-input term "\033[2;5HTEXT")
+    (vterm--redraw term)
+    (goto-char (point-min))
+    (forward-line 1)
+    (should (string= "    TEXT" (buffer-substring-no-properties (point) (+ (point) 8))))))
+
+;;; Erase Verification Tests
+
+(ert-deftest vterm-erase-line ()
+  "Verify erase line sequence."
+  (vterm-test-with-rendered-term 24 80
+    (vterm--write-input term "XXXXXXXX\033[2K")
+    (vterm--redraw term)
+    (should (string-match-p "^[[:space:]]*$" (buffer-substring-no-properties 1 9)))))
+
+(ert-deftest vterm-erase-screen ()
+  "Verify erase screen sequence."
+  (vterm-test-with-rendered-term 24 80
+    (vterm--write-input term "XXXXXXXX\nYYYYYYYY\033[2J")
+    (vterm--redraw term)
+    (should (string-match-p "^[[:space:]]*$" (buffer-substring-no-properties 1 20)))))
+
+;;; Extended Benchmark Tests
+
+(defvar vterm-bench-results nil
+  "Store benchmark results for reporting.")
+
+(defun vterm-bench-record (name elapsed ops unit)
+  "Record benchmark result."
+  (push (list name elapsed ops unit) vterm-bench-results))
+
+(defun vterm-bench-report ()
+  "Print benchmark report."
+  (message "\n=== Benchmark Results ===")
+  (dolist (result (reverse vterm-bench-results))
+    (let ((name (nth 0 result))
+          (elapsed (nth 1 result))
+          (ops (nth 2 result))
+          (unit (nth 3 result)))
+      (message "%-30s: %8.3f sec (%8.0f %s)" name elapsed ops unit)))
+  (setq vterm-bench-results nil))
+
+(ert-deftest vterm-bench-full-screen-redraw ()
+  "Benchmark: full screen redraw with content."
+  (vterm-test-with-rendered-term 24 80
+    (vterm--write-input term (make-string (* 24 80) ?X))
+    (let* ((iterations 50)
+           (result (vterm-test-measure-time
+                    (dotimes (_ iterations)
+                      (vterm--redraw term))))
+           (elapsed (car result)))
+      (vterm-bench-record "Full screen redraw" elapsed (/ (float iterations) elapsed) "redraws/sec")
+      (message "Full screen redraw x%d: %.3f sec (%.0f redraws/sec)" 
+               iterations elapsed (/ (float iterations) elapsed))
+      (should (< elapsed 5.0)))))
+
+(ert-deftest vterm-bench-colored-screen-redraw ()
+  "Benchmark: redraw screen with many colors."
+  (vterm-test-with-rendered-term 24 80
+    (dotimes (i 24)
+      (vterm--write-input term (format "\033[%dm" (+ 31 (mod i 7))))
+      (vterm--write-input term (make-string 80 ?X))
+      (vterm--write-input term "\033[0m"))
+    (let* ((iterations 50)
+           (result (vterm-test-measure-time
+                    (dotimes (_ iterations)
+                      (vterm--redraw term))))
+           (elapsed (car result)))
+      (vterm-bench-record "Colored screen redraw" elapsed (/ (float iterations) elapsed) "redraws/sec")
+      (message "Colored screen redraw x%d: %.3f sec (%.0f redraws/sec)" 
+               iterations elapsed (/ (float iterations) elapsed))
+      (should (< elapsed 10.0)))))
+
+(ert-deftest vterm-bench-rapid-color-changes ()
+  "Benchmark: rapid color change sequences."
+  (vterm-test-with-term 24 80
+    (let* ((iterations 5000)
+           (result (vterm-test-measure-time
+                    (dotimes (i iterations)
+                      (vterm--write-input term (format "\033[%dmX\033[0m" (+ 31 (mod i 7)))))))
+           (elapsed (car result)))
+      (vterm-bench-record "Rapid color changes" elapsed (/ (float iterations) elapsed) "changes/sec")
+      (message "Rapid color changes x%d: %.3f sec (%.0f changes/sec)" 
+               iterations elapsed (/ (float iterations) elapsed))
+      (should (< elapsed 2.0)))))
+
+(ert-deftest vterm-bench-256-color-writes ()
+  "Benchmark: 256-color sequence writes."
+  (vterm-test-with-term 24 80
+    (let* ((iterations 1000)
+           (result (vterm-test-measure-time
+                    (dotimes (i iterations)
+                      (vterm--write-input term (format "\033[38;5;%dmX\033[0m" (mod i 256))))))
+           (elapsed (car result)))
+      (vterm-bench-record "256-color writes" elapsed (/ (float iterations) elapsed) "writes/sec")
+      (message "256-color writes x%d: %.3f sec (%.0f writes/sec)" 
+               iterations elapsed (/ (float iterations) elapsed))
+      (should (< elapsed 2.0)))))
+
+(ert-deftest vterm-bench-truecolor-writes ()
+  "Benchmark: truecolor sequence writes."
+  (vterm-test-with-term 24 80
+    (let* ((iterations 1000)
+           (result (vterm-test-measure-time
+                    (dotimes (i iterations)
+                      (vterm--write-input term (format "\033[38;2;%d;%d;%dmX\033[0m" 
+                                                       (mod i 256) (mod (* i 2) 256) (mod (* i 3) 256))))))
+           (elapsed (car result)))
+      (vterm-bench-record "Truecolor writes" elapsed (/ (float iterations) elapsed) "writes/sec")
+      (message "Truecolor writes x%d: %.3f sec (%.0f writes/sec)" 
+               iterations elapsed (/ (float iterations) elapsed))
+      (should (< elapsed 2.0)))))
+
+(ert-deftest vterm-bench-mixed-content ()
+  "Benchmark: mixed text, colors, and attributes."
+  (vterm-test-with-term 24 80
+    (let* ((iterations 500)
+           (mixed-content "\033[1;31mBold Red\033[0m Normal \033[4;32mUnderline Green\033[0m\n")
+           (result (vterm-test-measure-time
+                    (dotimes (_ iterations)
+                      (vterm--write-input term mixed-content))))
+           (elapsed (car result)))
+      (vterm-bench-record "Mixed content" elapsed (/ (float iterations) elapsed) "lines/sec")
+      (message "Mixed content x%d: %.3f sec (%.0f lines/sec)" 
+               iterations elapsed (/ (float iterations) elapsed))
+      (should (< elapsed 2.0)))))
+
+(ert-deftest vterm-bench-scrollback-push ()
+  "Benchmark: scrollback push operations."
+  (vterm-test-with-term 24 80
+    (let* ((iterations 1000)
+           (line (concat (make-string 80 ?X) "\n"))
+           (result (vterm-test-measure-time
+                    (dotimes (_ iterations)
+                      (vterm--write-input term line))))
+           (elapsed (car result)))
+      (vterm-bench-record "Scrollback push" elapsed (/ (float iterations) elapsed) "lines/sec")
+      (message "Scrollback push x%d: %.3f sec (%.0f lines/sec)" 
+               iterations elapsed (/ (float iterations) elapsed))
+      (should (< elapsed 2.0)))))
+
+(ert-deftest vterm-bench-keyboard-throughput ()
+  "Benchmark: keyboard input throughput."
+  (vterm-test-with-term 24 80
+    (let* ((iterations 2000)
+           (result (vterm-test-measure-time
+                    (dotimes (_ iterations)
+                      (vterm--update term "a"))))
+           (elapsed (car result)))
+      (vterm-bench-record "Keyboard throughput" elapsed (/ (float iterations) elapsed) "keys/sec")
+      (message "Keyboard throughput x%d: %.3f sec (%.0f keys/sec)" 
+               iterations elapsed (/ (float iterations) elapsed))
+      (should (< elapsed 2.0)))))
+
+(provide 'vterm-test)
+;;; vterm-test.el ends here

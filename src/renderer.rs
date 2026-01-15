@@ -1,299 +1,16 @@
 use emacs::{Env, IntoLisp, Result, Value};
-use rayon::prelude::*;
-use crate::backend::{VtBackend, CellAttrs, Color, Cell, DamageRegion};
-
-#[derive(Clone)]
-struct TextSpan {
-    text: String,
-    fg: Color,
-    bg: Color,
-    attrs: CellAttrs,
-}
-
-#[derive(Clone)]
-struct RenderedRow {
-    spans: Vec<TextSpan>,
-}
-
-impl RenderedRow {
-    fn new() -> Self {
-        Self { spans: Vec::with_capacity(16) }
-    }
-}
-
-pub struct RenderBuffer {
-    rows: Vec<RenderedRow>,
-    capacity: usize,
-}
-
-impl RenderBuffer {
-    pub fn new() -> Self {
-        Self {
-            rows: Vec::with_capacity(64),
-            capacity: 4096,
-        }
-    }
-
-    pub fn render_damage(
-        &mut self,
-        backend: &dyn VtBackend,
-        damage: &DamageRegion,
-    ) {
-        if !damage.is_full_redraw {
-            return;
-        }
-
-        let start = damage.start_row as usize;
-        let end = damage.end_row as usize;
-        let cols = backend.get_cols();
-
-        self.rows.clear();
-        
-        let row_indices: Vec<u16> = (start..end).map(|r| r as u16).collect();
-        
-        let rendered_rows: Vec<RenderedRow> = row_indices
-            .par_iter()
-            .map(|&row| {
-                render_single_row(backend, row, cols)
-            })
-            .collect();
-
-        self.rows = rendered_rows;
-    }
-
-    pub fn render_full(
-        &mut self,
-        backend: &dyn VtBackend,
-    ) {
-        let rows = backend.get_rows();
-        let cols = backend.get_cols();
-
-        self.rows.clear();
-        
-        let row_indices: Vec<u16> = (0..rows).collect();
-        
-        let rendered_rows: Vec<RenderedRow> = row_indices
-            .par_iter()
-            .map(|&row| {
-                render_single_row(backend, row, cols)
-            })
-            .collect();
-
-        self.rows = rendered_rows;
-    }
-
-    pub fn flush_to_emacs(&self, env: &Env) -> Result<()> {
-        if self.rows.is_empty() {
-            return Ok(());
-        }
-
-        env.call("erase-buffer", [])?;
-
-        for row in &self.rows {
-            for span in &row.spans {
-                if span.text.is_empty() {
-                    continue;
-                }
-
-                let text_val = span.text.clone().into_lisp(env)?;
-                
-                let has_props = span.fg != Color::Default 
-                    || span.bg != Color::Default 
-                    || !span.attrs.is_empty();
-
-                if has_props {
-                    let start = env.call("point", [])?;
-                    env.call("insert", [text_val])?;
-                    let end = env.call("point", [])?;
-                    
-                    apply_text_properties(env, start, end, &span.fg, &span.bg, &span.attrs)?;
-                } else {
-                    env.call("insert", [text_val])?;
-                }
-            }
-            
-            let newline = "\n".into_lisp(env)?;
-            env.call("insert", [newline])?;
-        }
-
-        Ok(())
-    }
-
-    pub fn flush_damage_to_emacs(
-        &self,
-        env: &Env,
-        damage: &DamageRegion,
-    ) -> Result<()> {
-        if self.rows.is_empty() || !damage.is_full_redraw {
-            return Ok(());
-        }
-
-        let start_line = (damage.start_row as i64) + 1;
-        env.call("goto-line", [start_line.into_lisp(env)?])?;
-        
-        let lines_to_delete = (damage.end_row - damage.start_row) as i64;
-        if lines_to_delete > 0 {
-            let start_pos = env.call("point", [])?;
-            env.call("forward-line", [lines_to_delete.into_lisp(env)?])?;
-            let end_pos = env.call("point", [])?;
-            env.call("delete-region", [start_pos, end_pos])?;
-        }
-
-        for row in &self.rows {
-            for span in &row.spans {
-                if span.text.is_empty() {
-                    continue;
-                }
-
-                let text_val = span.text.clone().into_lisp(env)?;
-                
-                let has_props = span.fg != Color::Default 
-                    || span.bg != Color::Default 
-                    || !span.attrs.is_empty();
-
-                if has_props {
-                    let start = env.call("point", [])?;
-                    env.call("insert", [text_val])?;
-                    let end = env.call("point", [])?;
-                    
-                    apply_text_properties(env, start, end, &span.fg, &span.bg, &span.attrs)?;
-                } else {
-                    env.call("insert", [text_val])?;
-                }
-            }
-            
-            let newline = "\n".into_lisp(env)?;
-            env.call("insert", [newline])?;
-        }
-
-        Ok(())
-    }
-}
-
-fn render_single_row(backend: &dyn VtBackend, row: u16, cols: u16) -> RenderedRow {
-    let mut rendered = RenderedRow::new();
-    let mut current_span = TextSpan {
-        text: String::with_capacity(cols as usize),
-        fg: Color::Default,
-        bg: Color::Default,
-        attrs: CellAttrs::empty(),
-    };
-
-    let mut col = 0u16;
-    while col < cols {
-        let cell = backend.get_cell(row, col);
-        
-        let attrs_changed = cell.fg != current_span.fg 
-            || cell.bg != current_span.bg 
-            || cell.attrs != current_span.attrs;
-
-        if attrs_changed && !current_span.text.is_empty() {
-            rendered.spans.push(current_span);
-            current_span = TextSpan {
-                text: String::with_capacity((cols - col) as usize),
-                fg: cell.fg.clone(),
-                bg: cell.bg.clone(),
-                attrs: cell.attrs,
-            };
-        } else if current_span.text.is_empty() {
-            current_span.fg = cell.fg.clone();
-            current_span.bg = cell.bg.clone();
-            current_span.attrs = cell.attrs;
-        }
-
-        if cell.char == '\0' || (backend.is_eol(row, col) && cell.char == ' ') {
-            break;
-        }
-
-        current_span.text.push(cell.char);
-        col += cell.width as u16;
-    }
-
-    if !current_span.text.is_empty() {
-        rendered.spans.push(current_span);
-    }
-
-    rendered
-}
-
-fn apply_text_properties(
-    env: &Env,
-    start: Value,
-    end: Value,
-    fg: &Color,
-    bg: &Color,
-    attrs: &CellAttrs,
-) -> Result<()> {
-    let mut props: Vec<Value> = Vec::with_capacity(16);
-
-    if let Some(fg_str) = color_to_string(fg) {
-        props.push(env.intern(":foreground")?);
-        props.push(fg_str.into_lisp(env)?);
-    }
-
-    if let Some(bg_str) = color_to_string(bg) {
-        props.push(env.intern(":background")?);
-        props.push(bg_str.into_lisp(env)?);
-    }
-
-    if attrs.contains(CellAttrs::BOLD) {
-        props.push(env.intern(":weight")?);
-        props.push(env.intern("bold")?);
-    }
-
-    if attrs.contains(CellAttrs::ITALIC) {
-        props.push(env.intern(":slant")?);
-        props.push(env.intern("italic")?);
-    }
-
-    if attrs.contains(CellAttrs::UNDERLINE) {
-        props.push(env.intern(":underline")?);
-        props.push(env.intern("t")?);
-    }
-
-    if attrs.contains(CellAttrs::STRIKE) {
-        props.push(env.intern(":strike-through")?);
-        props.push(env.intern("t")?);
-    }
-
-    if attrs.contains(CellAttrs::REVERSE) {
-        props.push(env.intern(":inverse-video")?);
-        props.push(env.intern("t")?);
-    }
-
-    if !props.is_empty() {
-        let face_props = env.call("list", &props)?;
-        env.call("put-text-property", [
-            start,
-            end,
-            env.intern("font-lock-face")?,
-            face_props,
-        ])?;
-    }
-
-    Ok(())
-}
-
-fn color_to_string(color: &Color) -> Option<String> {
-    match color {
-        Color::Default => None,
-        Color::Indexed(idx) => {
-            Some(format!("color-{}", idx))
-        }
-        Color::Rgb(r, g, b) => {
-            Some(format!("#{:02X}{:02X}{:02X}", r, g, b))
-        }
-    }
-}
+use crate::backend::{VtBackend, CellAttrs, Color, DamageRegion, CursorPos};
 
 pub struct BatchRenderer {
-    buffer: RenderBuffer,
+    last_cursor: CursorPos,
+    initialized: bool,
 }
 
 impl BatchRenderer {
     pub fn new() -> Self {
         Self {
-            buffer: RenderBuffer::new(),
+            last_cursor: CursorPos { row: 0, col: 0 },
+            initialized: false,
         }
     }
 
@@ -303,13 +20,223 @@ impl BatchRenderer {
         backend: &dyn VtBackend,
         damage: &DamageRegion,
     ) -> Result<()> {
-        if damage.is_full_redraw && damage.start_row == 0 && damage.end_row == backend.get_rows() {
-            self.buffer.render_full(backend);
-            self.buffer.flush_to_emacs(env)?;
-        } else if damage.is_full_redraw {
-            self.buffer.render_damage(backend, damage);
-            self.buffer.flush_damage_to_emacs(env, damage)?;
+        if !damage.is_full_redraw {
+            return Ok(());
         }
+
+        let rows = backend.get_rows();
+        let cols = backend.get_cols();
+        let cursor = backend.get_cursor();
+        
+        let start_row = damage.start_row.min(rows);
+        let end_row = damage.end_row.min(rows);
+        
+        if end_row <= start_row {
+            return Ok(());
+        }
+
+        let start_line = (start_row as i64) + 1;
+        let lines_to_delete = (end_row - start_row) as i64;
+        
+        env.call("vterm--goto-line", [start_line.into_lisp(env)?])?;
+        let start_pos = env.call("point", [])?;
+        
+        if lines_to_delete > 0 {
+            env.call("forward-line", [lines_to_delete.into_lisp(env)?])?;
+        }
+        let end_pos = env.call("point", [])?;
+        
+        env.call("remove-overlays", [start_pos, end_pos])?;
+        env.call("delete-region", [start_pos, end_pos])?;
+        env.call("goto-char", [start_pos])?;
+
+        for row in start_row..end_row {
+            self.render_line_with_overlays(env, backend, row, cols)?;
+            
+            if row < end_row - 1 || end_row < rows {
+                env.call("insert", ["\n".into_lisp(env)?])?;
+            }
+        }
+
+        self.move_cursor(env, cursor)?;
+        self.last_cursor = cursor;
+        self.initialized = true;
+        
+        Ok(())
+    }
+
+    fn render_line_with_overlays(
+        &self,
+        env: &Env,
+        backend: &dyn VtBackend,
+        row: u16,
+        cols: u16,
+    ) -> Result<()> {
+        let mut col = 0u16;
+        let mut text_buf = String::with_capacity(cols as usize);
+        let mut spans: Vec<(usize, usize, Color, Color, CellAttrs)> = Vec::new();
+        
+        let mut span_start = 0usize;
+        let mut last_fg = Color::Default;
+        let mut last_bg = Color::Default;
+        let mut last_attrs = CellAttrs::empty();
+        let mut first_cell = true;
+        
+        while col < cols {
+            let cell = backend.get_cell(row, col);
+            
+            let attrs_changed = !first_cell && (
+                cell.fg != last_fg 
+                || cell.bg != last_bg 
+                || cell.attrs != last_attrs
+            );
+
+            if attrs_changed {
+                let span_end = text_buf.len();
+                if span_end > span_start {
+                    spans.push((span_start, span_end, last_fg.clone(), last_bg.clone(), last_attrs));
+                }
+                span_start = span_end;
+            }
+            
+            last_fg = cell.fg.clone();
+            last_bg = cell.bg.clone();
+            last_attrs = cell.attrs;
+            first_cell = false;
+            
+            if cell.char == '\0' {
+                if self.is_eol(backend, row, col, cols) {
+                    break;
+                }
+                text_buf.push(' ');
+            } else {
+                text_buf.push(cell.char);
+            }
+            
+            col += cell.width.max(1) as u16;
+        }
+
+        let span_end = text_buf.len();
+        if span_end > span_start {
+            spans.push((span_start, span_end, last_fg, last_bg, last_attrs));
+        }
+
+        let line_start = env.call("point", [])?;
+        env.call("insert", [text_buf.into_lisp(env)?])?;
+        
+        for (start, end, fg, bg, attrs) in spans {
+            let has_props = fg != Color::Default 
+                || bg != Color::Default 
+                || !attrs.is_empty();
+            
+            if !has_props {
+                continue;
+            }
+
+            let ov_start = env.call("+", [line_start, (start as i64).into_lisp(env)?])?;
+            let ov_end = env.call("+", [line_start, (end as i64).into_lisp(env)?])?;
+            
+            let overlay = env.call("make-overlay", [ov_start, ov_end])?;
+            
+            let face = self.build_face(env, &fg, &bg, &attrs)?;
+            if face.is_not_nil() {
+                env.call("overlay-put", [overlay, env.intern("face")?, face])?;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn is_eol(&self, backend: &dyn VtBackend, row: u16, start_col: u16, cols: u16) -> bool {
+        for col in start_col..cols {
+            let cell = backend.get_cell(row, col);
+            if cell.char != '\0' {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn build_face<'a>(
+        &self,
+        env: &'a Env,
+        fg: &Color,
+        bg: &Color,
+        attrs: &CellAttrs,
+    ) -> Result<Value<'a>> {
+        let mut props: Vec<Value> = Vec::with_capacity(16);
+
+        if let Some(fg_val) = self.color_to_value(env, fg)? {
+            props.push(env.intern(":foreground")?);
+            props.push(fg_val);
+        }
+
+        if let Some(bg_val) = self.color_to_value(env, bg)? {
+            props.push(env.intern(":background")?);
+            props.push(bg_val);
+        }
+
+        if attrs.contains(CellAttrs::BOLD) {
+            props.push(env.intern(":weight")?);
+            props.push(env.intern("bold")?);
+        }
+
+        if attrs.contains(CellAttrs::ITALIC) {
+            props.push(env.intern(":slant")?);
+            props.push(env.intern("italic")?);
+        }
+
+        if attrs.contains(CellAttrs::UNDERLINE) {
+            props.push(env.intern(":underline")?);
+            props.push(env.intern("t")?);
+        }
+
+        if attrs.contains(CellAttrs::STRIKE) {
+            props.push(env.intern(":strike-through")?);
+            props.push(env.intern("t")?);
+        }
+
+        if attrs.contains(CellAttrs::REVERSE) {
+            props.push(env.intern(":inverse-video")?);
+            props.push(env.intern("t")?);
+        }
+
+        if props.is_empty() {
+            return env.intern("nil");
+        }
+
+        env.call("list", &props)
+    }
+
+    fn color_to_value<'a>(&self, env: &'a Env, color: &Color) -> Result<Option<Value<'a>>> {
+        match color {
+            Color::Default => Ok(None),
+            Color::Indexed(idx) => {
+                let args = env.call("list", &[])?;
+                let result = env.call("vterm--get-color", [(*idx as i64).into_lisp(env)?, args])?;
+                if result.is_not_nil() {
+                    Ok(Some(result))
+                } else {
+                    Ok(None)
+                }
+            }
+            Color::Rgb(r, g, b) => {
+                let color_str = format!("#{:02X}{:02X}{:02X}", r, g, b);
+                Ok(Some(color_str.into_lisp(env)?))
+            }
+        }
+    }
+
+    fn move_cursor(&self, env: &Env, cursor: CursorPos) -> Result<()> {
+        let line = (cursor.row as i64) + 1;
+        let col = cursor.col as i64;
+        
+        env.call("vterm--goto-line", [line.into_lisp(env)?])?;
+        
+        if col > 0 {
+            env.call("forward-char", [col.into_lisp(env)?])?;
+        }
+        
         Ok(())
     }
 }

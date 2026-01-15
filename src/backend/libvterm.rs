@@ -23,6 +23,7 @@ struct BackendState {
     title: Option<String>,
     directory: Option<String>,
     scrollback: RingScrollback,
+    is_invalidated: bool,
 }
 
 #[cfg(feature = "backend-libvterm")]
@@ -53,6 +54,12 @@ impl LibvtermBackend {
     fn ctx(&self) -> &CallbackContext {
         unsafe { &*self.ctx }
     }
+    
+    fn convert_color_to_rgb(&self, col: &mut vterm::VTermColor) {
+        unsafe {
+            vterm::vterm_state_convert_color_to_rgb(self.vterm_state, col);
+        }
+    }
 }
 
 #[cfg(feature = "backend-libvterm")]
@@ -72,6 +79,7 @@ unsafe extern "C" fn damage_callback(rect: vterm::VTermRect, user: *mut c_void) 
         guard.damage.end_row = end;
         guard.damage.is_full_redraw = true;
     }
+    guard.is_invalidated = true;
     
     if let Some(ref tx) = *ctx.event_tx.read() {
         let _ = tx.send(TermEvent::Damage { start_row: start, end_row: end });
@@ -91,6 +99,7 @@ unsafe extern "C" fn moverect_callback(dest: vterm::VTermRect, src: vterm::VTerm
     guard.damage.start_row = guard.damage.start_row.min(start);
     guard.damage.end_row = guard.damage.end_row.max(end);
     guard.damage.is_full_redraw = true;
+    guard.is_invalidated = true;
     1
 }
 
@@ -108,6 +117,7 @@ unsafe extern "C" fn movecursor_callback(pos: vterm::VTermPos, oldpos: vterm::VT
     guard.damage.start_row = guard.damage.start_row.min(old_row).min(new_row);
     guard.damage.end_row = guard.damage.end_row.max(old_row + 1).max(new_row + 1);
     guard.damage.is_full_redraw = true;
+    guard.is_invalidated = true;
     
     if let Some(ref tx) = *ctx.event_tx.read() {
         let _ = tx.send(TermEvent::CursorMoved { row: pos.row as u16, col: pos.col as u16 });
@@ -153,11 +163,87 @@ unsafe extern "C" fn sb_clear_callback(user: *mut c_void) -> c_int {
     1
 }
 
+#[cfg(feature = "backend-libvterm")]
+unsafe extern "C" fn settermprop_callback(prop: c_int, val: *mut vterm::VTermValue, user: *mut c_void) -> c_int {
+    if user.is_null() || val.is_null() { return 0; }
+    let ctx = unsafe { &*(user as *const CallbackContext) };
+    let val = unsafe { &*val };
+    
+    match prop {
+        vterm::VTERM_PROP_TITLE => {
+            let frag = unsafe { val.string };
+            if !frag.str_.is_null() && frag.len > 0 {
+                let slice = unsafe { std::slice::from_raw_parts(frag.str_ as *const u8, frag.len) };
+                if let Ok(s) = std::str::from_utf8(slice) {
+                    let mut guard = ctx.state.write();
+                    if frag.initial != 0 {
+                        guard.title = Some(String::new());
+                    }
+                    if let Some(ref mut title) = guard.title {
+                        title.push_str(s);
+                    }
+                    if frag.final_ != 0 {
+                        if let Some(ref tx) = *ctx.event_tx.read() {
+                            let _ = tx.send(TermEvent::TitleChanged(guard.title.clone().unwrap_or_default()));
+                        }
+                    }
+                }
+            }
+        }
+        vterm::VTERM_PROP_CURSORVISIBLE => {
+            let visible = unsafe { val.boolean } != 0;
+            if let Some(ref tx) = *ctx.event_tx.read() {
+                let _ = tx.send(TermEvent::CursorVisibilityChanged(visible));
+            }
+        }
+        vterm::VTERM_PROP_ALTSCREEN => {
+            let active = unsafe { val.boolean } != 0;
+            if let Some(ref tx) = *ctx.event_tx.read() {
+                let _ = tx.send(TermEvent::AltScreenChanged(active));
+            }
+        }
+        vterm::VTERM_PROP_REVERSE => {
+            let reverse = unsafe { val.boolean } != 0;
+            if let Some(ref tx) = *ctx.event_tx.read() {
+                let _ = tx.send(TermEvent::ReverseVideoChanged(reverse));
+            }
+        }
+        _ => {}
+    }
+    1
+}
+
+#[cfg(feature = "backend-libvterm")]
+unsafe extern "C" fn bell_callback(user: *mut c_void) -> c_int {
+    if user.is_null() { return 0; }
+    let ctx = unsafe { &*(user as *const CallbackContext) };
+    if let Some(ref tx) = *ctx.event_tx.read() {
+        let _ = tx.send(TermEvent::Bell);
+    }
+    1
+}
+
 impl LibvtermBackend {
     pub fn set_event_sender(&self, tx: EventSender) {
         #[cfg(feature = "backend-libvterm")]
         {
             *self.ctx().event_tx.write() = Some(tx);
+        }
+    }
+    
+    pub fn is_invalidated(&self) -> bool {
+        #[cfg(feature = "backend-libvterm")]
+        {
+            self.ctx().state.read().is_invalidated
+        }
+        #[cfg(not(feature = "backend-libvterm"))]
+        false
+    }
+    
+    pub fn clear_invalidated(&self) {
+        #[cfg(feature = "backend-libvterm")]
+        {
+            self.ctx().state.write().is_invalidated = false;
         }
     }
 }
@@ -183,6 +269,7 @@ impl VtBackend for LibvtermBackend {
                     title: None,
                     directory: None,
                     scrollback: RingScrollback::new(10000),
+                    is_invalidated: true,
                 }),
                 event_tx: RwLock::new(None),
             }));
@@ -191,8 +278,8 @@ impl VtBackend for LibvtermBackend {
                 damage: Some(damage_callback),
                 moverect: Some(moverect_callback),
                 movecursor: Some(movecursor_callback),
-                settermprop: None,
-                bell: None,
+                settermprop: Some(settermprop_callback),
+                bell: Some(bell_callback),
                 resize: None,
                 sb_pushline: Some(sb_pushline_callback),
                 sb_popline: Some(sb_popline_callback),
@@ -257,6 +344,9 @@ impl VtBackend for LibvtermBackend {
             let pos = vterm::VTermPos { row: screen_row, col: col as i32 };
             let mut cell = std::mem::zeroed::<vterm::VTermScreenCell>();
             vterm::vterm_screen_get_cell(self.screen, pos, &mut cell);
+            
+            self.convert_color_to_rgb(&mut cell.fg);
+            self.convert_color_to_rgb(&mut cell.bg);
             
             let c = if cell.chars[0] == 0 { ' ' } else { 
                 char::from_u32(cell.chars[0]).unwrap_or(' ')
@@ -338,7 +428,7 @@ impl VtBackend for LibvtermBackend {
         None
     }
 
-    fn get_damage(&mut self) -> DamageRegion {
+    fn get_damage(&self) -> DamageRegion {
         #[cfg(feature = "backend-libvterm")]
         {
             self.ctx().state.read().damage.clone()
@@ -415,32 +505,43 @@ impl VtBackend for LibvtermBackend {
 
 #[cfg(feature = "backend-libvterm")]
 fn convert_color(c: &vterm::VTermColor) -> Color {
-    const VTERM_COLOR_DEFAULT_FG: u8 = 1;
-    const VTERM_COLOR_DEFAULT_BG: u8 = 2;
-    const VTERM_COLOR_INDEXED: u8 = 4;
-    const VTERM_COLOR_RGB: u8 = 8;
+    // From libvterm/include/vterm.h:
+    // After vterm_state_convert_color_to_rgb(), type will be RGB (0x00) with actual RGB values
+    const VTERM_COLOR_TYPE_MASK: u8 = 0x01;
+    const VTERM_COLOR_RGB: u8 = 0x00;
+    const VTERM_COLOR_INDEXED: u8 = 0x01;
+    const VTERM_COLOR_DEFAULT_FG: u8 = 0x02;
+    const VTERM_COLOR_DEFAULT_BG: u8 = 0x04;
     
-    if (c.type_ & VTERM_COLOR_DEFAULT_FG) != 0 || (c.type_ & VTERM_COLOR_DEFAULT_BG) != 0 {
-        return Color::Default;
+    unsafe {
+        let type_ = c.type_;
+        
+        if (type_ & VTERM_COLOR_DEFAULT_FG) != 0 || (type_ & VTERM_COLOR_DEFAULT_BG) != 0 {
+            return Color::Default;
+        }
+        
+        let color_type = type_ & VTERM_COLOR_TYPE_MASK;
+        if color_type == VTERM_COLOR_INDEXED {
+            return Color::Indexed(c.indexed.idx);
+        }
+        if color_type == VTERM_COLOR_RGB {
+            let rgb = c.rgb;
+            return Color::Rgb(rgb.red, rgb.green, rgb.blue);
+        }
+        
+        Color::Default
     }
-    if (c.type_ & VTERM_COLOR_RGB) != 0 {
-        return Color::Rgb(c.red, c.green, c.blue);
-    }
-    if (c.type_ & VTERM_COLOR_INDEXED) != 0 {
-        return Color::Indexed(c.index);
-    }
-    Color::Default
 }
 
 #[cfg(feature = "backend-libvterm")]
 fn convert_attrs(a: &vterm::VTermScreenCellAttrs) -> CellAttrs {
     let mut attrs = CellAttrs::empty();
-    if a.bold != 0 { attrs |= CellAttrs::BOLD; }
-    if a.italic != 0 { attrs |= CellAttrs::ITALIC; }
-    if a.underline != 0 { attrs |= CellAttrs::UNDERLINE; }
-    if a.blink != 0 { attrs |= CellAttrs::BLINK; }
-    if a.reverse != 0 { attrs |= CellAttrs::REVERSE; }
-    if a.strike != 0 { attrs |= CellAttrs::STRIKE; }
+    if a.bold() { attrs |= CellAttrs::BOLD; }
+    if a.italic() { attrs |= CellAttrs::ITALIC; }
+    if a.underline() != 0 { attrs |= CellAttrs::UNDERLINE; }
+    if a.blink() { attrs |= CellAttrs::BLINK; }
+    if a.reverse() { attrs |= CellAttrs::REVERSE; }
+    if a.strike() { attrs |= CellAttrs::STRIKE; }
     attrs
 }
 

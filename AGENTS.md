@@ -576,7 +576,142 @@ emacs-vtermrs/
 
 ---
 
-## 8. 참고 자료
+## 8. 현재 구현 상태 및 변경 이력
+
+### 8.1 아키텍처 결정 사항
+
+**PTY 관리: Emacs 위임 방식 채택**
+
+초기에는 Rust에서 PTY를 직접 관리하려 했으나, 기존 `vterm.el`과의 호환성을 위해 **Emacs가 PTY를 관리**하는 방식으로 변경했습니다.
+
+```
+[현재 아키텍처]
+
+┌─────────────────────────────────────────────────────────────┐
+│                      Emacs (elisp)                          │
+│  ┌─────────────────────────────────────────────────────┐    │
+│  │  vterm-mode                                          │    │
+│  │  - make-process로 shell 실행                         │    │
+│  │  - process filter (vterm--filter)로 출력 수신        │    │
+│  │  - process-send-string으로 입력 전송                 │    │
+│  └─────────────────────────────────────────────────────┘    │
+│                           │                                  │
+│                           ▼                                  │
+│  ┌─────────────────────────────────────────────────────┐    │
+│  │  vterm-module (Rust)                                 │    │
+│  │  - VT 파싱만 담당 (libvterm)                         │    │
+│  │  - 키보드 입력 → 이스케이프 시퀀스 변환              │    │
+│  │  - 화면 상태 관리 및 렌더링                          │    │
+│  └─────────────────────────────────────────────────────┘    │
+└─────────────────────────────────────────────────────────────┘
+```
+
+**데이터 흐름:**
+
+1. **Shell → Emacs → Rust (출력)**
+   ```
+   Shell stdout → Emacs process filter → vterm--write-input → libvterm parser → Screen state
+   ```
+
+2. **User → Rust → Emacs → Shell (입력)**
+   ```
+   Key press → vterm--update → libvterm keyboard → output_read() → vterm--flush-output → Shell stdin
+   ```
+
+### 8.2 구현 완료 항목
+
+| 항목 | 파일 | 설명 |
+|------|------|------|
+| VtBackend trait | `src/backend/mod.rs` | 추상화된 VT 백엔드 인터페이스 |
+| LibvtermBackend | `src/backend/libvterm.rs` | libvterm FFI 래핑 |
+| Ring buffer scrollback | `src/scrollback.rs` | O(1) push/pop 스크롤백 |
+| Event channel | `src/event.rs` | crossbeam 기반 비동기 이벤트 |
+| Batch renderer | `src/renderer.rs` | Rayon 병렬 렌더링 (snapshot 기반) |
+| Emacs interface | `src/lib.rs` | vterm--new, vterm--update 등 |
+| ERT 테스트 | `test/vterm-test.el` | 18개 테스트 케이스 |
+
+### 8.3 libvterm 콜백 구현 상태
+
+| 콜백 | 상태 | 이벤트 |
+|------|------|--------|
+| damage | ✅ | `TermEvent::Damage` |
+| moverect | ✅ | damage 영역 확장 |
+| movecursor | ✅ | `TermEvent::CursorMoved` |
+| settermprop | ✅ | `TermEvent::TitleChanged`, `CursorVisibilityChanged`, `AltScreenChanged`, `ReverseVideoChanged` |
+| bell | ✅ | `TermEvent::Bell` |
+| resize | ❌ | 미구현 |
+| sb_pushline | ✅ | `TermEvent::ScrollbackPush` |
+| sb_popline | ✅ | 스크롤백 복원 |
+| sb_clear | ✅ | 스크롤백 초기화 |
+
+### 8.4 Thread-Safety 설계
+
+| 컴포넌트 | Thread-Safe | 구현 방식 |
+|----------|-------------|-----------|
+| EventChannel | ✅ | `crossbeam-channel` + `AtomicBool` |
+| RingScrollback | ✅ | 내부 `Vec` (단일 소유권) |
+| LibvtermBackend | ⚠️ | `RwLock`으로 보호, 단일 스레드 접근 권장 |
+| ScreenSnapshot | ✅ | 불변 데이터, Rayon 병렬 처리 가능 |
+| CallbackContext | ✅ | `Box::into_raw` + `RwLock<BackendState>` |
+
+**Rayon 병렬 렌더링 안전성:**
+```rust
+// libvterm은 thread-safe하지 않으므로 snapshot 방식 사용
+let snapshot = backend.snapshot_screen();  // 단일 스레드에서 수집
+(0..snapshot.rows).into_par_iter()         // 병렬 처리 안전
+    .map(|row| render_row_from_snapshot(&snapshot, row))
+    .collect()
+```
+
+### 8.5 vterm.el 수정 사항
+
+`vterm-send-key` 함수에서 `vterm--update` 반환값을 process에 전송하도록 수정:
+
+```elisp
+(defun vterm-send-key (key &optional shift meta ctrl accept-proc-output)
+  (when vterm--term
+    (let ((output (vterm--update vterm--term key shift meta ctrl)))
+      (when (and output (stringp output) vterm--process)
+        (vterm--flush-output output)))  ;; 추가된 부분
+    ...))
+```
+
+### 8.6 vterm.el 추가 수정 사항
+
+`vterm--filter` 함수에서 `vterm--invalidate` 호출 추가:
+
+```elisp
+;; vterm--filter 끝부분
+(vterm--update vterm--term)
+(vterm--invalidate)))  ;; 추가됨 - 화면 갱신 트리거
+```
+
+이 수정이 없으면 shell 출력이 VT 파서에 전달되어도 Emacs 버퍼가 업데이트되지 않습니다.
+
+### 8.7 알려진 이슈
+
+1. ~~**Shell이 시작되지 않는 문제**~~: 해결됨. `vterm-send-key`에서 키보드 출력을 process에 전송하고, `vterm--filter`에서 `vterm--invalidate` 호출.
+
+2. **Emacs 27 지원**: `open_channel`은 Emacs 28+ 전용. timer polling fallback 필요.
+
+3. **Windows 지원**: 현재 Unix 전용. `open_channel` 대체 메커니즘 필요.
+
+### 8.8 테스트 실행 방법
+
+```bash
+# Rust 단위 테스트
+cargo test
+
+# ERT 테스트
+./run_test.sh
+
+# 또는 직접 실행
+emacs -Q --batch -L . -L test -l ert -l vterm-test.el -f ert-run-tests-batch-and-exit
+```
+
+---
+
+## 9. 참고 자료
 
 - [emacs-module-rs](https://github.com/ubolonton/emacs-module-rs)
 - [libvterm-rs](https://github.com/ajh/libvterm-rs)

@@ -61,3 +61,11 @@ emacs -Q -L "$PROJECT_ROOT" -L . --batch \
               (error (message \"[FAILURE] %s\" err) (kill-emacs 1)))"
 
 popd >/dev/null
+
+# 6. Run ERT tests
+echo ""
+echo "Running ERT tests..."
+emacs -Q -L "$PROJECT_ROOT" -L "$PROJECT_ROOT/test" --batch \
+	-l ert \
+	-l vterm-test.el \
+	-f ert-run-tests-batch-and-exit

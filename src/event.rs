@@ -14,6 +14,9 @@ pub enum TermEvent {
     Bell,
     ScrollbackPush,
     ProcessExited(i32),
+    CursorVisibilityChanged(bool),
+    AltScreenChanged(bool),
+    ReverseVideoChanged(bool),
 }
 
 pub struct EventChannel {
