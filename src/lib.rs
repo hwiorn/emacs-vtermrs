@@ -1,10 +1,10 @@
-use emacs::{defun, Env, Result, Value, IntoLisp};
-use emacs::raw::emacs_value;
 use emacs::func::Manage;
-use std::sync::Arc;
+use emacs::raw::emacs_value;
+use emacs::{Env, IntoLisp, Result, Value, defun};
 use parking_lot::RwLock;
 use std::ffi::c_void;
 use std::os::unix::io::RawFd;
+use std::sync::Arc;
 
 mod backend;
 mod event;
@@ -14,16 +14,18 @@ mod scrollback;
 mod term;
 mod utils;
 
-use crate::term::Term;
 use crate::backend::libvterm::LibvtermBackend;
-use crate::backend::{VtBackend, Modifiers, TermKey};
+use crate::backend::{Modifiers, TermKey, VtBackend};
+use crate::term::Term;
 
 emacs::plugin_is_GPL_compatible!();
 
 type TermHandle = Arc<RwLock<Term>>;
 
 unsafe extern "C" fn term_finalizer(ptr: *mut c_void) {
-    unsafe { let _ = Box::from_raw(ptr as *mut TermHandle); }
+    unsafe {
+        let _ = Box::from_raw(ptr as *mut TermHandle);
+    }
 }
 
 #[emacs::module(name = "vterm-module", defun_prefix = "vterm", separator = "--")]
@@ -36,20 +38,34 @@ fn init(env: &Env) -> Result<()> {
     ) -> emacs_value {
         let env_ref = unsafe { &*env };
         let args_slice = unsafe { std::slice::from_raw_parts(args, nargs as usize) };
-        
+
         let term_ptr = unsafe { (env_ref.get_user_ptr.unwrap())(env, args_slice[0]) };
         let handle = unsafe { &*(term_ptr as *mut TermHandle) };
         let term = handle.read();
-        
+
         if nargs > 1 {
             let mut key_len: isize = 0;
-            unsafe { (env_ref.copy_string_contents.unwrap())(env, args_slice[1], std::ptr::null_mut(), &mut key_len) };
-            
+            unsafe {
+                (env_ref.copy_string_contents.unwrap())(
+                    env,
+                    args_slice[1],
+                    std::ptr::null_mut(),
+                    &mut key_len,
+                )
+            };
+
             if key_len > 1 {
                 let mut key_buf = vec![0u8; key_len as usize];
-                unsafe { (env_ref.copy_string_contents.unwrap())(env, args_slice[1], key_buf.as_mut_ptr() as *mut i8, &mut key_len) };
+                unsafe {
+                    (env_ref.copy_string_contents.unwrap())(
+                        env,
+                        args_slice[1],
+                        key_buf.as_mut_ptr() as *mut i8,
+                        &mut key_len,
+                    )
+                };
                 let key_str = String::from_utf8_lossy(&key_buf[..key_len as usize - 1]);
-                
+
                 let mut modifiers = Modifiers::empty();
                 if nargs > 2 && unsafe { (env_ref.is_not_nil.unwrap())(env, args_slice[2]) } {
                     modifiers |= Modifiers::SHIFT;
@@ -60,19 +76,19 @@ fn init(env: &Env) -> Result<()> {
                 if nargs > 4 && unsafe { (env_ref.is_not_nil.unwrap())(env, args_slice[4]) } {
                     modifiers |= Modifiers::CTRL;
                 }
-                
+
                 {
                     let mut backend = term.backend.write();
                     process_key(&mut *backend, &key_str, modifiers);
                 }
             }
         }
-        
+
         let intern = env_ref.intern.unwrap();
         let funcall = env_ref.funcall.unwrap();
         let make_string = env_ref.make_string.unwrap();
         let make_integer = env_ref.make_integer.unwrap();
-        
+
         let mut buf = [0u8; 4096];
         let mut output = Vec::new();
         loop {
@@ -82,30 +98,40 @@ fn init(env: &Env) -> Result<()> {
             }
             output.extend_from_slice(&buf[..n]);
         }
-        
+
         if !output.is_empty() {
-            let flush_output_sym = unsafe { intern(env, b"vterm--flush-output\0".as_ptr() as *const i8) };
-            let output_str = unsafe { make_string(env, output.as_ptr() as *const i8, output.len() as isize) };
+            let flush_output_sym =
+                unsafe { intern(env, b"vterm--flush-output\0".as_ptr() as *const i8) };
+            let output_str =
+                unsafe { make_string(env, output.as_ptr() as *const i8, output.len() as isize) };
             let mut args = [output_str];
             unsafe { funcall(env, flush_output_sym, 1, args.as_mut_ptr()) };
         }
-        
+
         let is_invalidated = {
             let backend = term.backend.read();
             backend.is_invalidated()
         };
-        
+
         if is_invalidated {
-            let invalidate_sym = unsafe { intern(env, b"vterm--invalidate\0".as_ptr() as *const i8) };
+            let invalidate_sym =
+                unsafe { intern(env, b"vterm--invalidate\0".as_ptr() as *const i8) };
             unsafe { funcall(env, invalidate_sym, 0, std::ptr::null_mut()) };
         }
-        
+
         unsafe { make_integer(env, 0) }
     }
-    
-    let func = unsafe { env.make_function(raw_update, 1..5, "Process key and update terminal.", std::ptr::null_mut())? };
+
+    let func = unsafe {
+        env.make_function(
+            raw_update,
+            1..5,
+            "Process key and update terminal.",
+            std::ptr::null_mut(),
+        )?
+    };
     env.call("fset", (env.intern("vterm--update")?, func))?;
-    
+
     Ok(())
 }
 
@@ -124,13 +150,34 @@ fn new<'a>(
     let rows = rows as u16;
     let cols = cols as u16;
 
-    let backend = LibvtermBackend::new(rows, cols)?;
+    let backend_sym = env.call("symbol-value", [env.intern("vterm-ext-backend")?]);
+    let backend_name: String = backend_sym
+        .ok()
+        .and_then(|v| env.call("symbol-name", [v]).ok())
+        .and_then(|v| v.into_rust().ok())
+        .unwrap_or_else(|| "libvterm".to_string());
+
+    let backend = match backend_name.as_str() {
+        "termwiz" => {
+            env.message("vterm: termwiz backend not yet implemented, using libvterm")?;
+            LibvtermBackend::new(rows, cols)?
+        }
+        "ghostty" => {
+            env.message("vterm: ghostty backend not yet implemented, using libvterm")?;
+            LibvtermBackend::new(rows, cols)?
+        }
+        _ => LibvtermBackend::new(rows, cols)?,
+    };
+
     let term = Term::new(backend, rows, cols)?;
     let handle = Arc::new(RwLock::new(term));
     let boxed_handle = Box::new(handle);
 
     unsafe {
-        env.make_user_ptr(Some(term_finalizer), Box::into_raw(boxed_handle) as *mut c_void)
+        env.make_user_ptr(
+            Some(term_finalizer),
+            Box::into_raw(boxed_handle) as *mut c_void,
+        )
     }
 }
 
@@ -185,9 +232,9 @@ fn write_input<'a>(env: &'a Env, term_handle: Value<'a>, input: String) -> Resul
     let ptr = term_handle.get_user_ptr()?;
     let handle = unsafe { &*(ptr as *mut TermHandle) };
     let term = handle.read();
-    
+
     term.write_input(input.as_bytes())?;
-    
+
     0i64.into_lisp(env)
 }
 
@@ -196,19 +243,43 @@ fn redraw<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
     let ptr = term_handle.get_user_ptr()?;
     let handle = unsafe { &*(ptr as *mut TermHandle) };
     let term = handle.read();
-    
-    let mut backend = term.backend.write();
-    
-    if backend.is_invalidated() {
-        let damage = backend.get_damage();
-        if damage.is_full_redraw {
-            let mut renderer = term.renderer.lock();
-            renderer.render_and_flush(env, &*backend, &damage)?;
-            backend.clear_damage();
+
+    let events = term.drain_events();
+    let mut sb_count = 0i64;
+    let mut alt_screen_change: Option<bool> = None;
+
+    for event in events {
+        match event {
+            crate::event::TermEvent::ScrollbackPush => sb_count += 1,
+            crate::event::TermEvent::AltScreenChanged(active) => alt_screen_change = Some(active),
+            _ => {}
         }
+    }
+
+    let mut backend = term.backend.write();
+    let height = backend.get_rows() as i64;
+
+    if backend.is_invalidated() {
+        let mut damage = backend.get_damage();
+        let mut renderer = term.renderer.lock();
+
+        if let Some(active) = alt_screen_change {
+            if renderer.set_alt_screen(active, height) {
+                damage.start_row = 0;
+                damage.end_row = height as u16;
+                damage.is_full_redraw = true;
+            }
+        }
+
+        if sb_count > 0 && !renderer.is_alt_screen() {
+            renderer.add_scrollback_pending(sb_count);
+        }
+
+        renderer.render_and_flush(env, &*backend, &damage)?;
+        backend.clear_damage();
         backend.clear_invalidated();
     }
-    
+
     env.intern("nil")
 }
 
@@ -217,12 +288,12 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
     let ptr = term_handle.get_user_ptr()?;
     let handle = unsafe { &*(ptr as *mut TermHandle) };
     let term = handle.read();
-    
+
     let events = term.drain_events();
     if events.is_empty() {
         return env.intern("nil");
     }
-    
+
     let mut has_damage = false;
     for event in events {
         match event {
@@ -239,7 +310,7 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
             _ => {}
         }
     }
-    
+
     if has_damage {
         drop(term);
         let term = handle.read();
@@ -251,7 +322,7 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
             backend.clear_damage();
         }
     }
-    
+
     env.intern("t")
 }
 
@@ -260,9 +331,13 @@ fn set_size<'a>(env: &'a Env, term_handle: Value<'a>, rows: i64, cols: i64) -> R
     let ptr = term_handle.get_user_ptr()?;
     let handle = unsafe { &*(ptr as *mut TermHandle) };
     let mut term = handle.write();
-    
+
     term.resize(rows as u16, cols as u16)?;
-    
+    term.renderer.lock().handle_resize(rows);
+
+    drop(term);
+    env.call("vterm--invalidate", [])?;
+
     env.intern("nil")
 }
 
@@ -290,7 +365,7 @@ fn get_icrnl(_env: &Env, _term_handle: Value<'_>) -> Result<bool> {
 struct EmacsEnv28 {
     size: isize,
     private_members: *mut c_void,
-    
+
     make_global_ref: *mut c_void,
     free_global_ref: *mut c_void,
     non_local_exit_check: *mut c_void,
@@ -318,15 +393,15 @@ struct EmacsEnv28 {
     vec_get: *mut c_void,
     vec_set: *mut c_void,
     vec_size: *mut c_void,
-    
+
     should_quit: *mut c_void,
-    
+
     process_input: *mut c_void,
     extract_time: *mut c_void,
     make_time: *mut c_void,
     extract_big_integer: *mut c_void,
     make_big_integer: *mut c_void,
-    
+
     get_function_finalizer: *mut c_void,
     set_function_finalizer: *mut c_void,
     open_channel: Option<unsafe extern "C" fn(*mut c_void, emacs_value) -> i32>,
@@ -335,60 +410,67 @@ struct EmacsEnv28 {
 }
 
 #[defun]
-fn set_channel<'a>(env: &'a Env, term_handle: Value<'a>, pipe_process: Value<'a>) -> Result<Value<'a>> {
+fn set_channel<'a>(
+    env: &'a Env,
+    term_handle: Value<'a>,
+    pipe_process: Value<'a>,
+) -> Result<Value<'a>> {
     let ptr = term_handle.get_user_ptr()?;
     let handle = unsafe { &*(ptr as *mut TermHandle) };
     let term = handle.read();
-    
+
     let fd = open_channel_raw(env, pipe_process)?;
     term.event_channel.set_channel_fd(fd);
-    
+
     env.intern("nil")
 }
 
 fn open_channel_raw(env: &Env, process: Value<'_>) -> Result<RawFd> {
     unsafe {
         let raw_env = env.raw();
-        
+
         let size_ptr = raw_env as *const isize;
         let actual_size = *size_ptr;
         let ptr_size = std::mem::size_of::<*mut c_void>();
-        
+
         let open_channel_index = 37;
         let open_channel_offset = ptr_size * open_channel_index;
-        
+
         if (actual_size as usize) <= open_channel_offset {
             return Err(emacs::Error::msg(format!(
                 "open_channel requires Emacs 28+ (env size: {}, offset: {})",
                 actual_size, open_channel_offset
             )));
         }
-        
+
         type OpenChannelFn = unsafe extern "C" fn(*mut c_void, emacs_value) -> i32;
-        let fn_ptr = (raw_env as *const u8).add(open_channel_offset) as *const Option<OpenChannelFn>;
-        
+        let fn_ptr =
+            (raw_env as *const u8).add(open_channel_offset) as *const Option<OpenChannelFn>;
+
         if let Some(open_channel_fn) = *fn_ptr {
             // Value<'e> struct layout: { env: &'e Env, raw: emacs_value } (Rust reordered fields)
             // raw is at offset 8 (after the env pointer)
             let value_ptr = &process as *const Value<'_> as *const u8;
             let process_raw = *((value_ptr.add(8)) as *const emacs_value);
-            
+
             // Clear any pending non-local exit before calling
             let non_local_exit_clear_index = 5;
             let non_local_exit_clear_offset = ptr_size * non_local_exit_clear_index;
             type NonLocalExitClearFn = unsafe extern "C" fn(*mut c_void);
-            let clear_fn_ptr = (raw_env as *const u8).add(non_local_exit_clear_offset) as *const Option<NonLocalExitClearFn>;
+            let clear_fn_ptr = (raw_env as *const u8).add(non_local_exit_clear_offset)
+                as *const Option<NonLocalExitClearFn>;
             if let Some(clear_fn) = *clear_fn_ptr {
                 clear_fn(raw_env as *mut c_void);
             }
-            
+
             let fd = open_channel_fn(raw_env as *mut c_void, process_raw);
-            
+
             // Check for non-local exit after the call
             let non_local_exit_check_index = 4;
             let non_local_exit_check_offset = ptr_size * non_local_exit_check_index;
             type NonLocalExitCheckFn = unsafe extern "C" fn(*mut c_void) -> i32;
-            let check_fn_ptr = (raw_env as *const u8).add(non_local_exit_check_offset) as *const Option<NonLocalExitCheckFn>;
+            let check_fn_ptr = (raw_env as *const u8).add(non_local_exit_check_offset)
+                as *const Option<NonLocalExitCheckFn>;
             if let Some(check_fn) = *check_fn_ptr {
                 let exit_status = check_fn(raw_env as *mut c_void);
                 if exit_status != 0 {
@@ -401,9 +483,12 @@ fn open_channel_raw(env: &Env, process: Value<'_>) -> Result<RawFd> {
                     )));
                 }
             }
-            
+
             if fd < 0 {
-                return Err(emacs::Error::msg(format!("open_channel returned fd={}", fd)));
+                return Err(emacs::Error::msg(format!(
+                    "open_channel returned fd={}",
+                    fd
+                )));
             }
             Ok(fd)
         } else {

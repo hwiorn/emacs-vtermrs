@@ -1,19 +1,22 @@
+use super::{Cell, CellAttrs, Color, CursorPos, DamageRegion, Modifiers, TermKey, VtBackend};
 use anyhow::Result;
 use parking_lot::RwLock;
 use std::os::raw::{c_int, c_void};
-use super::{VtBackend, Cell, CursorPos, DamageRegion, Modifiers, TermKey, Color, CellAttrs};
 
 #[cfg(feature = "backend-libvterm")]
 use super::vterm_ffi as vterm;
 
+use crate::event::{EventSender, TermEvent};
 #[cfg(feature = "backend-libvterm")]
-use crate::scrollback::{RingScrollback, ScrollbackLine};
-use crate::event::{TermEvent, EventSender};
+use crate::scrollback::{
+    RingScrollback, ScrollbackLine, convert_vterm_attrs, convert_vterm_color_with_state,
+};
 
 #[cfg(feature = "backend-libvterm")]
 struct CallbackContext {
     state: RwLock<BackendState>,
     event_tx: RwLock<Option<EventSender>>,
+    vterm_state: *mut vterm::VTermState,
 }
 
 #[cfg(feature = "backend-libvterm")]
@@ -54,7 +57,7 @@ impl LibvtermBackend {
     fn ctx(&self) -> &CallbackContext {
         unsafe { &*self.ctx }
     }
-    
+
     fn convert_color_to_rgb(&self, col: &mut vterm::VTermColor) {
         unsafe {
             vterm::vterm_state_convert_color_to_rgb(self.vterm_state, col);
@@ -64,13 +67,15 @@ impl LibvtermBackend {
 
 #[cfg(feature = "backend-libvterm")]
 unsafe extern "C" fn damage_callback(rect: vterm::VTermRect, user: *mut c_void) -> c_int {
-    if user.is_null() { return 0; }
+    if user.is_null() {
+        return 0;
+    }
     let ctx = unsafe { &*(user as *const CallbackContext) };
     let mut guard = ctx.state.write();
-    
+
     let start = rect.start_row as u16;
     let end = rect.end_row as u16;
-    
+
     if guard.damage.is_full_redraw {
         guard.damage.start_row = guard.damage.start_row.min(start);
         guard.damage.end_row = guard.damage.end_row.max(end);
@@ -80,22 +85,31 @@ unsafe extern "C" fn damage_callback(rect: vterm::VTermRect, user: *mut c_void) 
         guard.damage.is_full_redraw = true;
     }
     guard.is_invalidated = true;
-    
+
     if let Some(ref tx) = *ctx.event_tx.read() {
-        let _ = tx.send(TermEvent::Damage { start_row: start, end_row: end });
+        let _ = tx.send(TermEvent::Damage {
+            start_row: start,
+            end_row: end,
+        });
     }
     1
 }
 
 #[cfg(feature = "backend-libvterm")]
-unsafe extern "C" fn moverect_callback(dest: vterm::VTermRect, src: vterm::VTermRect, user: *mut c_void) -> c_int {
-    if user.is_null() { return 0; }
+unsafe extern "C" fn moverect_callback(
+    dest: vterm::VTermRect,
+    src: vterm::VTermRect,
+    user: *mut c_void,
+) -> c_int {
+    if user.is_null() {
+        return 0;
+    }
     let ctx = unsafe { &*(user as *const CallbackContext) };
     let mut guard = ctx.state.write();
-    
+
     let start = dest.start_row.min(src.start_row) as u16;
     let end = dest.end_row.max(src.end_row) as u16;
-    
+
     guard.damage.start_row = guard.damage.start_row.min(start);
     guard.damage.end_row = guard.damage.end_row.max(end);
     guard.damage.is_full_redraw = true;
@@ -104,37 +118,53 @@ unsafe extern "C" fn moverect_callback(dest: vterm::VTermRect, src: vterm::VTerm
 }
 
 #[cfg(feature = "backend-libvterm")]
-unsafe extern "C" fn movecursor_callback(pos: vterm::VTermPos, oldpos: vterm::VTermPos, _visible: c_int, user: *mut c_void) -> c_int {
-    if user.is_null() { return 0; }
+unsafe extern "C" fn movecursor_callback(
+    pos: vterm::VTermPos,
+    oldpos: vterm::VTermPos,
+    _visible: c_int,
+    user: *mut c_void,
+) -> c_int {
+    if user.is_null() {
+        return 0;
+    }
     let ctx = unsafe { &*(user as *const CallbackContext) };
     let mut guard = ctx.state.write();
-    
+
     guard.cursor.row = pos.row as u16;
     guard.cursor.col = pos.col as u16;
-    
+
     let old_row = oldpos.row as u16;
     let new_row = pos.row as u16;
     guard.damage.start_row = guard.damage.start_row.min(old_row).min(new_row);
     guard.damage.end_row = guard.damage.end_row.max(old_row + 1).max(new_row + 1);
     guard.damage.is_full_redraw = true;
     guard.is_invalidated = true;
-    
+
     if let Some(ref tx) = *ctx.event_tx.read() {
-        let _ = tx.send(TermEvent::CursorMoved { row: pos.row as u16, col: pos.col as u16 });
+        let _ = tx.send(TermEvent::CursorMoved {
+            row: pos.row as u16,
+            col: pos.col as u16,
+        });
     }
     1
 }
 
 #[cfg(feature = "backend-libvterm")]
-unsafe extern "C" fn sb_pushline_callback(cols: c_int, cells: *const vterm::VTermScreenCell, user: *mut c_void) -> c_int {
-    if user.is_null() { return 0; }
+unsafe extern "C" fn sb_pushline_callback(
+    cols: c_int,
+    cells: *const vterm::VTermScreenCell,
+    user: *mut c_void,
+) -> c_int {
+    if user.is_null() {
+        return 0;
+    }
     let ctx = unsafe { &*(user as *const CallbackContext) };
     let mut guard = ctx.state.write();
-    
+
     let cells_slice = unsafe { std::slice::from_raw_parts(cells, cols as usize) };
-    let line = ScrollbackLine::from_vterm_cells(cells_slice);
+    let line = ScrollbackLine::from_vterm_cells_with_state(cells_slice, ctx.vterm_state);
     guard.scrollback.push(line);
-    
+
     if let Some(ref tx) = *ctx.event_tx.read() {
         let _ = tx.send(TermEvent::ScrollbackPush);
     }
@@ -142,11 +172,17 @@ unsafe extern "C" fn sb_pushline_callback(cols: c_int, cells: *const vterm::VTer
 }
 
 #[cfg(feature = "backend-libvterm")]
-unsafe extern "C" fn sb_popline_callback(cols: c_int, cells: *mut vterm::VTermScreenCell, user: *mut c_void) -> c_int {
-    if user.is_null() { return 0; }
+unsafe extern "C" fn sb_popline_callback(
+    cols: c_int,
+    cells: *mut vterm::VTermScreenCell,
+    user: *mut c_void,
+) -> c_int {
+    if user.is_null() {
+        return 0;
+    }
     let ctx = unsafe { &*(user as *const CallbackContext) };
     let mut guard = ctx.state.write();
-    
+
     if let Some(line) = guard.scrollback.pop() {
         line.to_vterm_cells(cells, cols as usize);
         1
@@ -157,18 +193,26 @@ unsafe extern "C" fn sb_popline_callback(cols: c_int, cells: *mut vterm::VTermSc
 
 #[cfg(feature = "backend-libvterm")]
 unsafe extern "C" fn sb_clear_callback(user: *mut c_void) -> c_int {
-    if user.is_null() { return 0; }
+    if user.is_null() {
+        return 0;
+    }
     let ctx = unsafe { &*(user as *const CallbackContext) };
     ctx.state.write().scrollback.clear();
     1
 }
 
 #[cfg(feature = "backend-libvterm")]
-unsafe extern "C" fn settermprop_callback(prop: c_int, val: *mut vterm::VTermValue, user: *mut c_void) -> c_int {
-    if user.is_null() || val.is_null() { return 0; }
+unsafe extern "C" fn settermprop_callback(
+    prop: c_int,
+    val: *mut vterm::VTermValue,
+    user: *mut c_void,
+) -> c_int {
+    if user.is_null() || val.is_null() {
+        return 0;
+    }
     let ctx = unsafe { &*(user as *const CallbackContext) };
     let val = unsafe { &*val };
-    
+
     match prop {
         vterm::VTERM_PROP_TITLE => {
             let frag = unsafe { val.string };
@@ -184,7 +228,9 @@ unsafe extern "C" fn settermprop_callback(prop: c_int, val: *mut vterm::VTermVal
                     }
                     if frag.final_ != 0 {
                         if let Some(ref tx) = *ctx.event_tx.read() {
-                            let _ = tx.send(TermEvent::TitleChanged(guard.title.clone().unwrap_or_default()));
+                            let _ = tx.send(TermEvent::TitleChanged(
+                                guard.title.clone().unwrap_or_default(),
+                            ));
                         }
                     }
                 }
@@ -215,7 +261,9 @@ unsafe extern "C" fn settermprop_callback(prop: c_int, val: *mut vterm::VTermVal
 
 #[cfg(feature = "backend-libvterm")]
 unsafe extern "C" fn bell_callback(user: *mut c_void) -> c_int {
-    if user.is_null() { return 0; }
+    if user.is_null() {
+        return 0;
+    }
     let ctx = unsafe { &*(user as *const CallbackContext) };
     if let Some(ref tx) = *ctx.event_tx.read() {
         let _ = tx.send(TermEvent::Bell);
@@ -230,7 +278,7 @@ impl LibvtermBackend {
             *self.ctx().event_tx.write() = Some(tx);
         }
     }
-    
+
     pub fn is_invalidated(&self) -> bool {
         #[cfg(feature = "backend-libvterm")]
         {
@@ -239,7 +287,7 @@ impl LibvtermBackend {
         #[cfg(not(feature = "backend-libvterm"))]
         false
     }
-    
+
     pub fn clear_invalidated(&self) {
         #[cfg(feature = "backend-libvterm")]
         {
@@ -254,10 +302,10 @@ impl VtBackend for LibvtermBackend {
         unsafe {
             let vt = vterm::vterm_new(rows as i32, cols as i32);
             vterm::vterm_set_utf8(vt, 1);
-            
+
             let screen = vterm::vterm_obtain_screen(vt);
             let vterm_state = vterm::vterm_obtain_state(vt);
-            
+
             let ctx = Box::into_raw(Box::new(CallbackContext {
                 state: RwLock::new(BackendState {
                     damage: DamageRegion {
@@ -272,8 +320,9 @@ impl VtBackend for LibvtermBackend {
                     is_invalidated: true,
                 }),
                 event_tx: RwLock::new(None),
+                vterm_state,
             }));
-            
+
             let callbacks = Box::new(vterm::VTermScreenCallbacks {
                 damage: Some(damage_callback),
                 moverect: Some(moverect_callback),
@@ -285,12 +334,12 @@ impl VtBackend for LibvtermBackend {
                 sb_popline: Some(sb_popline_callback),
                 sb_clear: Some(sb_clear_callback),
             });
-            
+
             vterm::vterm_screen_set_callbacks(screen, callbacks.as_ref(), ctx as *mut c_void);
             vterm::vterm_screen_set_damage_merge(screen, vterm::VTERM_DAMAGE_SCROLL);
             vterm::vterm_screen_enable_altscreen(screen, 1);
             vterm::vterm_screen_reset(screen, 1);
-            
+
             Ok(Self {
                 vt,
                 screen,
@@ -318,14 +367,15 @@ impl VtBackend for LibvtermBackend {
         Ok(())
     }
 
-    fn get_cell(&self, row: u16, col: u16) -> Cell {
+    fn get_cell(&self, row: i32, col: u16) -> Cell {
         #[cfg(feature = "backend-libvterm")]
         unsafe {
-            let guard = self.ctx().state.read();
-            let scrollback_size = guard.scrollback.len();
-            
-            if (row as usize) < scrollback_size {
-                if let Some(line) = guard.scrollback.get(row as usize) {
+            if row < 0 {
+                let guard = self.ctx().state.read();
+                // row -1 is the most recent line (index 0 in RingScrollback)
+                let index = (-row - 1) as usize;
+
+                if let Some(line) = guard.scrollback.get(index) {
                     if (col as usize) < line.cells.len() {
                         return line.cells[col as usize].clone();
                     }
@@ -338,26 +388,36 @@ impl VtBackend for LibvtermBackend {
                     attrs: CellAttrs::empty(),
                 };
             }
-            drop(guard);
-            
-            let screen_row = row as i32 - scrollback_size as i32;
-            let pos = vterm::VTermPos { row: screen_row, col: col as i32 };
+
             let mut cell = std::mem::zeroed::<vterm::VTermScreenCell>();
-            vterm::vterm_screen_get_cell(self.screen, pos, &mut cell);
-            
-            self.convert_color_to_rgb(&mut cell.fg);
-            self.convert_color_to_rgb(&mut cell.bg);
-            
-            let c = if cell.chars[0] == 0 { ' ' } else { 
-                char::from_u32(cell.chars[0]).unwrap_or(' ')
-            };
-            
+            vterm::vterm_screen_get_cell(
+                self.screen,
+                vterm::VTermPos {
+                    row: row as c_int,
+                    col: col as c_int,
+                },
+                &mut cell,
+            );
+
+            let mut chars = ['\0'; 6];
+            let mut i = 0;
+            while i < 6 && cell.chars[i] != 0 {
+                if let Some(c) = std::char::from_u32(cell.chars[i]) {
+                    chars[i] = c;
+                }
+                i += 1;
+            }
+
+            let fg = convert_vterm_color_with_state(&cell.fg, self.vterm_state);
+            let bg = convert_vterm_color_with_state(&cell.bg, self.vterm_state);
+            let attrs = convert_vterm_attrs(&cell.attrs);
+
             Cell {
-                char: c,
-                width: cell.width.max(1) as u8,
-                fg: convert_color(&cell.fg),
-                bg: convert_color(&cell.bg),
-                attrs: convert_attrs(&cell.attrs),
+                char: chars[0],
+                width: cell.width as u8,
+                fg,
+                bg,
+                attrs,
             }
         }
         #[cfg(not(feature = "backend-libvterm"))]
@@ -369,7 +429,7 @@ impl VtBackend for LibvtermBackend {
             attrs: CellAttrs::empty(),
         }
     }
-    
+
     fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
         #[cfg(feature = "backend-libvterm")]
         unsafe {
@@ -377,11 +437,12 @@ impl VtBackend for LibvtermBackend {
             vterm::vterm_screen_flush_damage(self.screen);
             self.rows = rows;
             self.cols = cols;
-            
+
             let mut guard = self.ctx().state.write();
             guard.damage.start_row = 0;
             guard.damage.end_row = rows;
             guard.damage.is_full_redraw = true;
+            guard.is_invalidated = true;
         }
         #[cfg(not(feature = "backend-libvterm"))]
         {
@@ -400,10 +461,37 @@ impl VtBackend for LibvtermBackend {
         CursorPos { row: 0, col: 0 }
     }
 
-    fn is_eol(&self, row: u16, col: u16) -> bool {
+    fn is_eol(&self, row: i32, col: u16) -> bool {
         #[cfg(feature = "backend-libvterm")]
         unsafe {
-            let pos = vterm::VTermPos { row: row as i32, col: col as i32 };
+            if row < 0 {
+                // For scrollback, we assume not EOL for now, or check the line
+                // But libvterm's is_eol checks for empty cells until end of line
+                // We can implement it for scrollback line
+                let guard = self.ctx().state.read();
+                let index = (-row - 1) as usize;
+                if let Some(line) = guard.scrollback.get(index) {
+                    // Check if all cells from col to end are empty
+                    if (col as usize) >= line.cells.len() {
+                        return true;
+                    }
+                    // Simple check: if wrapped, it's not EOL unless it's the last part?
+                    // Actually is_eol means "rest of line is empty"
+                    // We can check cells
+                    for i in (col as usize)..line.cells.len() {
+                        if line.cells[i].char != ' ' && line.cells[i].char != '\0' {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                return true;
+            }
+
+            let pos = vterm::VTermPos {
+                row: row as c_int,
+                col: col as c_int,
+            };
             vterm::vterm_screen_is_eol(self.screen, pos) != 0
         }
         #[cfg(not(feature = "backend-libvterm"))]
@@ -512,14 +600,14 @@ fn convert_color(c: &vterm::VTermColor) -> Color {
     const VTERM_COLOR_INDEXED: u8 = 0x01;
     const VTERM_COLOR_DEFAULT_FG: u8 = 0x02;
     const VTERM_COLOR_DEFAULT_BG: u8 = 0x04;
-    
+
     unsafe {
         let type_ = c.type_;
-        
+
         if (type_ & VTERM_COLOR_DEFAULT_FG) != 0 || (type_ & VTERM_COLOR_DEFAULT_BG) != 0 {
             return Color::Default;
         }
-        
+
         let color_type = type_ & VTERM_COLOR_TYPE_MASK;
         if color_type == VTERM_COLOR_INDEXED {
             return Color::Indexed(c.indexed.idx);
@@ -528,7 +616,7 @@ fn convert_color(c: &vterm::VTermColor) -> Color {
             let rgb = c.rgb;
             return Color::Rgb(rgb.red, rgb.green, rgb.blue);
         }
-        
+
         Color::Default
     }
 }
@@ -536,21 +624,39 @@ fn convert_color(c: &vterm::VTermColor) -> Color {
 #[cfg(feature = "backend-libvterm")]
 fn convert_attrs(a: &vterm::VTermScreenCellAttrs) -> CellAttrs {
     let mut attrs = CellAttrs::empty();
-    if a.bold() { attrs |= CellAttrs::BOLD; }
-    if a.italic() { attrs |= CellAttrs::ITALIC; }
-    if a.underline() != 0 { attrs |= CellAttrs::UNDERLINE; }
-    if a.blink() { attrs |= CellAttrs::BLINK; }
-    if a.reverse() { attrs |= CellAttrs::REVERSE; }
-    if a.strike() { attrs |= CellAttrs::STRIKE; }
+    if a.bold() {
+        attrs |= CellAttrs::BOLD;
+    }
+    if a.italic() {
+        attrs |= CellAttrs::ITALIC;
+    }
+    if a.underline() != 0 {
+        attrs |= CellAttrs::UNDERLINE;
+    }
+    if a.blink() {
+        attrs |= CellAttrs::BLINK;
+    }
+    if a.reverse() {
+        attrs |= CellAttrs::REVERSE;
+    }
+    if a.strike() {
+        attrs |= CellAttrs::STRIKE;
+    }
     attrs
 }
 
 #[cfg(feature = "backend-libvterm")]
 fn modifiers_to_vterm(m: Modifiers) -> vterm::VTermModifier {
     let mut result = vterm::VTERM_MOD_NONE;
-    if m.contains(Modifiers::SHIFT) { result |= vterm::VTERM_MOD_SHIFT; }
-    if m.contains(Modifiers::ALT) { result |= vterm::VTERM_MOD_ALT; }
-    if m.contains(Modifiers::CTRL) { result |= vterm::VTERM_MOD_CTRL; }
+    if m.contains(Modifiers::SHIFT) {
+        result |= vterm::VTERM_MOD_SHIFT;
+    }
+    if m.contains(Modifiers::ALT) {
+        result |= vterm::VTERM_MOD_ALT;
+    }
+    if m.contains(Modifiers::CTRL) {
+        result |= vterm::VTERM_MOD_CTRL;
+    }
     result
 }
 

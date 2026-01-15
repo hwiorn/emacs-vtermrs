@@ -1,11 +1,17 @@
-use std::os::raw::{c_int, c_void, c_char};
+use std::os::raw::{c_char, c_int, c_void};
 
 #[repr(C)]
-pub struct VTerm { _private: [u8; 0] }
+pub struct VTerm {
+    _private: [u8; 0],
+}
 #[repr(C)]
-pub struct VTermState { _private: [u8; 0] }
+pub struct VTermState {
+    _private: [u8; 0],
+}
 #[repr(C)]
-pub struct VTermScreen { _private: [u8; 0] }
+pub struct VTermScreen {
+    _private: [u8; 0],
+}
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -34,7 +40,7 @@ impl VTermKey {
     pub fn function(n: u8) -> c_int {
         (VTermKey::VTERM_KEY_FUNCTION_0 as c_int) + (n as c_int)
     }
-    
+
     pub fn keypad(n: u8) -> c_int {
         (VTermKey::VTERM_KEY_KP_0 as c_int) + (n as c_int)
     }
@@ -113,19 +119,45 @@ pub struct VTermScreenCellAttrs {
 }
 
 impl VTermScreenCellAttrs {
-    pub fn from_bits(bits: u32) -> Self { Self { bits } }
-    pub fn bold(&self) -> bool { (self.bits & 0x1) != 0 }
-    pub fn underline(&self) -> u8 { ((self.bits >> 1) & 0x3) as u8 }
-    pub fn italic(&self) -> bool { ((self.bits >> 3) & 0x1) != 0 }
-    pub fn blink(&self) -> bool { ((self.bits >> 4) & 0x1) != 0 }
-    pub fn reverse(&self) -> bool { ((self.bits >> 5) & 0x1) != 0 }
-    pub fn conceal(&self) -> bool { ((self.bits >> 6) & 0x1) != 0 }
-    pub fn strike(&self) -> bool { ((self.bits >> 7) & 0x1) != 0 }
-    pub fn font(&self) -> u8 { ((self.bits >> 8) & 0xf) as u8 }
-    pub fn dwl(&self) -> bool { ((self.bits >> 12) & 0x1) != 0 }
-    pub fn dhl(&self) -> u8 { ((self.bits >> 13) & 0x3) as u8 }
-    pub fn small(&self) -> bool { ((self.bits >> 15) & 0x1) != 0 }
-    pub fn baseline(&self) -> u8 { ((self.bits >> 16) & 0x3) as u8 }
+    pub fn from_bits(bits: u32) -> Self {
+        Self { bits }
+    }
+    pub fn bold(&self) -> bool {
+        (self.bits & 0x1) != 0
+    }
+    pub fn underline(&self) -> u8 {
+        ((self.bits >> 1) & 0x3) as u8
+    }
+    pub fn italic(&self) -> bool {
+        ((self.bits >> 3) & 0x1) != 0
+    }
+    pub fn blink(&self) -> bool {
+        ((self.bits >> 4) & 0x1) != 0
+    }
+    pub fn reverse(&self) -> bool {
+        ((self.bits >> 5) & 0x1) != 0
+    }
+    pub fn conceal(&self) -> bool {
+        ((self.bits >> 6) & 0x1) != 0
+    }
+    pub fn strike(&self) -> bool {
+        ((self.bits >> 7) & 0x1) != 0
+    }
+    pub fn font(&self) -> u8 {
+        ((self.bits >> 8) & 0xf) as u8
+    }
+    pub fn dwl(&self) -> bool {
+        ((self.bits >> 12) & 0x1) != 0
+    }
+    pub fn dhl(&self) -> u8 {
+        ((self.bits >> 13) & 0x3) as u8
+    }
+    pub fn small(&self) -> bool {
+        ((self.bits >> 15) & 0x1) != 0
+    }
+    pub fn baseline(&self) -> u8 {
+        ((self.bits >> 16) & 0x3) as u8
+    }
 }
 
 pub const VTERM_DAMAGE_CELL: c_int = 0;
@@ -152,13 +184,30 @@ pub const VTERM_PROP_CURSORSHAPE_BAR_LEFT: c_int = 3;
 #[repr(C)]
 pub struct VTermScreenCallbacks {
     pub damage: Option<unsafe extern "C" fn(rect: VTermRect, user: *mut c_void) -> c_int>,
-    pub moverect: Option<unsafe extern "C" fn(dest: VTermRect, src: VTermRect, user: *mut c_void) -> c_int>,
-    pub movecursor: Option<unsafe extern "C" fn(pos: VTermPos, oldpos: VTermPos, visible: c_int, user: *mut c_void) -> c_int>,
-    pub settermprop: Option<unsafe extern "C" fn(prop: c_int, val: *mut VTermValue, user: *mut c_void) -> c_int>,
+    pub moverect:
+        Option<unsafe extern "C" fn(dest: VTermRect, src: VTermRect, user: *mut c_void) -> c_int>,
+    pub movecursor: Option<
+        unsafe extern "C" fn(
+            pos: VTermPos,
+            oldpos: VTermPos,
+            visible: c_int,
+            user: *mut c_void,
+        ) -> c_int,
+    >,
+    pub settermprop:
+        Option<unsafe extern "C" fn(prop: c_int, val: *mut VTermValue, user: *mut c_void) -> c_int>,
     pub bell: Option<unsafe extern "C" fn(user: *mut c_void) -> c_int>,
     pub resize: Option<unsafe extern "C" fn(rows: c_int, cols: c_int, user: *mut c_void) -> c_int>,
-    pub sb_pushline: Option<unsafe extern "C" fn(cols: c_int, cells: *const VTermScreenCell, user: *mut c_void) -> c_int>,
-    pub sb_popline: Option<unsafe extern "C" fn(cols: c_int, cells: *mut VTermScreenCell, user: *mut c_void) -> c_int>,
+    pub sb_pushline: Option<
+        unsafe extern "C" fn(
+            cols: c_int,
+            cells: *const VTermScreenCell,
+            user: *mut c_void,
+        ) -> c_int,
+    >,
+    pub sb_popline: Option<
+        unsafe extern "C" fn(cols: c_int, cells: *mut VTermScreenCell, user: *mut c_void) -> c_int,
+    >,
     pub sb_clear: Option<unsafe extern "C" fn(user: *mut c_void) -> c_int>,
 }
 
@@ -186,29 +235,45 @@ unsafe extern "C" {
     pub fn vterm_get_size(vt: *mut VTerm, rowsp: *mut c_int, colsp: *mut c_int);
     pub fn vterm_set_size(vt: *mut VTerm, rows: c_int, cols: c_int);
     pub fn vterm_set_utf8(vt: *mut VTerm, is_utf8: c_int);
-    
+
     pub fn vterm_input_write(vt: *mut VTerm, bytes: *const c_char, len: usize) -> usize;
     pub fn vterm_output_read(vt: *mut VTerm, buffer: *mut c_char, len: usize) -> usize;
     pub fn vterm_output_get_buffer_current(vt: *mut VTerm) -> usize;
-    
+
     pub fn vterm_obtain_screen(vt: *mut VTerm) -> *mut VTermScreen;
-    pub fn vterm_screen_get_cell(screen: *mut VTermScreen, pos: VTermPos, cell: *mut VTermScreenCell) -> c_int;
+    pub fn vterm_screen_get_cell(
+        screen: *mut VTermScreen,
+        pos: VTermPos,
+        cell: *mut VTermScreenCell,
+    ) -> c_int;
     pub fn vterm_screen_is_eol(screen: *mut VTermScreen, pos: VTermPos) -> c_int;
     pub fn vterm_screen_flush_damage(screen: *mut VTermScreen);
     pub fn vterm_screen_reset(screen: *mut VTermScreen, hard: c_int);
-    pub fn vterm_screen_set_callbacks(screen: *mut VTermScreen, callbacks: *const VTermScreenCallbacks, user: *mut c_void);
+    pub fn vterm_screen_set_callbacks(
+        screen: *mut VTermScreen,
+        callbacks: *const VTermScreenCallbacks,
+        user: *mut c_void,
+    );
     pub fn vterm_screen_set_damage_merge(screen: *mut VTermScreen, size: c_int);
     pub fn vterm_screen_enable_altscreen(screen: *mut VTermScreen, altscreen: c_int);
-    
+
     pub fn vterm_obtain_state(vt: *mut VTerm) -> *mut VTermState;
     pub fn vterm_state_get_cursorpos(state: *mut VTermState, pos: *mut VTermPos);
-    pub fn vterm_state_get_default_colors(state: *mut VTermState, default_fg: *mut VTermColor, default_bg: *mut VTermColor);
-    
+    pub fn vterm_state_get_default_colors(
+        state: *mut VTermState,
+        default_fg: *mut VTermColor,
+        default_bg: *mut VTermColor,
+    );
+
     pub fn vterm_keyboard_unichar(vt: *mut VTerm, c: u32, modifier: VTermModifier);
     pub fn vterm_keyboard_key(vt: *mut VTerm, key: c_int, modifier: VTermModifier);
     pub fn vterm_keyboard_start_paste(vt: *mut VTerm);
     pub fn vterm_keyboard_end_paste(vt: *mut VTerm);
-    
-    pub fn vterm_state_get_palette_color(state: *const VTermState, index: c_int, col: *mut VTermColor);
+
+    pub fn vterm_state_get_palette_color(
+        state: *const VTermState,
+        index: c_int,
+        col: *mut VTermColor,
+    );
     pub fn vterm_state_convert_color_to_rgb(state: *const VTermState, col: *mut VTermColor);
 }

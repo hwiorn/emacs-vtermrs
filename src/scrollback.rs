@@ -1,4 +1,4 @@
-use crate::backend::{Cell, Color, CellAttrs};
+use crate::backend::{Cell, CellAttrs, Color};
 
 #[cfg(feature = "backend-libvterm")]
 use crate::backend::vterm_ffi::VTermScreenCell;
@@ -12,32 +12,52 @@ pub struct ScrollbackLine {
 impl ScrollbackLine {
     pub fn new(cols: usize) -> Self {
         Self {
-            cells: vec![Cell {
-                char: ' ',
-                width: 1,
-                fg: Color::Default,
-                bg: Color::Default,
-                attrs: CellAttrs::empty(),
-            }; cols],
+            cells: vec![
+                Cell {
+                    char: ' ',
+                    width: 1,
+                    fg: Color::Default,
+                    bg: Color::Default,
+                    attrs: CellAttrs::empty(),
+                };
+                cols
+            ],
             wrapped: false,
         }
     }
 
     #[cfg(feature = "backend-libvterm")]
     pub fn from_vterm_cells(cells: &[VTermScreenCell]) -> Self {
-        let converted: Vec<Cell> = cells.iter().map(|c| {
-            let ch = if c.chars[0] == 0 { ' ' } else {
-                char::from_u32(c.chars[0]).unwrap_or(' ')
-            };
-            Cell {
-                char: ch,
-                width: c.width.max(1) as u8,
-                fg: convert_vterm_color(&c.fg),
-                bg: convert_vterm_color(&c.bg),
-                attrs: convert_vterm_attrs(&c.attrs),
-            }
-        }).collect();
-        
+        Self::from_vterm_cells_with_state(cells, std::ptr::null_mut())
+    }
+
+    #[cfg(feature = "backend-libvterm")]
+    pub fn from_vterm_cells_with_state(
+        cells: &[VTermScreenCell],
+        vterm_state: *mut crate::backend::vterm_ffi::VTermState,
+    ) -> Self {
+        let converted: Vec<Cell> = cells
+            .iter()
+            .map(|c| {
+                let ch = if c.chars[0] == 0 {
+                    ' '
+                } else {
+                    char::from_u32(c.chars[0]).unwrap_or(' ')
+                };
+
+                let fg = convert_vterm_color_with_state(&c.fg, vterm_state);
+                let bg = convert_vterm_color_with_state(&c.bg, vterm_state);
+
+                Cell {
+                    char: ch,
+                    width: c.width.max(1) as u8,
+                    fg,
+                    bg,
+                    attrs: convert_vterm_attrs(&c.attrs),
+                }
+            })
+            .collect();
+
         Self {
             cells: converted,
             wrapped: false,
@@ -47,12 +67,12 @@ impl ScrollbackLine {
     #[cfg(feature = "backend-libvterm")]
     pub fn to_vterm_cells(&self, cells: *mut VTermScreenCell, cols: usize) {
         use crate::backend::vterm_ffi::{VTermColor, VTermScreenCellAttrs};
-        
+
         unsafe {
             for i in 0..cols.min(self.cells.len()) {
                 let cell = &self.cells[i];
                 let out = &mut *cells.add(i);
-                
+
                 out.chars[0] = cell.char as u32;
                 for j in 1..6 {
                     out.chars[j] = 0;
@@ -62,7 +82,7 @@ impl ScrollbackLine {
                 out.bg = color_to_vterm(&cell.bg);
                 out.attrs = attrs_to_vterm(&cell.attrs);
             }
-            
+
             for i in self.cells.len()..cols {
                 let out = &mut *cells.add(i);
                 out.chars[0] = 0;
@@ -73,55 +93,105 @@ impl ScrollbackLine {
 }
 
 #[cfg(feature = "backend-libvterm")]
-fn convert_vterm_color(c: &crate::backend::vterm_ffi::VTermColor) -> Color {
-    const VTERM_COLOR_TYPE_MASK: u8 = 0x01;
-    const VTERM_COLOR_RGB: u8 = 0x00;
-    const VTERM_COLOR_INDEXED: u8 = 0x01;
-    const VTERM_COLOR_DEFAULT_FG: u8 = 0x02;
-    const VTERM_COLOR_DEFAULT_BG: u8 = 0x04;
-    
+pub(crate) fn convert_vterm_color(c: &crate::backend::vterm_ffi::VTermColor) -> Color {
+    const VTERM_COLOR_IS_INDEXED: u8 = 0x01;
+    const VTERM_COLOR_IS_DEFAULT_FG: u8 = 0x02;
+    const VTERM_COLOR_IS_DEFAULT_BG: u8 = 0x04;
+
     unsafe {
         let type_ = c.type_;
-        
-        if (type_ & VTERM_COLOR_DEFAULT_FG) != 0 || (type_ & VTERM_COLOR_DEFAULT_BG) != 0 {
+
+        if (type_ & VTERM_COLOR_IS_DEFAULT_FG) != 0 || (type_ & VTERM_COLOR_IS_DEFAULT_BG) != 0 {
             return Color::Default;
         }
-        
-        let color_type = type_ & VTERM_COLOR_TYPE_MASK;
-        if color_type == VTERM_COLOR_INDEXED {
+
+        if (type_ & VTERM_COLOR_IS_INDEXED) != 0 {
             return Color::Indexed(c.indexed.idx);
         }
-        if color_type == VTERM_COLOR_RGB {
-            let rgb = c.rgb;
-            return Color::Rgb(rgb.red, rgb.green, rgb.blue);
+
+        let rgb = c.rgb;
+        Color::Rgb(rgb.red, rgb.green, rgb.blue)
+    }
+}
+
+/// Converts VTermColor to Color with indexed-to-RGB resolution via vterm_state.
+///
+/// CRITICAL: DEFAULT flags must be checked BEFORE vterm_state_convert_color_to_rgb()
+/// because that C function clears them (type &= TYPE_MASK where TYPE_MASK=0x01).
+#[cfg(feature = "backend-libvterm")]
+pub(crate) fn convert_vterm_color_with_state(
+    c: &crate::backend::vterm_ffi::VTermColor,
+    vterm_state: *mut crate::backend::vterm_ffi::VTermState,
+) -> Color {
+    use crate::backend::vterm_ffi::vterm_state_convert_color_to_rgb;
+
+    const VTERM_COLOR_IS_DEFAULT_FG: u8 = 0x02;
+    const VTERM_COLOR_IS_DEFAULT_BG: u8 = 0x04;
+
+    unsafe {
+        let type_ = c.type_;
+        let is_default =
+            (type_ & VTERM_COLOR_IS_DEFAULT_FG) != 0 || (type_ & VTERM_COLOR_IS_DEFAULT_BG) != 0;
+
+        if is_default {
+            return Color::Default;
         }
-        
-        Color::Default
+
+        if vterm_state.is_null() {
+            return convert_vterm_color(c);
+        }
+
+        let mut color = *c;
+        vterm_state_convert_color_to_rgb(vterm_state, &mut color);
+        let rgb = color.rgb;
+        Color::Rgb(rgb.red, rgb.green, rgb.blue)
     }
 }
 
 #[cfg(feature = "backend-libvterm")]
-fn convert_vterm_attrs(a: &crate::backend::vterm_ffi::VTermScreenCellAttrs) -> CellAttrs {
+pub(crate) fn convert_vterm_attrs(
+    a: &crate::backend::vterm_ffi::VTermScreenCellAttrs,
+) -> CellAttrs {
     let mut attrs = CellAttrs::empty();
-    if a.bold() { attrs |= CellAttrs::BOLD; }
-    if a.italic() { attrs |= CellAttrs::ITALIC; }
-    if a.underline() != 0 { attrs |= CellAttrs::UNDERLINE; }
-    if a.blink() { attrs |= CellAttrs::BLINK; }
-    if a.reverse() { attrs |= CellAttrs::REVERSE; }
-    if a.strike() { attrs |= CellAttrs::STRIKE; }
+    if a.bold() {
+        attrs |= CellAttrs::BOLD;
+    }
+    if a.italic() {
+        attrs |= CellAttrs::ITALIC;
+    }
+    if a.underline() != 0 {
+        attrs |= CellAttrs::UNDERLINE;
+    }
+    if a.blink() {
+        attrs |= CellAttrs::BLINK;
+    }
+    if a.reverse() {
+        attrs |= CellAttrs::REVERSE;
+    }
+    if a.strike() {
+        attrs |= CellAttrs::STRIKE;
+    }
     attrs
 }
 
 #[cfg(feature = "backend-libvterm")]
 fn color_to_vterm(c: &Color) -> crate::backend::vterm_ffi::VTermColor {
-    use crate::backend::vterm_ffi::{VTermColor, VTermColorRgb, VTermColorIndexed};
+    use crate::backend::vterm_ffi::{VTermColor, VTermColorIndexed, VTermColorRgb};
     match c {
         Color::Default => VTermColor { type_: 0x02 },
-        Color::Indexed(i) => VTermColor { 
-            indexed: VTermColorIndexed { type_: 0x01, idx: *i } 
+        Color::Indexed(i) => VTermColor {
+            indexed: VTermColorIndexed {
+                type_: 0x01,
+                idx: *i,
+            },
         },
-        Color::Rgb(r, g, b) => VTermColor { 
-            rgb: VTermColorRgb { type_: 0x00, red: *r, green: *g, blue: *b } 
+        Color::Rgb(r, g, b) => VTermColor {
+            rgb: VTermColorRgb {
+                type_: 0x00,
+                red: *r,
+                green: *g,
+                blue: *b,
+            },
         },
     }
 }
@@ -130,12 +200,24 @@ fn color_to_vterm(c: &Color) -> crate::backend::vterm_ffi::VTermColor {
 fn attrs_to_vterm(a: &CellAttrs) -> crate::backend::vterm_ffi::VTermScreenCellAttrs {
     use crate::backend::vterm_ffi::VTermScreenCellAttrs;
     let mut bits: u32 = 0;
-    if a.contains(CellAttrs::BOLD) { bits |= 1 << 0; }
-    if a.contains(CellAttrs::UNDERLINE) { bits |= 1 << 1; }
-    if a.contains(CellAttrs::ITALIC) { bits |= 1 << 3; }
-    if a.contains(CellAttrs::BLINK) { bits |= 1 << 4; }
-    if a.contains(CellAttrs::REVERSE) { bits |= 1 << 5; }
-    if a.contains(CellAttrs::STRIKE) { bits |= 1 << 7; }
+    if a.contains(CellAttrs::BOLD) {
+        bits |= 1 << 0;
+    }
+    if a.contains(CellAttrs::UNDERLINE) {
+        bits |= 1 << 1;
+    }
+    if a.contains(CellAttrs::ITALIC) {
+        bits |= 1 << 3;
+    }
+    if a.contains(CellAttrs::BLINK) {
+        bits |= 1 << 4;
+    }
+    if a.contains(CellAttrs::REVERSE) {
+        bits |= 1 << 5;
+    }
+    if a.contains(CellAttrs::STRIKE) {
+        bits |= 1 << 7;
+    }
     VTermScreenCellAttrs::from_bits(bits)
 }
 
@@ -163,7 +245,7 @@ impl RingScrollback {
     pub fn push(&mut self, line: ScrollbackLine) {
         self.buffer[self.head] = Some(line);
         self.head = (self.head + 1) % self.capacity;
-        
+
         if self.len < self.capacity {
             self.len += 1;
         } else {
@@ -175,7 +257,7 @@ impl RingScrollback {
         if self.len == 0 {
             return None;
         }
-        
+
         self.head = (self.head + self.capacity - 1) % self.capacity;
         self.len -= 1;
         self.buffer[self.head].take()
@@ -185,7 +267,7 @@ impl RingScrollback {
         if index >= self.len {
             return None;
         }
-        
+
         let actual_index = (self.head + self.capacity - 1 - index) % self.capacity;
         self.buffer[actual_index].as_ref()
     }
@@ -219,20 +301,20 @@ mod tests {
     #[test]
     fn test_ring_buffer_push_pop() {
         let mut rb = RingScrollback::new(3);
-        
+
         let line1 = ScrollbackLine::new(10);
         let line2 = ScrollbackLine::new(10);
         let line3 = ScrollbackLine::new(10);
-        
+
         rb.push(line1);
         assert_eq!(rb.len(), 1);
-        
+
         rb.push(line2);
         assert_eq!(rb.len(), 2);
-        
+
         rb.push(line3);
         assert_eq!(rb.len(), 3);
-        
+
         let _ = rb.pop();
         assert_eq!(rb.len(), 2);
     }
@@ -240,24 +322,24 @@ mod tests {
     #[test]
     fn test_ring_buffer_overflow() {
         let mut rb = RingScrollback::new(2);
-        
+
         rb.push(ScrollbackLine::new(10));
         rb.push(ScrollbackLine::new(10));
         rb.push(ScrollbackLine::new(10));
-        
+
         assert_eq!(rb.len(), 2);
     }
 
     #[test]
     fn test_ring_buffer_get() {
         let mut rb = RingScrollback::new(10);
-        
+
         for i in 0..5 {
             let mut line = ScrollbackLine::new(10);
             line.cells[0].char = char::from_digit(i as u32, 10).unwrap();
             rb.push(line);
         }
-        
+
         assert_eq!(rb.get(0).unwrap().cells[0].char, '4');
         assert_eq!(rb.get(1).unwrap().cells[0].char, '3');
         assert_eq!(rb.get(4).unwrap().cells[0].char, '0');

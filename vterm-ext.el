@@ -51,9 +51,57 @@
     (delete-process vterm-ext--pipe-process))
   (setq vterm-ext--pipe-process nil))
 
+(defcustom vterm-ext-use-color-white-and-black nil
+  "If non-nil, use vterm-color-black/white for buffer default colors.
+When enabled, the vterm buffer uses vterm-color-black as background
+and vterm-color-white as foreground, matching traditional terminal appearance.
+When nil, uses Emacs default face colors."
+  :type 'boolean
+  :group 'vterm)
+
+(defcustom vterm-ext-backend 'libvterm
+  "Backend to use for terminal emulation.
+Available backends:
+  - `libvterm': Default backend using libvterm C library (most stable)
+  - `termwiz': Pure Rust backend from WezTerm (experimental)
+  - `ghostty': Ghostty-based backend (experimental, requires Zig)
+
+Changing this variable only affects newly created vterm buffers.
+Existing buffers will continue using their original backend."
+  :type '(choice (const :tag "libvterm (default)" libvterm)
+                 (const :tag "termwiz (experimental)" termwiz)
+                 (const :tag "ghostty (experimental)" ghostty))
+  :group 'vterm)
+
+(defun vterm-ext-get-backend ()
+  "Return the current backend symbol."
+  vterm-ext-backend)
+
+(defun vterm-ext-set-backend (backend)
+  "Set the backend for new vterm buffers.
+BACKEND should be one of: `libvterm', `termwiz', `ghostty'."
+  (interactive
+   (list (intern (completing-read "Backend: "
+                                  '("libvterm" "termwiz" "ghostty")
+                                  nil t))))
+  (setq vterm-ext-backend backend)
+  (message "vterm backend set to: %s (affects new buffers only)" backend))
+
+(defun vterm-ext--setup-buffer-face ()
+  "Set up buffer face to match terminal default colors.
+When `vterm-ext-use-color-white-and-black' is non-nil, uses vterm-color-black
+background and vterm-color-white foreground for traditional terminal appearance."
+  (when vterm-ext-use-color-white-and-black
+    (let ((bg (or (face-background 'vterm-color-black nil 'default) "#000000"))
+          (fg (or (face-foreground 'vterm-color-white nil 'default) "#F0F0F0")))
+      (face-remap-add-relative 'default
+                               :background bg
+                               :foreground fg))))
+
 (defun vterm-ext--mode-hook ()
   "Hook to set up vterm-ext when vterm-mode is enabled."
-  (vterm-ext--setup-channel))
+  (vterm-ext--setup-channel)
+  (vterm-ext--setup-buffer-face))
 
 (add-hook 'vterm-mode-hook #'vterm-ext--mode-hook)
 (add-hook 'kill-buffer-hook #'vterm-ext--cleanup-channel nil t)

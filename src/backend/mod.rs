@@ -1,62 +1,78 @@
-pub mod termwiz;
-pub mod libvterm;
 pub mod ghostty;
+pub mod libvterm;
+pub mod termwiz;
 pub mod vterm_ffi;
 
 use anyhow::Result;
 use bitflags::bitflags;
 
 pub trait VtBackend: Send + Sync {
-    fn new(rows: u16, cols: u16) -> Result<Self> where Self: Sized;
+    fn new(rows: u16, cols: u16) -> Result<Self>
+    where
+        Self: Sized;
     fn process_input(&mut self, data: &[u8]) -> Result<()>;
-    fn get_cell(&self, row: u16, col: u16) -> Cell;
+    fn get_cell(&self, row: i32, col: u16) -> Cell;
     fn resize(&mut self, rows: u16, cols: u16) -> Result<()>;
     fn get_cursor(&self) -> CursorPos;
-    fn is_eol(&self, row: u16, col: u16) -> bool;
+    fn is_eol(&self, row: i32, col: u16) -> bool;
     fn get_title(&self) -> Option<String>;
     fn get_directory(&self) -> Option<String>;
     fn get_damage(&self) -> DamageRegion;
     fn clear_damage(&mut self);
-    
+
     fn keyboard_unichar(&mut self, c: char, modifiers: Modifiers);
     fn keyboard_key(&mut self, key: TermKey, modifiers: Modifiers);
     fn keyboard_start_paste(&mut self);
     fn keyboard_end_paste(&mut self);
-    
+
     fn output_read(&mut self, buf: &mut [u8]) -> usize;
-    
+
     fn get_rows(&self) -> u16;
     fn get_cols(&self) -> u16;
-    
+
     fn snapshot_screen(&self) -> ScreenSnapshot {
         let rows = self.get_rows();
         let cols = self.get_cols();
         let cursor = self.get_cursor();
-        
+
         let cells: Vec<Vec<Cell>> = (0..rows)
             .map(|row| {
-                (0..cols).map(|col| self.get_cell(row, col)).collect()
+                (0..cols)
+                    .map(|col| self.get_cell(row as i32, col))
+                    .collect()
             })
             .collect();
-        
-        ScreenSnapshot { cells, rows, cols, cursor }
+
+        ScreenSnapshot {
+            cells,
+            rows,
+            cols,
+            cursor,
+        }
     }
-    
+
     fn snapshot_damage(&self, damage: &DamageRegion) -> ScreenSnapshot {
         let rows = self.get_rows();
         let cols = self.get_cols();
         let cursor = self.get_cursor();
-        
+
         let start = damage.start_row;
         let end = damage.end_row.min(rows);
-        
+
         let cells: Vec<Vec<Cell>> = (start..end)
             .map(|row| {
-                (0..cols).map(|col| self.get_cell(row, col)).collect()
+                (0..cols)
+                    .map(|col| self.get_cell(row as i32, col))
+                    .collect()
             })
             .collect();
-        
-        ScreenSnapshot { cells, rows: end - start, cols, cursor }
+
+        ScreenSnapshot {
+            cells,
+            rows: end - start,
+            cols,
+            cursor,
+        }
     }
 }
 
@@ -119,7 +135,7 @@ pub struct ScreenSnapshot {
 }
 
 impl ScreenSnapshot {
-    pub fn get_cell(&self, row: u16, col: u16) -> &Cell {
+    pub fn get_cell(&self, row: i32, col: u16) -> &Cell {
         static EMPTY_CELL: Cell = Cell {
             char: ' ',
             width: 1,
@@ -127,7 +143,11 @@ impl ScreenSnapshot {
             bg: Color::Default,
             attrs: CellAttrs::empty(),
         };
-        
+
+        if row < 0 {
+            return &EMPTY_CELL;
+        }
+
         self.cells
             .get(row as usize)
             .and_then(|r| r.get(col as usize))

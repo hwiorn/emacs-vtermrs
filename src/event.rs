@@ -1,9 +1,9 @@
-use crossbeam_channel::{Sender, Receiver, unbounded};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use std::fs::File;
 use std::io::Write;
 use std::os::unix::io::{FromRawFd, RawFd};
-use std::fs::File;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 #[derive(Debug, Clone)]
 pub enum TermEvent {
@@ -51,7 +51,7 @@ impl EventChannel {
 
     pub fn drain(&self) -> Vec<TermEvent> {
         self.signal_pending.store(false, Ordering::Release);
-        
+
         let mut events = Vec::new();
         while let Ok(event) = self.receiver.try_recv() {
             events.push(event);
@@ -82,7 +82,7 @@ unsafe impl Sync for EventSender {}
 impl EventSender {
     pub fn send(&self, event: TermEvent) {
         let _ = self.sender.send(event);
-        
+
         unsafe {
             let fd = (*self.channel_fd).load(Ordering::Acquire);
             if fd >= 0 {

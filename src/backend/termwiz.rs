@@ -1,11 +1,11 @@
+use super::{Cell, CursorPos, DamageRegion, Modifiers, TermKey, VtBackend};
 use anyhow::Result;
-use parking_lot::{RwLock, Mutex};
-use super::{VtBackend, Cell, CursorPos, DamageRegion, Modifiers, TermKey};
+use parking_lot::{Mutex, RwLock};
 
 #[cfg(feature = "backend-termwiz")]
-use termwiz::surface::Surface;
-#[cfg(feature = "backend-termwiz")]
 use termwiz::escape::parser::Parser;
+#[cfg(feature = "backend-termwiz")]
+use termwiz::surface::Surface;
 
 pub struct TermwizBackend {
     #[cfg(feature = "backend-termwiz")]
@@ -33,14 +33,13 @@ impl VtBackend for TermwizBackend {
         {
             let mut parser = self.parser.lock();
             let mut _surface = self.surface.write();
-            
-            parser.parse(_data, |_action| {
-            });
+
+            parser.parse(_data, |_action| {});
         }
         Ok(())
     }
 
-    fn get_cell(&self, _row: u16, _col: u16) -> Cell {
+    fn get_cell(&self, _row: i32, _col: u16) -> Cell {
         Cell {
             char: ' ',
             width: 1,
@@ -60,7 +59,7 @@ impl VtBackend for TermwizBackend {
         CursorPos { row: 0, col: 0 }
     }
 
-    fn is_eol(&self, _row: u16, _col: u16) -> bool {
+    fn is_eol(&self, _row: i32, _col: u16) -> bool {
         false
     }
 

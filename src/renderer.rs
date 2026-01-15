@@ -1,17 +1,60 @@
+use crate::backend::{CellAttrs, Color, CursorPos, DamageRegion, VtBackend};
 use emacs::{Env, IntoLisp, Result, Value};
-use crate::backend::{VtBackend, CellAttrs, Color, DamageRegion, CursorPos};
 
 pub struct BatchRenderer {
     last_cursor: CursorPos,
+    linenum: i64,
+    sb_current: i64,
+    sb_pending: i64,
     initialized: bool,
+    alt_screen: bool,
+    saved_sb_current: i64,
 }
 
 impl BatchRenderer {
     pub fn new() -> Self {
         Self {
             last_cursor: CursorPos { row: 0, col: 0 },
+            linenum: 0,
+            sb_current: 0,
+            sb_pending: 0,
             initialized: false,
+            alt_screen: false,
+            saved_sb_current: 0,
         }
+    }
+
+    pub fn add_scrollback_pending(&mut self, count: i64) {
+        self.sb_pending += count;
+    }
+
+    pub fn handle_resize(&mut self, new_height: i64) {
+        if self.initialized {
+            self.linenum = self.sb_current + new_height;
+        }
+    }
+
+    pub fn set_alt_screen(&mut self, active: bool, height: i64) -> bool {
+        let changed = active != self.alt_screen;
+        if active && !self.alt_screen {
+            self.saved_sb_current = self.sb_current;
+            self.sb_current = 0;
+            self.sb_pending = 0;
+            self.linenum = height;
+        } else if !active && self.alt_screen {
+            self.sb_current = self.saved_sb_current;
+            self.linenum = self.sb_current + height;
+        }
+        self.alt_screen = active;
+        changed
+    }
+
+    pub fn is_alt_screen(&self) -> bool {
+        self.alt_screen
+    }
+
+    fn row_to_linenr(&self, row: i32) -> i64 {
+        row as i64 + self.sb_current + 1
     }
 
     pub fn render_and_flush(
@@ -20,141 +63,230 @@ impl BatchRenderer {
         backend: &dyn VtBackend,
         damage: &DamageRegion,
     ) -> Result<()> {
-        if !damage.is_full_redraw {
-            return Ok(());
-        }
-
-        let rows = backend.get_rows();
+        let height = backend.get_rows() as i64;
         let cols = backend.get_cols();
         let cursor = backend.get_cursor();
-        
-        let start_row = damage.start_row.min(rows);
-        let end_row = damage.end_row.min(rows);
-        
+
+        if !self.initialized {
+            self.linenum = height;
+            self.sb_current = 0;
+            env.call("erase-buffer", [])?;
+            env.call("remove-overlays", [])?;
+            self.refresh_lines(env, backend, 0, height as i32, cols)?;
+            self.initialized = true;
+        }
+
+        self.refresh_scrollback(env, backend, height, cols)?;
+        self.refresh_screen(env, backend, damage, height, cols)?;
+        self.adjust_cursor(env, cursor)?;
+        self.last_cursor = cursor;
+
+        Ok(())
+    }
+
+    fn refresh_scrollback(
+        &mut self,
+        env: &Env,
+        backend: &dyn VtBackend,
+        height: i64,
+        cols: u16,
+    ) -> Result<()> {
+        if self.sb_pending > 0 {
+            let insert_linenr = self.sb_current + 1;
+            self.goto_line(env, insert_linenr)?;
+
+            for i in 0..self.sb_pending {
+                let sb_index = (self.sb_pending - 1 - i) as i32;
+                let row = -(sb_index + 1);
+                self.render_line(env, backend, row, cols)?;
+                env.call("insert", ["\n".into_lisp(env)?])?;
+            }
+
+            self.sb_current += self.sb_pending;
+            self.linenum += self.sb_pending;
+            self.sb_pending = 0;
+
+            let max_linenum = self.sb_current + height;
+            let del_cnt = self.linenum - max_linenum;
+            if del_cnt > 0 {
+                let del_linenr = max_linenum + 1;
+                self.goto_line(env, del_linenr)?;
+                self.delete_lines(env, del_cnt)?;
+                self.linenum = max_linenum;
+            }
+        }
+        Ok(())
+    }
+
+    fn refresh_screen(
+        &mut self,
+        env: &Env,
+        backend: &dyn VtBackend,
+        damage: &DamageRegion,
+        height: i64,
+        cols: u16,
+    ) -> Result<()> {
+        let start_row = (damage.start_row as i64).min(height) as i32;
+        let end_row = (damage.end_row as i64).min(height) as i32;
+
         if end_row <= start_row {
             return Ok(());
         }
 
-        let start_line = (start_row as i64) + 1;
+        self.delete_overlays_in_region(env, start_row, end_row)?;
+
+        let linenr = self.row_to_linenr(start_row);
+        self.goto_line(env, linenr)?;
+
         let lines_to_delete = (end_row - start_row) as i64;
-        
-        env.call("vterm--goto-line", [start_line.into_lisp(env)?])?;
-        let start_pos = env.call("point", [])?;
-        
-        if lines_to_delete > 0 {
-            env.call("forward-line", [lines_to_delete.into_lisp(env)?])?;
-        }
-        let end_pos = env.call("point", [])?;
-        
-        env.call("remove-overlays", [start_pos, end_pos])?;
-        env.call("delete-region", [start_pos, end_pos])?;
-        env.call("goto-char", [start_pos])?;
+        self.delete_lines(env, lines_to_delete)?;
 
-        for row in start_row..end_row {
-            self.render_line_with_overlays(env, backend, row, cols)?;
-            
-            if row < end_row - 1 || end_row < rows {
-                env.call("insert", ["\n".into_lisp(env)?])?;
-            }
-        }
+        self.refresh_lines(env, backend, start_row, end_row, cols)?;
 
-        self.move_cursor(env, cursor)?;
-        self.last_cursor = cursor;
-        self.initialized = true;
-        
         Ok(())
     }
 
-    fn render_line_with_overlays(
+    fn delete_overlays_in_region(&self, env: &Env, start_row: i32, end_row: i32) -> Result<()> {
+        let start_linenr = self.row_to_linenr(start_row);
+        let end_linenr = self.row_to_linenr(end_row);
+
+        self.goto_line(env, start_linenr)?;
+        let start_pos = env.call("point", [])?;
+
+        self.goto_line(env, end_linenr)?;
+        let end_pos = env.call("line-end-position", [])?;
+
+        env.call("remove-overlays", [start_pos, end_pos])?;
+        Ok(())
+    }
+
+    fn refresh_lines(
         &self,
         env: &Env,
         backend: &dyn VtBackend,
-        row: u16,
+        start_row: i32,
+        end_row: i32,
         cols: u16,
     ) -> Result<()> {
+        let height = backend.get_rows() as i32;
+
+        for row in start_row..end_row {
+            self.render_line(env, backend, row, cols)?;
+
+            let is_screen_last_row = row == height - 1;
+            if !is_screen_last_row {
+                env.call("insert", ["\n".into_lisp(env)?])?;
+            }
+        }
+        Ok(())
+    }
+
+    fn goto_line(&self, env: &Env, linenr: i64) -> Result<()> {
+        env.call("goto-char", [env.call("point-min", [])?])?;
+        if linenr > 1 {
+            env.call("forward-line", [(linenr - 1).into_lisp(env)?])?;
+        }
+        Ok(())
+    }
+
+    fn delete_lines(&self, env: &Env, count: i64) -> Result<()> {
+        if count <= 0 {
+            return Ok(());
+        }
+        let start = env.call("point", [])?;
+        env.call("forward-line", [count.into_lisp(env)?])?;
+        let end = env.call("point", [])?;
+        env.call("delete-region", [start, end])?;
+        Ok(())
+    }
+
+    fn adjust_cursor(&self, env: &Env, cursor: CursorPos) -> Result<()> {
+        let linenr = self.row_to_linenr(cursor.row as i32);
+        self.goto_line(env, linenr)?;
+
+        if cursor.col > 0 {
+            let line_end = env.call("line-end-position", [])?;
+            let current = env.call("point", [])?;
+            let available: i64 = env.call("-", [line_end, current])?.into_rust()?;
+            let move_cols = (cursor.col as i64).min(available);
+            if move_cols > 0 {
+                env.call("forward-char", [move_cols.into_lisp(env)?])?;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn render_line(&self, env: &Env, backend: &dyn VtBackend, row: i32, cols: u16) -> Result<()> {
+        let line_start = env.call("point", [])?;
         let mut col = 0u16;
-        let mut text_buf = String::with_capacity(cols as usize);
-        let mut spans: Vec<(usize, usize, Color, Color, CellAttrs)> = Vec::new();
-        
-        let mut span_start = 0usize;
-        let mut last_fg = Color::Default;
-        let mut last_bg = Color::Default;
-        let mut last_attrs = CellAttrs::empty();
-        let mut first_cell = true;
-        
+        let mut last_cell = backend.get_cell(row, 0);
+        let mut span_start_pos: i64 = env.call("point", [])?.into_rust()?;
+        let mut buffer = String::with_capacity(cols as usize * 4);
+
         while col < cols {
             let cell = backend.get_cell(row, col);
-            
-            let attrs_changed = !first_cell && (
-                cell.fg != last_fg 
-                || cell.bg != last_bg 
-                || cell.attrs != last_attrs
-            );
 
-            if attrs_changed {
-                let span_end = text_buf.len();
-                if span_end > span_start {
-                    spans.push((span_start, span_end, last_fg.clone(), last_bg.clone(), last_attrs));
-                }
-                span_start = span_end;
+            if !self.compare_cells(&cell, &last_cell) && !buffer.is_empty() {
+                env.call("insert", [buffer.as_str().into_lisp(env)?])?;
+                let current_pos: i64 = env.call("point", [])?.into_rust()?;
+                self.create_overlay(env, span_start_pos, current_pos, &last_cell)?;
+                span_start_pos = current_pos;
+                buffer.clear();
             }
-            
-            last_fg = cell.fg.clone();
-            last_bg = cell.bg.clone();
-            last_attrs = cell.attrs;
-            first_cell = false;
-            
+
+            last_cell = cell.clone();
+
             if cell.char == '\0' {
                 if self.is_eol(backend, row, col, cols) {
                     break;
                 }
-                text_buf.push(' ');
+                buffer.push(' ');
             } else {
-                text_buf.push(cell.char);
+                buffer.push(cell.char);
             }
-            
+
             col += cell.width.max(1) as u16;
         }
 
-        let span_end = text_buf.len();
-        if span_end > span_start {
-            spans.push((span_start, span_end, last_fg, last_bg, last_attrs));
-        }
-
-        let line_start = env.call("point", [])?;
-        env.call("insert", [text_buf.into_lisp(env)?])?;
-        
-        for (start, end, fg, bg, attrs) in spans {
-            let has_props = fg != Color::Default 
-                || bg != Color::Default 
-                || !attrs.is_empty();
-            
-            if !has_props {
-                continue;
-            }
-
-            let ov_start = env.call("+", [line_start, (start as i64).into_lisp(env)?])?;
-            let ov_end = env.call("+", [line_start, (end as i64).into_lisp(env)?])?;
-            
-            let overlay = env.call("make-overlay", [ov_start, ov_end])?;
-            
-            let face = self.build_face(env, &fg, &bg, &attrs)?;
-            if face.is_not_nil() {
-                env.call("overlay-put", [overlay, env.intern("face")?, face])?;
-            }
+        if !buffer.is_empty() {
+            env.call("insert", [buffer.as_str().into_lisp(env)?])?;
+            let current_pos: i64 = env.call("point", [])?.into_rust()?;
+            self.create_overlay(env, span_start_pos, current_pos, &last_cell)?;
         }
 
         Ok(())
     }
 
-    fn is_eol(&self, backend: &dyn VtBackend, row: u16, start_col: u16, cols: u16) -> bool {
-        for col in start_col..cols {
+    fn create_overlay(
+        &self,
+        env: &Env,
+        start: i64,
+        end: i64,
+        cell: &crate::backend::Cell,
+    ) -> Result<()> {
+        let face = self.build_face(env, &cell.fg, &cell.bg, &cell.attrs)?;
+        if face.is_not_nil() {
+            let overlay = env.call("make-overlay", [start.into_lisp(env)?, end.into_lisp(env)?])?;
+            env.call("overlay-put", [overlay, env.intern("face")?, face])?;
+        }
+        Ok(())
+    }
+
+    fn is_eol(&self, backend: &dyn VtBackend, row: i32, start_col: u16, cols: u16) -> bool {
+        let mut col = start_col;
+        while col < cols {
             let cell = backend.get_cell(row, col);
             if cell.char != '\0' {
                 return false;
             }
+            col += cell.width.max(1) as u16;
         }
         true
+    }
+
+    fn compare_cells(&self, a: &crate::backend::Cell, b: &crate::backend::Cell) -> bool {
+        a.fg == b.fg && a.bg == b.bg && a.attrs == b.attrs
     }
 
     fn build_face<'a>(
@@ -225,18 +357,5 @@ impl BatchRenderer {
                 Ok(Some(color_str.into_lisp(env)?))
             }
         }
-    }
-
-    fn move_cursor(&self, env: &Env, cursor: CursorPos) -> Result<()> {
-        let line = (cursor.row as i64) + 1;
-        let col = cursor.col as i64;
-        
-        env.call("vterm--goto-line", [line.into_lisp(env)?])?;
-        
-        if col > 0 {
-            env.call("forward-char", [col.into_lisp(env)?])?;
-        }
-        
-        Ok(())
     }
 }

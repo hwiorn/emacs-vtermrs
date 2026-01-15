@@ -1,5 +1,5 @@
+use super::{Cell, CursorPos, DamageRegion, Modifiers, TermKey, VtBackend};
 use anyhow::Result;
-use super::{VtBackend, Cell, CursorPos, DamageRegion, Modifiers, TermKey};
 
 pub struct GhosttyBackend {
     rows: u16,
@@ -15,7 +15,7 @@ impl VtBackend for GhosttyBackend {
         Ok(())
     }
 
-    fn get_cell(&self, _row: u16, _col: u16) -> Cell {
+    fn get_cell(&self, _row: i32, _col: u16) -> Cell {
         Cell {
             char: ' ',
             width: 1,
@@ -35,7 +35,7 @@ impl VtBackend for GhosttyBackend {
         CursorPos { row: 0, col: 0 }
     }
 
-    fn is_eol(&self, _row: u16, _col: u16) -> bool {
+    fn is_eol(&self, _row: i32, _col: u16) -> bool {
         false
     }
 

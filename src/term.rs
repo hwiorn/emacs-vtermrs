@@ -1,11 +1,11 @@
 use anyhow::Result;
-use parking_lot::{RwLock, Mutex};
+use parking_lot::{Mutex, RwLock};
 use std::sync::Arc;
 
 use crate::backend::VtBackend;
 use crate::backend::libvterm::LibvtermBackend;
-use crate::renderer::BatchRenderer;
 use crate::event::{SharedEventChannel, TermEvent, create_event_channel};
+use crate::renderer::BatchRenderer;
 
 pub struct Term {
     pub backend: Arc<RwLock<LibvtermBackend>>,
@@ -19,7 +19,7 @@ impl Term {
     pub fn new(backend: LibvtermBackend, rows: u16, cols: u16) -> Result<Self> {
         let event_channel = create_event_channel();
         backend.set_event_sender(event_channel.sender());
-        
+
         let backend = Arc::new(RwLock::new(backend));
 
         Ok(Self {

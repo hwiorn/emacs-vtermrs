@@ -1,5 +1,5 @@
 use anyhow::Result;
-use portable_pty::{CommandBuilder, NativePtySystem, PtySize, PtySystem, PtyPair, Child};
+use portable_pty::{Child, CommandBuilder, NativePtySystem, PtyPair, PtySize, PtySystem};
 use std::io::{Read, Write};
 
 pub struct Pty {
@@ -26,10 +26,7 @@ impl Pty {
 
         let child = pair.slave.spawn_command(cmd_builder)?;
 
-        Ok(Self {
-            pair,
-            child,
-        })
+        Ok(Self { pair, child })
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
@@ -41,14 +38,20 @@ impl Pty {
         })?;
         Ok(())
     }
-    
+
     /// Take the writer from the PTY master (to send input to the shell)
     pub fn take_writer(&mut self) -> Result<Box<dyn Write + Send>> {
-        self.pair.master.take_writer().map_err(|e| anyhow::anyhow!(e))
+        self.pair
+            .master
+            .take_writer()
+            .map_err(|e| anyhow::anyhow!(e))
     }
-    
+
     /// Get a reader from the PTY master (to read output from the shell)
     pub fn try_clone_reader(&self) -> Result<Box<dyn Read + Send>> {
-        self.pair.master.try_clone_reader().map_err(|e| anyhow::anyhow!(e))
+        self.pair
+            .master
+            .try_clone_reader()
+            .map_err(|e| anyhow::anyhow!(e))
     }
 }

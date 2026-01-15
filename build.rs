@@ -14,6 +14,6 @@ fn main() {
         // This avoids runtime dependency issues (module-init-failed) and makes the module portable
         println!("cargo:rustc-link-lib=static=vterm");
     }
-    
+
     println!("cargo:rerun-if-changed=build.rs");
 }
