@@ -35,4 +35,29 @@ emacs -Q -L "$PROJECT_ROOT" -L . --batch \
                     (error \"vterm--new is NOT bound\"))) \
               (error (message \"[FAILURE] %s\" err) (kill-emacs 1)))"
 
+# 5. Test vterm--update function binding
+echo ""
+echo "Testing vterm--update function binding..."
+emacs -Q -L "$PROJECT_ROOT" -L . --batch \
+	--eval "(condition-case err
+                (progn
+                  (require 'vterm)
+                  (if (fboundp 'vterm--update)
+                      (message \"[SUCCESS] vterm--update is bound\")
+                    (error \"vterm--update is NOT bound\"))
+                  (if (fboundp 'vterm--new)
+                      (message \"[SUCCESS] vterm--new is bound\")
+                    (error \"vterm--new is NOT bound\"))
+                  (if (fboundp 'vterm--redraw)
+                      (message \"[SUCCESS] vterm--redraw is bound\")
+                    (error \"vterm--redraw is NOT bound\"))
+                  (if (fboundp 'vterm--write-input)
+                      (message \"[SUCCESS] vterm--write-input is bound\")
+                    (error \"vterm--write-input is NOT bound\"))
+                  (if (fboundp 'vterm--set-size)
+                      (message \"[SUCCESS] vterm--set-size is bound\")
+                    (error \"vterm--set-size is NOT bound\"))
+                  (message \"[SUCCESS] All function bindings verified!\"))
+              (error (message \"[FAILURE] %s\" err) (kill-emacs 1)))"
+
 popd >/dev/null

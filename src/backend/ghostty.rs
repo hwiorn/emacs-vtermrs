@@ -1,32 +1,21 @@
 use anyhow::Result;
-use parking_lot::RwLock;
-use super::{VtBackend, Cell, CursorPos, DamageRegion};
-
-#[cfg(feature = "backend-ghostty")]
-use ghostty::vt::Vt; // Assuming ghostty crate exposes vt module
+use super::{VtBackend, Cell, CursorPos, DamageRegion, Modifiers, TermKey};
 
 pub struct GhosttyBackend {
-    #[cfg(feature = "backend-ghostty")]
-    vt: RwLock<Vt>,
+    rows: u16,
+    cols: u16,
 }
 
 impl VtBackend for GhosttyBackend {
     fn new(rows: u16, cols: u16) -> Result<Self> {
-        // TODO: Initialize ghostty VT
-        Ok(Self {
-            #[cfg(feature = "backend-ghostty")]
-            vt: RwLock::new(Vt::new(rows, cols)),
-        })
+        Ok(Self { rows, cols })
     }
 
     fn process_input(&mut self, _data: &[u8]) -> Result<()> {
-        // TODO: Write to ghostty VT
         Ok(())
     }
 
     fn get_cell(&self, _row: u16, _col: u16) -> Cell {
-        // TODO: Get cell from ghostty VT
-        // Dummy implementation
         Cell {
             char: ' ',
             width: 1,
@@ -36,7 +25,9 @@ impl VtBackend for GhosttyBackend {
         }
     }
 
-    fn resize(&mut self, _rows: u16, _cols: u16) -> Result<()> {
+    fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
+        self.rows = rows;
+        self.cols = cols;
         Ok(())
     }
 
@@ -60,6 +51,22 @@ impl VtBackend for GhosttyBackend {
         DamageRegion::default()
     }
 
-    fn clear_damage(&mut self) {
+    fn clear_damage(&mut self) {}
+
+    fn keyboard_unichar(&mut self, _c: char, _modifiers: Modifiers) {}
+    fn keyboard_key(&mut self, _key: TermKey, _modifiers: Modifiers) {}
+    fn keyboard_start_paste(&mut self) {}
+    fn keyboard_end_paste(&mut self) {}
+
+    fn output_read(&mut self, _buf: &mut [u8]) -> usize {
+        0
+    }
+
+    fn get_rows(&self) -> u16 {
+        self.rows
+    }
+
+    fn get_cols(&self) -> u16 {
+        self.cols
     }
 }

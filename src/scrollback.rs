@@ -1,0 +1,256 @@
+use crate::backend::{Cell, Color, CellAttrs};
+
+#[cfg(feature = "backend-libvterm")]
+use crate::backend::vterm_ffi::VTermScreenCell;
+
+#[derive(Clone)]
+pub struct ScrollbackLine {
+    pub cells: Vec<Cell>,
+    pub wrapped: bool,
+}
+
+impl ScrollbackLine {
+    pub fn new(cols: usize) -> Self {
+        Self {
+            cells: vec![Cell {
+                char: ' ',
+                width: 1,
+                fg: Color::Default,
+                bg: Color::Default,
+                attrs: CellAttrs::empty(),
+            }; cols],
+            wrapped: false,
+        }
+    }
+
+    #[cfg(feature = "backend-libvterm")]
+    pub fn from_vterm_cells(cells: &[VTermScreenCell]) -> Self {
+        let converted: Vec<Cell> = cells.iter().map(|c| {
+            let ch = if c.chars[0] == 0 { ' ' } else {
+                char::from_u32(c.chars[0]).unwrap_or(' ')
+            };
+            Cell {
+                char: ch,
+                width: c.width.max(1) as u8,
+                fg: convert_vterm_color(&c.fg),
+                bg: convert_vterm_color(&c.bg),
+                attrs: convert_vterm_attrs(&c.attrs),
+            }
+        }).collect();
+        
+        Self {
+            cells: converted,
+            wrapped: false,
+        }
+    }
+
+    #[cfg(feature = "backend-libvterm")]
+    pub fn to_vterm_cells(&self, cells: *mut VTermScreenCell, cols: usize) {
+        use crate::backend::vterm_ffi::{VTermColor, VTermScreenCellAttrs};
+        
+        unsafe {
+            for i in 0..cols.min(self.cells.len()) {
+                let cell = &self.cells[i];
+                let out = &mut *cells.add(i);
+                
+                out.chars[0] = cell.char as u32;
+                for j in 1..6 {
+                    out.chars[j] = 0;
+                }
+                out.width = cell.width as i8;
+                out.fg = color_to_vterm(&cell.fg);
+                out.bg = color_to_vterm(&cell.bg);
+                out.attrs = attrs_to_vterm(&cell.attrs);
+            }
+            
+            for i in self.cells.len()..cols {
+                let out = &mut *cells.add(i);
+                out.chars[0] = 0;
+                out.width = 1;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "backend-libvterm")]
+fn convert_vterm_color(c: &crate::backend::vterm_ffi::VTermColor) -> Color {
+    const VTERM_COLOR_DEFAULT_FG: u8 = 1;
+    const VTERM_COLOR_DEFAULT_BG: u8 = 2;
+    const VTERM_COLOR_INDEXED: u8 = 4;
+    const VTERM_COLOR_RGB: u8 = 8;
+    
+    if (c.type_ & VTERM_COLOR_DEFAULT_FG) != 0 || (c.type_ & VTERM_COLOR_DEFAULT_BG) != 0 {
+        return Color::Default;
+    }
+    if (c.type_ & VTERM_COLOR_RGB) != 0 {
+        return Color::Rgb(c.red, c.green, c.blue);
+    }
+    if (c.type_ & VTERM_COLOR_INDEXED) != 0 {
+        return Color::Indexed(c.index);
+    }
+    Color::Default
+}
+
+#[cfg(feature = "backend-libvterm")]
+fn convert_vterm_attrs(a: &crate::backend::vterm_ffi::VTermScreenCellAttrs) -> CellAttrs {
+    let mut attrs = CellAttrs::empty();
+    if a.bold != 0 { attrs |= CellAttrs::BOLD; }
+    if a.italic != 0 { attrs |= CellAttrs::ITALIC; }
+    if a.underline != 0 { attrs |= CellAttrs::UNDERLINE; }
+    if a.blink != 0 { attrs |= CellAttrs::BLINK; }
+    if a.reverse != 0 { attrs |= CellAttrs::REVERSE; }
+    if a.strike != 0 { attrs |= CellAttrs::STRIKE; }
+    attrs
+}
+
+#[cfg(feature = "backend-libvterm")]
+fn color_to_vterm(c: &Color) -> crate::backend::vterm_ffi::VTermColor {
+    use crate::backend::vterm_ffi::VTermColor;
+    match c {
+        Color::Default => VTermColor { type_: 1, red: 0, green: 0, blue: 0, index: 0 },
+        Color::Indexed(i) => VTermColor { type_: 4, red: 0, green: 0, blue: 0, index: *i },
+        Color::Rgb(r, g, b) => VTermColor { type_: 8, red: *r, green: *g, blue: *b, index: 0 },
+    }
+}
+
+#[cfg(feature = "backend-libvterm")]
+fn attrs_to_vterm(a: &CellAttrs) -> crate::backend::vterm_ffi::VTermScreenCellAttrs {
+    use crate::backend::vterm_ffi::VTermScreenCellAttrs;
+    VTermScreenCellAttrs {
+        bold: if a.contains(CellAttrs::BOLD) { 1 } else { 0 },
+        underline: if a.contains(CellAttrs::UNDERLINE) { 1 } else { 0 },
+        italic: if a.contains(CellAttrs::ITALIC) { 1 } else { 0 },
+        blink: if a.contains(CellAttrs::BLINK) { 1 } else { 0 },
+        reverse: if a.contains(CellAttrs::REVERSE) { 1 } else { 0 },
+        conceal: 0,
+        strike: if a.contains(CellAttrs::STRIKE) { 1 } else { 0 },
+        font: 0,
+        dwl: 0,
+        dhl: 0,
+    }
+}
+
+pub struct RingScrollback {
+    buffer: Vec<Option<ScrollbackLine>>,
+    head: usize,
+    tail: usize,
+    len: usize,
+    capacity: usize,
+}
+
+impl RingScrollback {
+    pub fn new(capacity: usize) -> Self {
+        let mut buffer = Vec::with_capacity(capacity);
+        buffer.resize_with(capacity, || None);
+        Self {
+            buffer,
+            head: 0,
+            tail: 0,
+            len: 0,
+            capacity,
+        }
+    }
+
+    pub fn push(&mut self, line: ScrollbackLine) {
+        self.buffer[self.head] = Some(line);
+        self.head = (self.head + 1) % self.capacity;
+        
+        if self.len < self.capacity {
+            self.len += 1;
+        } else {
+            self.tail = (self.tail + 1) % self.capacity;
+        }
+    }
+
+    pub fn pop(&mut self) -> Option<ScrollbackLine> {
+        if self.len == 0 {
+            return None;
+        }
+        
+        self.head = (self.head + self.capacity - 1) % self.capacity;
+        self.len -= 1;
+        self.buffer[self.head].take()
+    }
+
+    pub fn get(&self, index: usize) -> Option<&ScrollbackLine> {
+        if index >= self.len {
+            return None;
+        }
+        
+        let actual_index = (self.head + self.capacity - 1 - index) % self.capacity;
+        self.buffer[actual_index].as_ref()
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn clear(&mut self) {
+        for item in &mut self.buffer {
+            *item = None;
+        }
+        self.head = 0;
+        self.tail = 0;
+        self.len = 0;
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ring_buffer_push_pop() {
+        let mut rb = RingScrollback::new(3);
+        
+        let line1 = ScrollbackLine::new(10);
+        let line2 = ScrollbackLine::new(10);
+        let line3 = ScrollbackLine::new(10);
+        
+        rb.push(line1);
+        assert_eq!(rb.len(), 1);
+        
+        rb.push(line2);
+        assert_eq!(rb.len(), 2);
+        
+        rb.push(line3);
+        assert_eq!(rb.len(), 3);
+        
+        let _ = rb.pop();
+        assert_eq!(rb.len(), 2);
+    }
+
+    #[test]
+    fn test_ring_buffer_overflow() {
+        let mut rb = RingScrollback::new(2);
+        
+        rb.push(ScrollbackLine::new(10));
+        rb.push(ScrollbackLine::new(10));
+        rb.push(ScrollbackLine::new(10));
+        
+        assert_eq!(rb.len(), 2);
+    }
+
+    #[test]
+    fn test_ring_buffer_get() {
+        let mut rb = RingScrollback::new(10);
+        
+        for i in 0..5 {
+            let mut line = ScrollbackLine::new(10);
+            line.cells[0].char = char::from_digit(i as u32, 10).unwrap();
+            rb.push(line);
+        }
+        
+        assert_eq!(rb.get(0).unwrap().cells[0].char, '4');
+        assert_eq!(rb.get(1).unwrap().cells[0].char, '3');
+        assert_eq!(rb.get(4).unwrap().cells[0].char, '0');
+    }
+}

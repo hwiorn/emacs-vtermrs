@@ -1,80 +1,154 @@
 use emacs::{defun, Env, Result, Value};
+use emacs::raw::emacs_value;
+use emacs::func::Manage;
 use std::sync::Arc;
 use parking_lot::RwLock;
 use std::ffi::c_void;
+use std::os::unix::io::RawFd;
 
 mod backend;
+mod event;
 mod io;
 mod renderer;
+mod scrollback;
 mod term;
 mod utils;
 
 use crate::term::Term;
 use crate::backend::libvterm::LibvtermBackend;
-use crate::backend::VtBackend;
+use crate::backend::{VtBackend, Modifiers, TermKey};
 
 emacs::plugin_is_GPL_compatible!();
 
-// Emacs User Pointer type for Term
 type TermHandle = Arc<RwLock<Term>>;
 
 unsafe extern "C" fn term_finalizer(ptr: *mut c_void) {
-    unsafe {
-        let _ = Box::from_raw(ptr as *mut TermHandle);
-    }
+    unsafe { let _ = Box::from_raw(ptr as *mut TermHandle); }
 }
 
-#[emacs::module(name = "vterm", separator = "--")]
+#[emacs::module(name = "vterm-module", defun_prefix = "vterm", separator = "--")]
 fn init(env: &Env) -> Result<()> {
-    env.provide("vterm-module")?;
+    unsafe extern "C" fn raw_update(
+        env: *mut emacs::raw::emacs_env,
+        nargs: isize,
+        args: *mut emacs_value,
+        _data: *mut c_void,
+    ) -> emacs_value {
+        let env_ref = unsafe { &*env };
+        let args_slice = unsafe { std::slice::from_raw_parts(args, nargs as usize) };
+        
+        let term_ptr = unsafe { (env_ref.get_user_ptr.unwrap())(env, args_slice[0]) };
+        let handle = unsafe { &*(term_ptr as *mut TermHandle) };
+        let term = handle.read();
+        
+        if nargs > 1 {
+            let mut key_len: isize = 0;
+            unsafe { (env_ref.copy_string_contents.unwrap())(env, args_slice[1], std::ptr::null_mut(), &mut key_len) };
+            
+            if key_len > 1 {
+                let mut key_buf = vec![0u8; key_len as usize];
+                unsafe { (env_ref.copy_string_contents.unwrap())(env, args_slice[1], key_buf.as_mut_ptr() as *mut i8, &mut key_len) };
+                let key_str = String::from_utf8_lossy(&key_buf[..key_len as usize - 1]);
+                
+                let mut modifiers = Modifiers::empty();
+                if nargs > 2 && unsafe { (env_ref.is_not_nil.unwrap())(env, args_slice[2]) } {
+                    modifiers |= Modifiers::SHIFT;
+                }
+                if nargs > 3 && unsafe { (env_ref.is_not_nil.unwrap())(env, args_slice[3]) } {
+                    modifiers |= Modifiers::ALT;
+                }
+                if nargs > 4 && unsafe { (env_ref.is_not_nil.unwrap())(env, args_slice[4]) } {
+                    modifiers |= Modifiers::CTRL;
+                }
+                
+                {
+                    let mut backend = term.backend.write();
+                    process_key(&mut *backend, &key_str, modifiers);
+                }
+                
+                if let Err(e) = term.flush_backend_output() {
+                    eprintln!("vterm: failed to flush output: {}", e);
+                }
+            }
+        }
+        
+        unsafe { (env_ref.intern.unwrap())(env, b"nil\0".as_ptr() as *const i8) }
+    }
+    
+    let func = unsafe { env.make_function(raw_update, 1..5, "Process key and update terminal.", std::ptr::null_mut())? };
+    env.call("fset", (env.intern("vterm--update")?, func))?;
+    
     Ok(())
 }
 
 #[defun]
-fn new(env: &Env, rows: i64, cols: i64) -> Result<Value<'_>> {
+fn new<'a>(
+    env: &'a Env,
+    rows: i64,
+    cols: i64,
+    _max_scrollback: i64,
+    _disable_bold: Value<'a>,
+    _disable_underline: Value<'a>,
+    _disable_inverse: Value<'a>,
+    _ignore_blink_cursor: Value<'a>,
+    _set_bold_highbright: Value<'a>,
+) -> Result<Value<'a>> {
     let rows = rows as u16;
     let cols = cols as u16;
 
-    // Select backend based on features or configuration
-    // Using system libvterm as requested
-    let backend = Box::new(LibvtermBackend::new(rows, cols)?);
-    
-    let term = Term::new(backend, rows, cols);
+    let backend = LibvtermBackend::new(rows, cols)?;
+    let term = Term::new(backend, rows, cols)?;
     let handle = Arc::new(RwLock::new(term));
-    
     let boxed_handle = Box::new(handle);
 
-    // Return as user-ptr
     unsafe {
         env.make_user_ptr(Some(term_finalizer), Box::into_raw(boxed_handle) as *mut c_void)
     }
 }
 
-#[defun]
-fn update<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
-    let ptr = term_handle.get_user_ptr()?;
-    let handle = unsafe { &*(ptr as *mut TermHandle) };
-    let term = handle.read();
-    
-    let mut backend = term.backend.write();
-    let damage = backend.get_damage();
-    
-    if damage.start_row < damage.end_row || damage.is_full_redraw {
-        let mut rb = term.render_buffer.lock();
-        rb.clear();
-        
-        let start = if damage.is_full_redraw { 0 } else { damage.start_row };
-        let end = if damage.is_full_redraw { term.height } else { damage.end_row };
-        
-        for row in start..end {
-            rb.render_row(&**backend, row, term.width);
+fn process_key(backend: &mut LibvtermBackend, key: &str, modifiers: Modifiers) {
+    match key {
+        "<start_paste>" => backend.keyboard_start_paste(),
+        "<end_paste>" => backend.keyboard_end_paste(),
+        "<tab>" => backend.keyboard_key(TermKey::Tab, modifiers),
+        "<backtab>" | "<iso-lefttab>" => backend.keyboard_key(TermKey::Tab, Modifiers::SHIFT),
+        "<backspace>" => backend.keyboard_key(TermKey::Backspace, modifiers),
+        "<escape>" => backend.keyboard_key(TermKey::Escape, modifiers),
+        "<up>" => backend.keyboard_key(TermKey::Up, modifiers),
+        "<down>" => backend.keyboard_key(TermKey::Down, modifiers),
+        "<left>" => backend.keyboard_key(TermKey::Left, modifiers),
+        "<right>" => backend.keyboard_key(TermKey::Right, modifiers),
+        "<insert>" => backend.keyboard_key(TermKey::Insert, modifiers),
+        "<delete>" => backend.keyboard_key(TermKey::Delete, modifiers),
+        "<home>" => backend.keyboard_key(TermKey::Home, modifiers),
+        "<end>" => backend.keyboard_key(TermKey::End, modifiers),
+        "<prior>" => backend.keyboard_key(TermKey::PageUp, modifiers),
+        "<next>" => backend.keyboard_key(TermKey::PageDown, modifiers),
+        "<f1>" => backend.keyboard_key(TermKey::Function(1), modifiers),
+        "<f2>" => backend.keyboard_key(TermKey::Function(2), modifiers),
+        "<f3>" => backend.keyboard_key(TermKey::Function(3), modifiers),
+        "<f4>" => backend.keyboard_key(TermKey::Function(4), modifiers),
+        "<f5>" => backend.keyboard_key(TermKey::Function(5), modifiers),
+        "<f6>" => backend.keyboard_key(TermKey::Function(6), modifiers),
+        "<f7>" => backend.keyboard_key(TermKey::Function(7), modifiers),
+        "<f8>" => backend.keyboard_key(TermKey::Function(8), modifiers),
+        "<f9>" => backend.keyboard_key(TermKey::Function(9), modifiers),
+        "<f10>" => backend.keyboard_key(TermKey::Function(10), modifiers),
+        "<f11>" => backend.keyboard_key(TermKey::Function(11), modifiers),
+        "<f12>" => backend.keyboard_key(TermKey::Function(12), modifiers),
+        "<kp-enter>" => backend.keyboard_key(TermKey::KeypadEnter, modifiers),
+        "SPC" => backend.keyboard_unichar(' ', modifiers),
+        "<clear_scrollback>" | "<start>" | "<stop>" => {}
+        _ => {
+            if key == "j" && modifiers.contains(Modifiers::CTRL) {
+                backend.keyboard_unichar('\n', Modifiers::empty());
+            } else if let Some(c) = key.chars().next() {
+                if key.chars().count() == 1 {
+                    backend.keyboard_unichar(c, modifiers);
+                }
+            }
         }
-        
-        rb.flush_to_emacs(env)?;
-        backend.clear_damage();
     }
-    
-    env.intern("nil")
 }
 
 #[defun]
@@ -83,17 +157,70 @@ fn write_input<'a>(env: &'a Env, term_handle: Value<'a>, input: String) -> Resul
     let handle = unsafe { &*(ptr as *mut TermHandle) };
     let term = handle.read();
     
-    term.write_input(input.as_bytes())?;
+    term.write_to_pty(input.as_bytes())?;
     
     env.intern("nil")
 }
 
-// --- Stubs for other functions required by vterm.el ---
+#[defun]
+fn redraw<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
+    let ptr = term_handle.get_user_ptr()?;
+    let handle = unsafe { &*(ptr as *mut TermHandle) };
+    let term = handle.read();
+    
+    let mut backend = term.backend.write();
+    let damage = backend.get_damage();
+    
+    if damage.is_full_redraw {
+        let mut renderer = term.renderer.lock();
+        renderer.render_and_flush(env, &*backend, &damage)?;
+        backend.clear_damage();
+    }
+    
+    env.intern("nil")
+}
 
 #[defun]
-fn redraw<'a>(env: &'a Env, _term_handle: Value<'a>) -> Result<Value<'a>> {
-    // Force full redraw
-    env.intern("nil")
+fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
+    let ptr = term_handle.get_user_ptr()?;
+    let handle = unsafe { &*(ptr as *mut TermHandle) };
+    let term = handle.read();
+    
+    let events = term.drain_events();
+    if events.is_empty() {
+        return env.intern("nil");
+    }
+    
+    let mut has_damage = false;
+    for event in events {
+        match event {
+            crate::event::TermEvent::Damage { .. } => has_damage = true,
+            crate::event::TermEvent::Bell => {
+                env.call("ding", [])?;
+            }
+            crate::event::TermEvent::ProcessExited(code) => {
+                env.call("run-hooks", [env.intern("vterm-exit-functions")?])?;
+                if code != 0 {
+                    env.message(format!("Process exited with code {}", code))?;
+                }
+            }
+            _ => {}
+        }
+    }
+    
+    if has_damage {
+        drop(term);
+        let term = handle.read();
+        let mut backend = term.backend.write();
+        let damage = backend.get_damage();
+        if damage.is_full_redraw {
+            let mut renderer = term.renderer.lock();
+            renderer.render_and_flush(env, &*backend, &damage)?;
+            backend.clear_damage();
+        }
+    }
+    
+    env.intern("t")
 }
 
 #[defun]
@@ -113,7 +240,7 @@ fn set_pty_name(_env: &Env, _term_handle: Value<'_>, _name: String) -> Result<()
 }
 
 #[defun]
-fn get_pwd_raw<'a>(env: &'a Env, _term_handle: Value<'a>) -> Result<Value<'a>> {
+fn get_pwd_raw<'a>(env: &'a Env, _term_handle: Value<'a>, _linenum: i64) -> Result<Value<'a>> {
     env.intern("nil")
 }
 
@@ -125,4 +252,51 @@ fn reset_point(_env: &Env, _term_handle: Value<'_>) -> Result<()> {
 #[defun]
 fn get_icrnl(_env: &Env, _term_handle: Value<'_>) -> Result<bool> {
     Ok(true)
+}
+
+#[repr(C)]
+struct EmacsEnv28 {
+    size: isize,
+    _padding: [*mut c_void; 50],
+    open_channel: Option<unsafe extern "C" fn(*mut c_void, emacs_value) -> RawFd>,
+}
+
+#[defun]
+fn set_channel<'a>(env: &'a Env, term_handle: Value<'a>, pipe_process: Value<'a>) -> Result<Value<'a>> {
+    let ptr = term_handle.get_user_ptr()?;
+    let handle = unsafe { &*(ptr as *mut TermHandle) };
+    let term = handle.read();
+    
+    let fd = open_channel_raw(env, pipe_process)?;
+    term.event_channel.set_channel_fd(fd);
+    
+    env.intern("nil")
+}
+
+fn open_channel_raw(env: &Env, process: Value<'_>) -> Result<RawFd> {
+    unsafe {
+        let raw_env = env.raw() as *mut c_void;
+        let env28 = raw_env as *const EmacsEnv28;
+        
+        let required_size = std::mem::size_of::<EmacsEnv28>() as isize;
+        if (*env28).size < required_size {
+            return Err(emacs::Error::msg("open_channel requires Emacs 28+"));
+        }
+        
+        if let Some(open_channel_fn) = (*env28).open_channel {
+            #[repr(C)]
+            struct RawValue {
+                raw: emacs_value,
+                _env: *const c_void,
+            }
+            let process_raw = std::mem::transmute::<Value<'_>, RawValue>(process).raw;
+            let fd = open_channel_fn(raw_env, process_raw);
+            if fd < 0 {
+                return Err(emacs::Error::msg("open_channel failed"));
+            }
+            Ok(fd)
+        } else {
+            Err(emacs::Error::msg("open_channel not available"))
+        }
+    }
 }

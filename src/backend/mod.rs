@@ -1,45 +1,32 @@
 pub mod termwiz;
 pub mod libvterm;
 pub mod ghostty;
-mod vterm_ffi;
+pub mod vterm_ffi;
 
 use anyhow::Result;
 use bitflags::bitflags;
 
-/// Common interface for all VT backends (libvterm, termwiz, ghostty)
-/// This trait abstracts the parsing and state management of the terminal.
 pub trait VtBackend: Send + Sync {
-    /// Create a new backend instance with the given dimensions
     fn new(rows: u16, cols: u16) -> Result<Self> where Self: Sized;
-
-    /// Process input bytes from the PTY (Parsing)
-    /// This updates the internal state of the terminal.
     fn process_input(&mut self, data: &[u8]) -> Result<()>;
-
-    /// Get the cell at the specified position
-    /// Used by the renderer to draw the terminal to Emacs buffer.
     fn get_cell(&self, row: u16, col: u16) -> Cell;
-
-    /// Resize the terminal
     fn resize(&mut self, rows: u16, cols: u16) -> Result<()>;
-
-    /// Get the current cursor position
     fn get_cursor(&self) -> CursorPos;
-
-    /// Check if the line ends at the given column (optimization for rendering)
     fn is_eol(&self, row: u16, col: u16) -> bool;
-
-    /// Get the title of the terminal
     fn get_title(&self) -> Option<String>;
-
-    /// Get the current working directory (if supported via OSC 7)
     fn get_directory(&self) -> Option<String>;
-
-    /// Get the damaged region since the last clear_damage call
     fn get_damage(&mut self) -> DamageRegion;
-
-    /// Clear the damage tracking
     fn clear_damage(&mut self);
+    
+    fn keyboard_unichar(&mut self, c: char, modifiers: Modifiers);
+    fn keyboard_key(&mut self, key: TermKey, modifiers: Modifiers);
+    fn keyboard_start_paste(&mut self);
+    fn keyboard_end_paste(&mut self);
+    
+    fn output_read(&mut self, buf: &mut [u8]) -> usize;
+    
+    fn get_rows(&self) -> u16;
+    fn get_cols(&self) -> u16;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,4 +78,41 @@ impl Default for DamageRegion {
             is_full_redraw: false,
         }
     }
+}
+
+bitflags! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct Modifiers: u8 {
+        const SHIFT = 0b001;
+        const ALT   = 0b010;
+        const CTRL  = 0b100;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TermKey {
+    Enter,
+    Tab,
+    Backspace,
+    Escape,
+    Up,
+    Down,
+    Left,
+    Right,
+    Insert,
+    Delete,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Function(u8),
+    Keypad(u8),
+    KeypadPlus,
+    KeypadMinus,
+    KeypadMult,
+    KeypadDivide,
+    KeypadEqual,
+    KeypadPeriod,
+    KeypadComma,
+    KeypadEnter,
 }

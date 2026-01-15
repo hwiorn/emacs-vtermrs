@@ -31,8 +31,10 @@ serde_json = "1.0"
 
 # Utilities
 lazy_static = "1.4"
-parking_lot = "0.12" # Better Mutex
+parking_lot = "0.12" # Better RwLock/Mutex
 bitflags = "2.4"
+crossbeam-channel = "0.5"  # Lock-free MPSC channel
+libc = "0.2"  # For SIGUSR1 signaling
 
 # Backend Options (Optional features)
 termwiz = { version = "0.22", optional = true }

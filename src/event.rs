@@ -1,0 +1,121 @@
+use crossbeam_channel::{Sender, Receiver, unbounded};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::io::Write;
+use std::os::unix::io::{FromRawFd, RawFd};
+use std::fs::File;
+
+#[derive(Debug, Clone)]
+pub enum TermEvent {
+    Damage { start_row: u16, end_row: u16 },
+    CursorMoved { row: u16, col: u16 },
+    TitleChanged(String),
+    DirectoryChanged(String),
+    Bell,
+    ScrollbackPush,
+    ProcessExited(i32),
+}
+
+pub struct EventChannel {
+    sender: Sender<TermEvent>,
+    receiver: Receiver<TermEvent>,
+    signal_pending: AtomicBool,
+    channel_fd: AtomicI32,
+}
+
+impl EventChannel {
+    pub fn new() -> Self {
+        let (sender, receiver) = unbounded();
+        Self {
+            sender,
+            receiver,
+            signal_pending: AtomicBool::new(false),
+            channel_fd: AtomicI32::new(-1),
+        }
+    }
+
+    pub fn set_channel_fd(&self, fd: RawFd) {
+        self.channel_fd.store(fd, Ordering::Release);
+    }
+
+    pub fn sender(&self) -> EventSender {
+        EventSender {
+            sender: self.sender.clone(),
+            signal_pending: &self.signal_pending as *const AtomicBool,
+            channel_fd: &self.channel_fd as *const AtomicI32,
+        }
+    }
+
+    pub fn drain(&self) -> Vec<TermEvent> {
+        self.signal_pending.store(false, Ordering::Release);
+        
+        let mut events = Vec::new();
+        while let Ok(event) = self.receiver.try_recv() {
+            events.push(event);
+        }
+        events
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.receiver.is_empty()
+    }
+}
+
+impl Default for EventChannel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub struct EventSender {
+    sender: Sender<TermEvent>,
+    signal_pending: *const AtomicBool,
+    channel_fd: *const AtomicI32,
+}
+
+unsafe impl Send for EventSender {}
+unsafe impl Sync for EventSender {}
+
+impl EventSender {
+    pub fn send(&self, event: TermEvent) {
+        let _ = self.sender.send(event);
+        
+        unsafe {
+            if (*self.signal_pending).swap(true, Ordering::AcqRel) {
+                return;
+            }
+            
+            let fd = (*self.channel_fd).load(Ordering::Acquire);
+            if fd >= 0 {
+                notify_emacs(fd);
+            }
+        }
+    }
+}
+
+impl Clone for EventSender {
+    fn clone(&self) -> Self {
+        Self {
+            sender: self.sender.clone(),
+            signal_pending: self.signal_pending,
+            channel_fd: self.channel_fd,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn notify_emacs(fd: RawFd) {
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    let _ = file.write_all(&[0u8]);
+    let _ = file.flush();
+    std::mem::forget(file);
+}
+
+#[cfg(not(unix))]
+fn notify_emacs(_fd: RawFd) {}
+
+pub type SharedEventChannel = Arc<EventChannel>;
+
+pub fn create_event_channel() -> SharedEventChannel {
+    Arc::new(EventChannel::new())
+}

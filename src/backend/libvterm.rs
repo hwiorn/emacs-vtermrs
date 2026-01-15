@@ -1,18 +1,166 @@
 use anyhow::Result;
 use parking_lot::RwLock;
-use super::{VtBackend, Cell, CursorPos, DamageRegion};
+use std::os::raw::{c_int, c_void};
+use super::{VtBackend, Cell, CursorPos, DamageRegion, Modifiers, TermKey, Color, CellAttrs};
 
 #[cfg(feature = "backend-libvterm")]
 use super::vterm_ffi as vterm;
 
-pub struct LibvtermBackend {
-    #[cfg(feature = "backend-libvterm")]
-    vt: RwLock<*mut vterm::VTerm>, // Raw pointer to VTerm
+#[cfg(feature = "backend-libvterm")]
+use crate::scrollback::{RingScrollback, ScrollbackLine};
+use crate::event::{TermEvent, EventSender};
+
+#[cfg(feature = "backend-libvterm")]
+struct CallbackContext {
+    state: RwLock<BackendState>,
+    event_tx: RwLock<Option<EventSender>>,
 }
 
-// VTerm pointer is Send/Sync if we protect it with RwLock
+#[cfg(feature = "backend-libvterm")]
+struct BackendState {
+    damage: DamageRegion,
+    cursor: CursorPos,
+    title: Option<String>,
+    directory: Option<String>,
+    scrollback: RingScrollback,
+}
+
+#[cfg(feature = "backend-libvterm")]
+pub struct LibvtermBackend {
+    vt: *mut vterm::VTerm,
+    screen: *mut vterm::VTermScreen,
+    #[allow(dead_code)]
+    vterm_state: *mut vterm::VTermState,
+    ctx: *mut CallbackContext,
+    rows: u16,
+    cols: u16,
+    _callbacks: Box<vterm::VTermScreenCallbacks>,
+}
+
+#[cfg(not(feature = "backend-libvterm"))]
+pub struct LibvtermBackend {
+    damage: RwLock<DamageRegion>,
+    rows: u16,
+    cols: u16,
+}
+
 unsafe impl Send for LibvtermBackend {}
 unsafe impl Sync for LibvtermBackend {}
+
+#[cfg(feature = "backend-libvterm")]
+impl LibvtermBackend {
+    #[inline]
+    fn ctx(&self) -> &CallbackContext {
+        unsafe { &*self.ctx }
+    }
+}
+
+#[cfg(feature = "backend-libvterm")]
+unsafe extern "C" fn damage_callback(rect: vterm::VTermRect, user: *mut c_void) -> c_int {
+    if user.is_null() { return 0; }
+    let ctx = unsafe { &*(user as *const CallbackContext) };
+    let mut guard = ctx.state.write();
+    
+    let start = rect.start_row as u16;
+    let end = rect.end_row as u16;
+    
+    if guard.damage.is_full_redraw {
+        guard.damage.start_row = guard.damage.start_row.min(start);
+        guard.damage.end_row = guard.damage.end_row.max(end);
+    } else {
+        guard.damage.start_row = start;
+        guard.damage.end_row = end;
+        guard.damage.is_full_redraw = true;
+    }
+    
+    if let Some(ref tx) = *ctx.event_tx.read() {
+        let _ = tx.send(TermEvent::Damage { start_row: start, end_row: end });
+    }
+    1
+}
+
+#[cfg(feature = "backend-libvterm")]
+unsafe extern "C" fn moverect_callback(dest: vterm::VTermRect, src: vterm::VTermRect, user: *mut c_void) -> c_int {
+    if user.is_null() { return 0; }
+    let ctx = unsafe { &*(user as *const CallbackContext) };
+    let mut guard = ctx.state.write();
+    
+    let start = dest.start_row.min(src.start_row) as u16;
+    let end = dest.end_row.max(src.end_row) as u16;
+    
+    guard.damage.start_row = guard.damage.start_row.min(start);
+    guard.damage.end_row = guard.damage.end_row.max(end);
+    guard.damage.is_full_redraw = true;
+    1
+}
+
+#[cfg(feature = "backend-libvterm")]
+unsafe extern "C" fn movecursor_callback(pos: vterm::VTermPos, oldpos: vterm::VTermPos, _visible: c_int, user: *mut c_void) -> c_int {
+    if user.is_null() { return 0; }
+    let ctx = unsafe { &*(user as *const CallbackContext) };
+    let mut guard = ctx.state.write();
+    
+    guard.cursor.row = pos.row as u16;
+    guard.cursor.col = pos.col as u16;
+    
+    let old_row = oldpos.row as u16;
+    let new_row = pos.row as u16;
+    guard.damage.start_row = guard.damage.start_row.min(old_row).min(new_row);
+    guard.damage.end_row = guard.damage.end_row.max(old_row + 1).max(new_row + 1);
+    guard.damage.is_full_redraw = true;
+    
+    if let Some(ref tx) = *ctx.event_tx.read() {
+        let _ = tx.send(TermEvent::CursorMoved { row: pos.row as u16, col: pos.col as u16 });
+    }
+    1
+}
+
+#[cfg(feature = "backend-libvterm")]
+unsafe extern "C" fn sb_pushline_callback(cols: c_int, cells: *const vterm::VTermScreenCell, user: *mut c_void) -> c_int {
+    if user.is_null() { return 0; }
+    let ctx = unsafe { &*(user as *const CallbackContext) };
+    let mut guard = ctx.state.write();
+    
+    let cells_slice = unsafe { std::slice::from_raw_parts(cells, cols as usize) };
+    let line = ScrollbackLine::from_vterm_cells(cells_slice);
+    guard.scrollback.push(line);
+    
+    if let Some(ref tx) = *ctx.event_tx.read() {
+        let _ = tx.send(TermEvent::ScrollbackPush);
+    }
+    1
+}
+
+#[cfg(feature = "backend-libvterm")]
+unsafe extern "C" fn sb_popline_callback(cols: c_int, cells: *mut vterm::VTermScreenCell, user: *mut c_void) -> c_int {
+    if user.is_null() { return 0; }
+    let ctx = unsafe { &*(user as *const CallbackContext) };
+    let mut guard = ctx.state.write();
+    
+    if let Some(line) = guard.scrollback.pop() {
+        line.to_vterm_cells(cells, cols as usize);
+        1
+    } else {
+        0
+    }
+}
+
+#[cfg(feature = "backend-libvterm")]
+unsafe extern "C" fn sb_clear_callback(user: *mut c_void) -> c_int {
+    if user.is_null() { return 0; }
+    let ctx = unsafe { &*(user as *const CallbackContext) };
+    ctx.state.write().scrollback.clear();
+    1
+}
+
+impl LibvtermBackend {
+    pub fn set_event_sender(&self, tx: EventSender) {
+        #[cfg(feature = "backend-libvterm")]
+        {
+            *self.ctx().event_tx.write() = Some(tx);
+        }
+    }
+}
 
 impl VtBackend for LibvtermBackend {
     fn new(rows: u16, cols: u16) -> Result<Self> {
@@ -21,69 +169,318 @@ impl VtBackend for LibvtermBackend {
             let vt = vterm::vterm_new(rows as i32, cols as i32);
             vterm::vterm_set_utf8(vt, 1);
             
+            let screen = vterm::vterm_obtain_screen(vt);
+            let vterm_state = vterm::vterm_obtain_state(vt);
+            
+            let ctx = Box::into_raw(Box::new(CallbackContext {
+                state: RwLock::new(BackendState {
+                    damage: DamageRegion {
+                        start_row: 0,
+                        end_row: rows,
+                        is_full_redraw: true,
+                    },
+                    cursor: CursorPos { row: 0, col: 0 },
+                    title: None,
+                    directory: None,
+                    scrollback: RingScrollback::new(10000),
+                }),
+                event_tx: RwLock::new(None),
+            }));
+            
+            let callbacks = Box::new(vterm::VTermScreenCallbacks {
+                damage: Some(damage_callback),
+                moverect: Some(moverect_callback),
+                movecursor: Some(movecursor_callback),
+                settermprop: None,
+                bell: None,
+                resize: None,
+                sb_pushline: Some(sb_pushline_callback),
+                sb_popline: Some(sb_popline_callback),
+                sb_clear: Some(sb_clear_callback),
+            });
+            
+            vterm::vterm_screen_set_callbacks(screen, callbacks.as_ref(), ctx as *mut c_void);
+            vterm::vterm_screen_set_damage_merge(screen, vterm::VTERM_DAMAGE_SCROLL);
+            vterm::vterm_screen_enable_altscreen(screen, 1);
+            vterm::vterm_screen_reset(screen, 1);
+            
             Ok(Self {
-                vt: RwLock::new(vt),
+                vt,
+                screen,
+                vterm_state,
+                ctx,
+                rows,
+                cols,
+                _callbacks: callbacks,
             })
         }
         #[cfg(not(feature = "backend-libvterm"))]
-        unreachable!()
+        Ok(Self {
+            damage: RwLock::new(DamageRegion::default()),
+            rows,
+            cols,
+        })
     }
 
     fn process_input(&mut self, data: &[u8]) -> Result<()> {
         #[cfg(feature = "backend-libvterm")]
-        {
-            let vt = *self.vt.write();
-            unsafe {
-                vterm::vterm_input_write(vt, data.as_ptr() as *const _, data.len());
-            }
+        unsafe {
+            vterm::vterm_input_write(self.vt, data.as_ptr() as *const _, data.len());
+            vterm::vterm_screen_flush_damage(self.screen);
         }
         Ok(())
     }
 
     fn get_cell(&self, row: u16, col: u16) -> Cell {
-        // TODO: Implement cell conversion
+        #[cfg(feature = "backend-libvterm")]
+        unsafe {
+            let guard = self.ctx().state.read();
+            let scrollback_size = guard.scrollback.len();
+            
+            if (row as usize) < scrollback_size {
+                if let Some(line) = guard.scrollback.get(row as usize) {
+                    if (col as usize) < line.cells.len() {
+                        return line.cells[col as usize].clone();
+                    }
+                }
+                return Cell {
+                    char: ' ',
+                    width: 1,
+                    fg: Color::Default,
+                    bg: Color::Default,
+                    attrs: CellAttrs::empty(),
+                };
+            }
+            drop(guard);
+            
+            let screen_row = row as i32 - scrollback_size as i32;
+            let pos = vterm::VTermPos { row: screen_row, col: col as i32 };
+            let mut cell = std::mem::zeroed::<vterm::VTermScreenCell>();
+            vterm::vterm_screen_get_cell(self.screen, pos, &mut cell);
+            
+            let c = if cell.chars[0] == 0 { ' ' } else { 
+                char::from_u32(cell.chars[0]).unwrap_or(' ')
+            };
+            
+            Cell {
+                char: c,
+                width: cell.width.max(1) as u8,
+                fg: convert_color(&cell.fg),
+                bg: convert_color(&cell.bg),
+                attrs: convert_attrs(&cell.attrs),
+            }
+        }
+        #[cfg(not(feature = "backend-libvterm"))]
         Cell {
             char: ' ',
             width: 1,
-            fg: crate::backend::Color::Default,
-            bg: crate::backend::Color::Default,
-            attrs: crate::backend::CellAttrs::empty(),
+            fg: Color::Default,
+            bg: Color::Default,
+            attrs: CellAttrs::empty(),
         }
     }
     
-    // ... other methods ...
     fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
         #[cfg(feature = "backend-libvterm")]
+        unsafe {
+            vterm::vterm_set_size(self.vt, rows as i32, cols as i32);
+            vterm::vterm_screen_flush_damage(self.screen);
+            self.rows = rows;
+            self.cols = cols;
+            
+            let mut guard = self.ctx().state.write();
+            guard.damage.start_row = 0;
+            guard.damage.end_row = rows;
+            guard.damage.is_full_redraw = true;
+        }
+        #[cfg(not(feature = "backend-libvterm"))]
         {
-            let vt = *self.vt.write();
-            unsafe {
-                vterm::vterm_set_size(vt, rows as i32, cols as i32);
-            }
+            self.rows = rows;
+            self.cols = cols;
         }
         Ok(())
     }
 
     fn get_cursor(&self) -> CursorPos {
+        #[cfg(feature = "backend-libvterm")]
+        {
+            self.ctx().state.read().cursor
+        }
+        #[cfg(not(feature = "backend-libvterm"))]
         CursorPos { row: 0, col: 0 }
     }
 
-    fn is_eol(&self, _row: u16, _col: u16) -> bool {
+    fn is_eol(&self, row: u16, col: u16) -> bool {
+        #[cfg(feature = "backend-libvterm")]
+        unsafe {
+            let pos = vterm::VTermPos { row: row as i32, col: col as i32 };
+            vterm::vterm_screen_is_eol(self.screen, pos) != 0
+        }
+        #[cfg(not(feature = "backend-libvterm"))]
         false
     }
 
     fn get_title(&self) -> Option<String> {
+        #[cfg(feature = "backend-libvterm")]
+        {
+            self.ctx().state.read().title.clone()
+        }
+        #[cfg(not(feature = "backend-libvterm"))]
         None
     }
 
     fn get_directory(&self) -> Option<String> {
+        #[cfg(feature = "backend-libvterm")]
+        {
+            self.ctx().state.read().directory.clone()
+        }
+        #[cfg(not(feature = "backend-libvterm"))]
         None
     }
 
     fn get_damage(&mut self) -> DamageRegion {
-        DamageRegion::default()
+        #[cfg(feature = "backend-libvterm")]
+        {
+            self.ctx().state.read().damage.clone()
+        }
+        #[cfg(not(feature = "backend-libvterm"))]
+        self.damage.read().clone()
     }
 
     fn clear_damage(&mut self) {
+        #[cfg(feature = "backend-libvterm")]
+        {
+            let mut guard = self.ctx().state.write();
+            guard.damage.start_row = self.rows;
+            guard.damage.end_row = 0;
+            guard.damage.is_full_redraw = false;
+        }
+        #[cfg(not(feature = "backend-libvterm"))]
+        {
+            let mut guard = self.damage.write();
+            guard.start_row = 0;
+            guard.end_row = 0;
+            guard.is_full_redraw = false;
+        }
+    }
+
+    fn keyboard_unichar(&mut self, c: char, modifiers: Modifiers) {
+        #[cfg(feature = "backend-libvterm")]
+        unsafe {
+            let mods = modifiers_to_vterm(modifiers);
+            vterm::vterm_keyboard_unichar(self.vt, c as u32, mods);
+        }
+    }
+
+    fn keyboard_key(&mut self, key: TermKey, modifiers: Modifiers) {
+        #[cfg(feature = "backend-libvterm")]
+        unsafe {
+            let mods = modifiers_to_vterm(modifiers);
+            let vkey = termkey_to_vterm(key);
+            vterm::vterm_keyboard_key(self.vt, vkey, mods);
+        }
+    }
+
+    fn keyboard_start_paste(&mut self) {
+        #[cfg(feature = "backend-libvterm")]
+        unsafe {
+            vterm::vterm_keyboard_start_paste(self.vt);
+        }
+    }
+
+    fn keyboard_end_paste(&mut self) {
+        #[cfg(feature = "backend-libvterm")]
+        unsafe {
+            vterm::vterm_keyboard_end_paste(self.vt);
+        }
+    }
+
+    fn output_read(&mut self, buf: &mut [u8]) -> usize {
+        #[cfg(feature = "backend-libvterm")]
+        unsafe {
+            vterm::vterm_output_read(self.vt, buf.as_mut_ptr() as *mut _, buf.len())
+        }
+        #[cfg(not(feature = "backend-libvterm"))]
+        0
+    }
+
+    fn get_rows(&self) -> u16 {
+        self.rows
+    }
+
+    fn get_cols(&self) -> u16 {
+        self.cols
+    }
+}
+
+#[cfg(feature = "backend-libvterm")]
+fn convert_color(c: &vterm::VTermColor) -> Color {
+    const VTERM_COLOR_DEFAULT_FG: u8 = 1;
+    const VTERM_COLOR_DEFAULT_BG: u8 = 2;
+    const VTERM_COLOR_INDEXED: u8 = 4;
+    const VTERM_COLOR_RGB: u8 = 8;
+    
+    if (c.type_ & VTERM_COLOR_DEFAULT_FG) != 0 || (c.type_ & VTERM_COLOR_DEFAULT_BG) != 0 {
+        return Color::Default;
+    }
+    if (c.type_ & VTERM_COLOR_RGB) != 0 {
+        return Color::Rgb(c.red, c.green, c.blue);
+    }
+    if (c.type_ & VTERM_COLOR_INDEXED) != 0 {
+        return Color::Indexed(c.index);
+    }
+    Color::Default
+}
+
+#[cfg(feature = "backend-libvterm")]
+fn convert_attrs(a: &vterm::VTermScreenCellAttrs) -> CellAttrs {
+    let mut attrs = CellAttrs::empty();
+    if a.bold != 0 { attrs |= CellAttrs::BOLD; }
+    if a.italic != 0 { attrs |= CellAttrs::ITALIC; }
+    if a.underline != 0 { attrs |= CellAttrs::UNDERLINE; }
+    if a.blink != 0 { attrs |= CellAttrs::BLINK; }
+    if a.reverse != 0 { attrs |= CellAttrs::REVERSE; }
+    if a.strike != 0 { attrs |= CellAttrs::STRIKE; }
+    attrs
+}
+
+#[cfg(feature = "backend-libvterm")]
+fn modifiers_to_vterm(m: Modifiers) -> vterm::VTermModifier {
+    let mut result = vterm::VTERM_MOD_NONE;
+    if m.contains(Modifiers::SHIFT) { result |= vterm::VTERM_MOD_SHIFT; }
+    if m.contains(Modifiers::ALT) { result |= vterm::VTERM_MOD_ALT; }
+    if m.contains(Modifiers::CTRL) { result |= vterm::VTERM_MOD_CTRL; }
+    result
+}
+
+#[cfg(feature = "backend-libvterm")]
+fn termkey_to_vterm(key: TermKey) -> std::os::raw::c_int {
+    use vterm::VTermKey::*;
+    match key {
+        TermKey::Enter => VTERM_KEY_ENTER as _,
+        TermKey::Tab => VTERM_KEY_TAB as _,
+        TermKey::Backspace => VTERM_KEY_BACKSPACE as _,
+        TermKey::Escape => VTERM_KEY_ESCAPE as _,
+        TermKey::Up => VTERM_KEY_UP as _,
+        TermKey::Down => VTERM_KEY_DOWN as _,
+        TermKey::Left => VTERM_KEY_LEFT as _,
+        TermKey::Right => VTERM_KEY_RIGHT as _,
+        TermKey::Insert => VTERM_KEY_INS as _,
+        TermKey::Delete => VTERM_KEY_DEL as _,
+        TermKey::Home => VTERM_KEY_HOME as _,
+        TermKey::End => VTERM_KEY_END as _,
+        TermKey::PageUp => VTERM_KEY_PAGEUP as _,
+        TermKey::PageDown => VTERM_KEY_PAGEDOWN as _,
+        TermKey::Function(n) => vterm::VTermKey::function(n),
+        TermKey::Keypad(n) => vterm::VTermKey::keypad(n),
+        TermKey::KeypadPlus => vterm::VTermKey::keypad(10),
+        TermKey::KeypadMinus => vterm::VTermKey::keypad(11),
+        TermKey::KeypadMult => vterm::VTermKey::keypad(12),
+        TermKey::KeypadDivide => vterm::VTermKey::keypad(13),
+        TermKey::KeypadEqual => vterm::VTermKey::keypad(14),
+        TermKey::KeypadPeriod => vterm::VTermKey::keypad(15),
+        TermKey::KeypadComma => vterm::VTermKey::keypad(16),
+        TermKey::KeypadEnter => vterm::VTermKey::keypad(17),
     }
 }
 
@@ -91,8 +488,8 @@ impl Drop for LibvtermBackend {
     fn drop(&mut self) {
         #[cfg(feature = "backend-libvterm")]
         unsafe {
-            let vt = *self.vt.get_mut();
-            vterm::vterm_free(vt);
+            vterm::vterm_free(self.vt);
+            let _ = Box::from_raw(self.ctx);
         }
     }
 }

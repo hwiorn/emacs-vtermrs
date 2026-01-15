@@ -1,6 +1,6 @@
 use anyhow::Result;
 use parking_lot::{RwLock, Mutex};
-use super::{VtBackend, Cell, CursorPos, DamageRegion};
+use super::{VtBackend, Cell, CursorPos, DamageRegion, Modifiers, TermKey};
 
 #[cfg(feature = "backend-termwiz")]
 use termwiz::surface::Surface;
@@ -11,37 +11,36 @@ pub struct TermwizBackend {
     #[cfg(feature = "backend-termwiz")]
     surface: RwLock<Surface>,
     #[cfg(feature = "backend-termwiz")]
-    parser: Mutex<Parser>, // Parser is not Sync, so we use Mutex
+    parser: Mutex<Parser>,
+    rows: u16,
+    cols: u16,
 }
 
 impl VtBackend for TermwizBackend {
     fn new(rows: u16, cols: u16) -> Result<Self> {
-        // TODO: Initialize Surface and Parser
         Ok(Self {
             #[cfg(feature = "backend-termwiz")]
             surface: RwLock::new(Surface::new(rows as usize, cols as usize)),
             #[cfg(feature = "backend-termwiz")]
             parser: Mutex::new(Parser::new()),
+            rows,
+            cols,
         })
     }
 
-    fn process_input(&mut self, data: &[u8]) -> Result<()> {
+    fn process_input(&mut self, _data: &[u8]) -> Result<()> {
         #[cfg(feature = "backend-termwiz")]
         {
             let mut parser = self.parser.lock();
-            let mut surface = self.surface.write();
+            let mut _surface = self.surface.write();
             
-            parser.parse(data, |_action| {
-                // TODO: Convert Action to Change and apply to surface
-                // surface.add_change(action);
+            parser.parse(_data, |_action| {
             });
         }
         Ok(())
     }
 
     fn get_cell(&self, _row: u16, _col: u16) -> Cell {
-        // TODO: Convert termwiz cell to generic Cell (Read Lock)
-        // Dummy implementation for now
         Cell {
             char: ' ',
             width: 1,
@@ -51,7 +50,9 @@ impl VtBackend for TermwizBackend {
         }
     }
 
-    fn resize(&mut self, _rows: u16, _cols: u16) -> Result<()> {
+    fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
+        self.rows = rows;
+        self.cols = cols;
         Ok(())
     }
 
@@ -75,6 +76,22 @@ impl VtBackend for TermwizBackend {
         DamageRegion::default()
     }
 
-    fn clear_damage(&mut self) {
+    fn clear_damage(&mut self) {}
+
+    fn keyboard_unichar(&mut self, _c: char, _modifiers: Modifiers) {}
+    fn keyboard_key(&mut self, _key: TermKey, _modifiers: Modifiers) {}
+    fn keyboard_start_paste(&mut self) {}
+    fn keyboard_end_paste(&mut self) {}
+
+    fn output_read(&mut self, _buf: &mut [u8]) -> usize {
+        0
+    }
+
+    fn get_rows(&self) -> u16 {
+        self.rows
+    }
+
+    fn get_cols(&self) -> u16 {
+        self.cols
     }
 }
