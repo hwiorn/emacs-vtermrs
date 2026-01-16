@@ -648,7 +648,19 @@ impl BatchRenderer {
         damage: &DamageRegion,
     ) -> Result<()> {
         let height = backend.get_rows() as i64;
+        let cols = backend.get_cols();
         let cursor = backend.get_cursor();
+
+        if !self.initialized {
+            self.linenum = height;
+            self.sb_current = 0;
+            env.call("erase-buffer", [])?;
+            env.call("remove-overlays", [])?;
+            self.refresh_lines(env, backend, 0, height as i32, cols)?;
+            self.initialized = true;
+        }
+
+        self.refresh_scrollback(env, backend, height, cols)?;
 
         let changed_rows = self.prerender_diff(backend, damage);
 
