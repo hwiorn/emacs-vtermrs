@@ -28,7 +28,7 @@ unsafe extern "C" fn term_finalizer(ptr: *mut c_void) {
     }
 }
 
-#[emacs::module(name = "vterm-module", defun_prefix = "vterm", separator = "--")]
+#[emacs::module(name = "vtermrs-module", defun_prefix = "vtermrs", separator = "--")]
 fn init(env: &Env) -> Result<()> {
     unsafe extern "C" fn raw_update(
         env: *mut emacs::raw::emacs_env,
@@ -101,7 +101,7 @@ fn init(env: &Env) -> Result<()> {
 
         if !output.is_empty() {
             let flush_output_sym =
-                unsafe { intern(env, b"vterm--flush-output\0".as_ptr() as *const i8) };
+                unsafe { intern(env, b"vtermrs--flush-output\0".as_ptr() as *const i8) };
             let output_str =
                 unsafe { make_string(env, output.as_ptr() as *const i8, output.len() as isize) };
             let mut args = [output_str];
@@ -114,7 +114,8 @@ fn init(env: &Env) -> Result<()> {
         };
 
         if is_invalidated {
-            let redraw_sym = unsafe { intern(env, b"vterm--redraw-force\0".as_ptr() as *const i8) };
+            let redraw_sym =
+                unsafe { intern(env, b"vtermrs--redraw-force\0".as_ptr() as *const i8) };
             let mut redraw_args = [args_slice[0]];
             unsafe { funcall(env, redraw_sym, 1, redraw_args.as_mut_ptr()) };
         }
@@ -131,7 +132,7 @@ fn init(env: &Env) -> Result<()> {
             std::ptr::null_mut(),
         )?
     };
-    env.call("fset", (env.intern("vterm--update")?, func))?;
+    env.call("fset", (env.intern("vtermrs--update")?, func))?;
 
     Ok(())
 }
@@ -151,7 +152,7 @@ fn new<'a>(
     let rows = rows as u16;
     let cols = cols as u16;
 
-    let backend_sym = env.call("symbol-value", [env.intern("vterm-ext-backend")?]);
+    let backend_sym = env.call("symbol-value", [env.intern("vtermrs-backend")?]);
     let backend_name: String = backend_sym
         .ok()
         .and_then(|v| env.call("symbol-name", [v]).ok())
@@ -160,11 +161,11 @@ fn new<'a>(
 
     let backend = match backend_name.as_str() {
         "termwiz" => {
-            env.message("vterm: termwiz backend not yet implemented, using libvterm")?;
+            env.message("vtermrs: termwiz backend not yet implemented, using libvterm")?;
             LibvtermBackend::new(rows, cols)?
         }
         "ghostty" => {
-            env.message("vterm: ghostty backend not yet implemented, using libvterm")?;
+            env.message("vtermrs: ghostty backend not yet implemented, using libvterm")?;
             LibvtermBackend::new(rows, cols)?
         }
         _ => LibvtermBackend::new(rows, cols)?,
@@ -321,7 +322,7 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                 env.call("ding", [])?;
             }
             crate::event::TermEvent::ProcessExited(code) => {
-                env.call("run-hooks", [env.intern("vterm-exit-functions")?])?;
+                env.call("run-hooks", [env.intern("vtermrs-exit-functions")?])?;
                 if code != 0 {
                     env.message(format!("Process exited with code {}", code))?;
                 }
@@ -355,7 +356,7 @@ fn set_size<'a>(env: &'a Env, term_handle: Value<'a>, rows: i64, cols: i64) -> R
     term.renderer.lock().handle_resize(rows);
 
     drop(term);
-    env.call("vterm--invalidate", [])?;
+    env.call("vtermrs--invalidate", [])?;
 
     env.intern("nil")
 }

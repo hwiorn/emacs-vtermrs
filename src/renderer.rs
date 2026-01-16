@@ -512,7 +512,8 @@ impl BatchRenderer {
             Color::Default => Ok(None),
             Color::Indexed(idx) => {
                 let args = env.call("list", &[])?;
-                let result = env.call("vterm--get-color", [(*idx as i64).into_lisp(env)?, args])?;
+                let result =
+                    env.call("vtermrs--get-color", [(*idx as i64).into_lisp(env)?, args])?;
                 if result.is_not_nil() {
                     Ok(Some(result))
                 } else {
@@ -762,7 +763,7 @@ impl BatchRenderer {
                             let idx: i64 = val_str[4..].parse().unwrap_or(0);
                             let args = env.call("list", &[])?;
                             let color =
-                                env.call("vterm--get-color", [idx.into_lisp(env)?, args])?;
+                                env.call("vtermrs--get-color", [idx.into_lisp(env)?, args])?;
                             if color.is_not_nil() {
                                 props.push(key);
                                 props.push(color);

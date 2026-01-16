@@ -9,23 +9,23 @@
 ;;; Commentary:
 
 ;; vtermrs is a Rust-based terminal emulator for Emacs.
-;; It provides the same API as vterm but uses a Rust dynamic module
-;; instead of the C-based vterm-module.
+;; It provides its own API (vtermrs--*) and can coexist with the original
+;; C-based vterm package.
 ;;
 ;; Usage:
 ;;   (require 'vtermrs)
 ;;   (vtermrs)  ; or M-x vtermrs
 ;;
-;; To compare with original vterm:
-;;   (require 'vterm)  ; loads vterm-module.so (C)
-;;   (require 'vtermrs) ; loads libemacs_vtermrs.dylib/so (Rust)
+;; For drop-in replacement of vterm.el, use vtermrs-compat.el:
+;;   (require 'vtermrs-compat)
 ;;
-;; The two can coexist - vtermrs uses its own module and buffer names.
+;; The two packages can coexist:
+;;   - vterm uses vterm-module.so (C) with vterm--* functions
+;;   - vtermrs uses vtermrs-module.so (Rust) with vtermrs--* functions
 
 ;;; Code:
 
 (require 'cl-lib)
-(require 'term)
 (require 'subr-x)
 
 ;;; ============================================================
@@ -50,9 +50,7 @@ Returns the path to the module or nil if not found."
                       (expand-file-name "target/release/libemacs_vtermrs.dylib" module-dir)
                       (expand-file-name "target/release/libemacs_vtermrs.so" module-dir)
                       (expand-file-name "target/debug/libemacs_vtermrs.dylib" module-dir)
-                      (expand-file-name "target/debug/libemacs_vtermrs.so" module-dir)
-                      ;; Legacy: vterm-module.so symlink (for compatibility)
-                      (expand-file-name "vterm-module.so" module-dir))))
+                      (expand-file-name "target/debug/libemacs_vtermrs.so" module-dir))))
     (cl-find-if #'file-exists-p candidates)))
 
 (defun vtermrs--load-module ()
@@ -72,17 +70,17 @@ Returns the path to the module or nil if not found."
 ;;; Module Function Declarations
 ;;; ============================================================
 
-(declare-function vterm--new "vtermrs-module")
-(declare-function vterm--write-input "vtermrs-module")
-(declare-function vterm--update "vtermrs-module")
-(declare-function vterm--redraw "vtermrs-module")
-(declare-function vterm--redraw-diff "vtermrs-module")
-(declare-function vterm--redraw-char-diff "vtermrs-module")
-(declare-function vterm--redraw-force "vtermrs-module")
-(declare-function vterm--set-size "vtermrs-module")
-(declare-function vterm--set-channel "vtermrs-module")
-(declare-function vterm--get-prerendered-frame "vtermrs-module")
-(declare-function vterm--poll-events "vtermrs-module")
+(declare-function vtermrs--new "vtermrs-module")
+(declare-function vtermrs--write-input "vtermrs-module")
+(declare-function vtermrs--update "vtermrs-module")
+(declare-function vtermrs--redraw "vtermrs-module")
+(declare-function vtermrs--redraw-diff "vtermrs-module")
+(declare-function vtermrs--redraw-char-diff "vtermrs-module")
+(declare-function vtermrs--redraw-force "vtermrs-module")
+(declare-function vtermrs--set-size "vtermrs-module")
+(declare-function vtermrs--set-channel "vtermrs-module")
+(declare-function vtermrs--get-prerendered-frame "vtermrs-module")
+(declare-function vtermrs--poll-events "vtermrs-module")
 
 ;;; ============================================================
 ;;; Customization
@@ -123,6 +121,17 @@ Set to 0 to disable frame coalescing."
   "Format for vtermrs buffer names."
   :type 'string
   :group 'vtermrs)
+
+(defcustom vtermrs-backend 'libvterm
+  "Backend to use for terminal emulation.
+Currently only libvterm is fully supported."
+  :type '(choice (const :tag "libvterm (default)" libvterm)
+                 (const :tag "termwiz (experimental)" termwiz)
+                 (const :tag "ghostty (experimental)" ghostty))
+  :group 'vtermrs)
+
+(defvar vtermrs-exit-functions nil
+  "Hook run when vtermrs process exits.")
 
 ;;; ============================================================
 ;;; Faces
@@ -226,8 +235,18 @@ ARGS is ignored (for compatibility)."
     (let ((gray (+ 8 (* (- index 232) 10))))
       (format "#%02X%02X%02X" gray gray gray)))))
 
-;; Make this function available to the module
-(defalias 'vterm--get-color #'vtermrs--get-color)
+;;; ============================================================
+;;; Functions called by Rust module
+;;; ============================================================
+
+(defun vtermrs--flush-output (output)
+  "Send OUTPUT to the shell process."
+  (when (and vtermrs--process (process-live-p vtermrs--process))
+    (process-send-string vtermrs--process output)))
+
+(defun vtermrs--invalidate ()
+  "Schedule a redraw of the terminal."
+  (vtermrs--schedule-render))
 
 ;;; ============================================================
 ;;; Frame Coalescing
@@ -248,9 +267,9 @@ ARGS is ignored (for compatibility)."
           vtermrs--last-render-time (float-time))
     (let ((inhibit-read-only t))
       (pcase vtermrs-render-method
-        ('normal (vterm--redraw vtermrs--term))
-        ('row-diff (vterm--redraw-diff vtermrs--term))
-        ('char-diff (vterm--redraw-char-diff vtermrs--term))))))
+        ('normal (vtermrs--redraw vtermrs--term))
+        ('row-diff (vtermrs--redraw-diff vtermrs--term))
+        ('char-diff (vtermrs--redraw-char-diff vtermrs--term))))))
 
 (defun vtermrs--schedule-render ()
   "Schedule a render with frame coalescing."
@@ -337,12 +356,12 @@ ARGS is ignored (for compatibility)."
                           (substring decoded-substring 0 (- partial)))
                     (cl-decf str-length partial)
                     (cl-decf funny partial))))
-              (ignore-errors (vterm--write-input vtermrs--term decoded-substring))
+              (ignore-errors (vtermrs--write-input vtermrs--term decoded-substring))
               (setq i funny))
             (when (<= ctl-end str-length)
-              (ignore-errors (vterm--write-input vtermrs--term (substring input i ctl-end))))
+              (ignore-errors (vtermrs--write-input vtermrs--term (substring input i ctl-end))))
             (setq i ctl-end)))
-        (vterm--update vtermrs--term)
+        (vtermrs--update vtermrs--term)
         (vtermrs--schedule-render)))))
 
 ;;; ============================================================
@@ -354,7 +373,7 @@ ARGS is ignored (for compatibility)."
   (interactive "sKey: ")
   (when vtermrs--term
     (let ((inhibit-read-only t))
-      (let ((output (vterm--update vtermrs--term key shift meta ctrl)))
+      (let ((output (vtermrs--update vtermrs--term key shift meta ctrl)))
         (when (and output (stringp output) vtermrs--process)
           (process-send-string vtermrs--process output)))
       (when vtermrs--process
@@ -435,7 +454,7 @@ With prefix ARG, prompt for shell command."
       (vtermrs-mode)
       (let* ((height (or (window-body-height) 24))
              (width (or (window-body-width) 80))
-             (term (vterm--new height width vtermrs-max-scrollback nil nil nil nil nil)))
+             (term (vtermrs--new height width vtermrs-max-scrollback nil nil nil nil nil)))
         (setq vtermrs--term term)
         (let ((proc (make-process
                      :name "vtermrs"
@@ -448,21 +467,6 @@ With prefix ARG, prompt for shell command."
           (set-process-query-on-exit-flag proc nil))))
     (switch-to-buffer buf)
     buf))
-
-;;; ============================================================
-;;; Compatibility Layer for vterm.el tests
-;;; ============================================================
-
-;; These aliases allow vterm.el tests to work with vtermrs
-(defvar vterm--term nil "Alias for vtermrs--term.")
-(defvar vterm--process nil "Alias for vtermrs--process.")
-
-(defun vtermrs--setup-vterm-aliases ()
-  "Set up aliases for vterm compatibility in current buffer."
-  (setq-local vterm--term vtermrs--term)
-  (setq-local vterm--process vtermrs--process))
-
-(add-hook 'vtermrs-mode-hook #'vtermrs--setup-vterm-aliases)
 
 ;;; ============================================================
 ;;; Public API
