@@ -199,18 +199,55 @@ impl BatchRenderer {
         &mut self,
         env: &Env,
         backend: &dyn VtBackend,
-        _damage: &DamageRegion,
+        damage: &DamageRegion,
         height: i64,
         cols: u16,
     ) -> Result<()> {
-        env.call("erase-buffer", [])?;
-        env.call("remove-overlays", [])?;
+        let is_full =
+            damage.is_full_redraw || (damage.start_row == 0 && damage.end_row >= height as u16);
 
-        for row in 0..height as i32 {
-            self.render_line(env, backend, row, cols)?;
-            if row < height as i32 - 1 {
-                env.call("insert", ["\n".into_lisp(env)?])?;
+        if is_full {
+            env.call("erase-buffer", [])?;
+            env.call("remove-overlays", [])?;
+
+            for row in 0..height as i32 {
+                self.render_line(env, backend, row, cols)?;
+                if row < height as i32 - 1 {
+                    env.call("insert", ["\n".into_lisp(env)?])?;
+                }
             }
+        } else {
+            self.refresh_damaged_rows(env, backend, damage, cols)?;
+        }
+
+        Ok(())
+    }
+
+    fn refresh_damaged_rows(
+        &self,
+        env: &Env,
+        backend: &dyn VtBackend,
+        damage: &DamageRegion,
+        cols: u16,
+    ) -> Result<()> {
+        let start_row = damage.start_row as i32;
+        let end_row = damage.end_row as i32;
+
+        if end_row <= start_row {
+            return Ok(());
+        }
+
+        for row in start_row..end_row {
+            let linenr = self.row_to_linenr(row);
+            self.goto_line(env, linenr)?;
+
+            let line_start: i64 = env.call("point", [])?.into_rust()?;
+            let line_end = env.call("line-end-position", [])?;
+
+            env.call("remove-overlays", [line_start.into_lisp(env)?, line_end])?;
+            env.call("delete-region", [line_start.into_lisp(env)?, line_end])?;
+
+            self.render_line(env, backend, row, cols)?;
         }
 
         Ok(())

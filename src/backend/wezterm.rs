@@ -105,6 +105,14 @@ impl WeztermBackend {
         }
         cell_attrs
     }
+
+    fn mark_screen_dirty(&mut self) {
+        self.damage = DamageRegion {
+            start_row: 0,
+            end_row: self.rows,
+            is_full_redraw: true,
+        };
+    }
 }
 
 #[cfg(not(feature = "backend-wezterm"))]
@@ -152,27 +160,32 @@ impl VtBackend for WeztermBackend {
     }
 
     fn process_input(&mut self, data: &[u8]) -> Result<()> {
-        let mut terminal = self.terminal.write();
-        terminal.advance_bytes(data);
+        {
+            let mut terminal = self.terminal.write();
+            terminal.advance_bytes(data);
 
-        let current_scrollback = terminal.screen().scrollback_rows();
-        let visible_rows = terminal.get_size().rows;
-        let actual_scrollback = current_scrollback.saturating_sub(visible_rows);
+            let current_scrollback = terminal.screen().scrollback_rows();
+            let visible_rows = terminal.get_size().rows;
+            let actual_scrollback = current_scrollback.saturating_sub(visible_rows);
 
-        if actual_scrollback > self.prev_scrollback_len {
-            let delta = actual_scrollback - self.prev_scrollback_len;
-            drop(terminal);
-            for _ in 0..delta {
-                self.send_event(TermEvent::ScrollbackPush);
+            if actual_scrollback > self.prev_scrollback_len {
+                let delta = actual_scrollback - self.prev_scrollback_len;
+                drop(terminal);
+                for _ in 0..delta {
+                    self.send_event(TermEvent::ScrollbackPush);
+                }
+                self.prev_scrollback_len = actual_scrollback;
+                self.damage = DamageRegion {
+                    start_row: 0,
+                    end_row: self.rows,
+                    is_full_redraw: false,
+                };
+                self.is_invalidated = true;
+                return Ok(());
             }
-            self.prev_scrollback_len = actual_scrollback;
         }
 
-        self.damage = DamageRegion {
-            start_row: 0,
-            end_row: self.rows,
-            is_full_redraw: true,
-        };
+        self.mark_screen_dirty();
         self.is_invalidated = true;
         Ok(())
     }

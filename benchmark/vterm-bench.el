@@ -19,11 +19,12 @@
 (defvar vterm-bench-dir (file-name-directory (or load-file-name buffer-file-name)))
 (add-to-list 'load-path (expand-file-name ".." vterm-bench-dir))
 
-;; Prefer original C vterm; fallback to vtermrs-compat when unavailable.
-(if (not (require 'vterm-module nil 'noerror))
-    (require 'vtermrs-compat))
+;; Load vtermrs-compat which provides vterm--* aliases to vtermrs--* functions.
+;; This ensures we test the Rust module, not the C vterm-module.
+(require 'vtermrs-compat)
 
 ;; Stub functions for standalone testing (minimal no-op implementations)
+;; These are only defined if vtermrs-compat didn't provide them.
 (unless (fboundp 'vterm--flush-output)
   (defun vterm--flush-output (_output) nil))
 (unless (fboundp 'vterm--invalidate)
@@ -37,12 +38,6 @@
              "#0000E0" "#E000E0" "#00E0E0" "#E0E0E0"
              "#808080" "#FF0000" "#00FF00" "#FFFF00"
              "#0000FF" "#FF00FF" "#00FFFF" "#FFFFFF")))))
-(unless (fboundp 'vterm--insert)
-  (defun vterm--insert (&rest _args) nil))
-(unless (fboundp 'vterm--goto-line)
-  (defun vterm--goto-line (&rest _args) nil))
-(unless (fboundp 'vterm--delete-lines)
-  (defun vterm--delete-lines (&rest _args) nil))
 
 ;;; ============================================================
 ;;; Report Data Storage
@@ -86,6 +81,16 @@ Structure: ((category . ((name . plist) ...)) ...)")
 (defun vterm-bench--create-term (&optional rows cols)
   "Create a test terminal with ROWS and COLS."
   (vterm--new (or rows 24) (or cols 80) 1000 nil nil nil nil nil))
+
+(defmacro vterm-bench--with-term (term-var rows cols &rest body)
+  "Create a terminal bound to TERM-VAR with ROWS x COLS and execute BODY in a temp buffer."
+  (declare (indent 3))
+  `(with-temp-buffer
+     (let ((inhibit-read-only t)
+           (,term-var (vterm-bench--create-term ,rows ,cols)))
+       (unwind-protect
+           (progn ,@body)
+         (setq ,term-var nil)))))
 
 ;;; ============================================================
 ;;; Progress Bar Style Definitions
@@ -239,23 +244,21 @@ Structure: ((category . ((name . plist) ...)) ...)")
 (defun vterm-bench--run-single-progress (style-name iterations)
   "Run single-line progress bar benchmark for STYLE-NAME."
   (let* ((style (cdr (assoc style-name vterm-bench-progress-styles)))
-         (generator (plist-get style :generator))
-         (term (vterm-bench--create-term 24 100)))
-    (unwind-protect
-        (let ((result (vterm-bench--measure iterations
-                        (let ((pct (mod it 100)))
-                          (vterm--write-input term (funcall generator pct))
-                          (vterm--redraw term)))))
-          (vterm-bench--record
-           "progress-single"
-           style-name
-           :fps (plist-get result :ops-per-sec)
-           :elapsed (plist-get result :elapsed)
-           :iterations iterations
-           :description (plist-get style :description)
-           :example (plist-get style :example))
-          result)
-      (setq term nil))))
+         (generator (plist-get style :generator)))
+    (vterm-bench--with-term term 24 100
+      (let ((result (vterm-bench--measure iterations
+                      (let ((pct (mod it 100)))
+                        (vterm--write-input term (funcall generator pct))
+                        (vterm--redraw term)))))
+        (vterm-bench--record
+         "progress-single"
+         style-name
+         :fps (plist-get result :ops-per-sec)
+         :elapsed (plist-get result :elapsed)
+         :iterations iterations
+         :description (plist-get style :description)
+         :example (plist-get style :example))
+        result))))
 
 ;;; ============================================================
 ;;; Multi-Line Progress Bar Benchmarks
@@ -263,11 +266,9 @@ Structure: ((category . ((name . plist) ...)) ...)")
 
 (defun vterm-bench--run-multi-progress-docker (iterations)
   "Run Docker-style multi-layer progress benchmark."
-  (let ((term (vterm-bench--create-term 24 100))
-        (num-layers 8)
-        (layer-progress nil))
-    (setq layer-progress (make-vector num-layers 0))
-    (unwind-protect
+  (let ((num-layers 8))
+    (vterm-bench--with-term term 24 100
+      (let ((layer-progress (make-vector num-layers 0)))
         (let ((result (vterm-bench--measure iterations
                         (dotimes (layer num-layers)
                           (let* ((progress (aref layer-progress layer))
@@ -285,20 +286,16 @@ Structure: ((category . ((name . plist) ...)) ...)")
            :iterations iterations
            :num-bars num-layers
            :description "Docker pull (8 layers)")
-          result)
-      (setq term nil))))
+          result)))))
 
 (defun vterm-bench--run-multi-progress-tqdm (iterations)
   "Run multi-tqdm style progress benchmark."
-  (let ((term (vterm-bench--create-term 30 100))
-        (num-bars 15)
-        (progresses nil)
-        (totals nil))
-    (setq progresses (make-vector num-bars 0))
-    (setq totals (make-vector num-bars 0))
-    (dotimes (i num-bars)
-      (aset totals i (+ 50 (random 50))))
-    (unwind-protect
+  (let ((num-bars 15))
+    (vterm-bench--with-term term 30 100
+      (let ((progresses (make-vector num-bars 0))
+            (totals (make-vector num-bars 0)))
+        (dotimes (i num-bars)
+          (aset totals i (+ 50 (random 50))))
         (let ((result (vterm-bench--measure iterations
                         (dotimes (bar num-bars)
                           (let* ((total (aref totals bar))
@@ -318,8 +315,7 @@ Structure: ((category . ((name . plist) ...)) ...)")
            :iterations iterations
            :num-bars num-bars
            :description "tqdm multi-progress (15 bars)")
-          result)
-      (setq term nil))))
+          result)))))
 
 ;;; ============================================================
 ;;; Rendering Strategy Comparison
@@ -397,49 +393,46 @@ Structure: ((category . ((name . plist) ...)) ...)")
 
 (defun vterm-bench--run-frame-coalescing ()
   "Benchmark frame coalescing effectiveness."
-  (let ((term (vterm-bench--create-term))
-        (results nil))
-    (unwind-protect
-        (progn
-          ;; Without coalescing (render every update)
-          (let* ((updates 1000)
-                 (start (float-time)))
-            (dotimes (_ updates)
-              (vterm--write-input term "X")
-              (vterm--redraw term))
-            (let ((elapsed (- (float-time) start)))
-              (push (list "no-coalescing"
-                          :updates updates
-                          :renders updates
-                          :elapsed elapsed
-                          :effective-fps (/ updates elapsed))
-                    results)))
-          
-          ;; With coalescing (batch updates, render once per batch)
-          (let* ((updates 1000)
-                 (batch-size 16)  ; ~60fps at 1000 updates/sec
-                 (renders 0)
-                 (start (float-time)))
-            (dotimes (i updates)
-              (vterm--write-input term "X")
-              (when (= (mod i batch-size) 0)
-                (vterm--redraw term)
-                (cl-incf renders)))
-            (let ((elapsed (- (float-time) start)))
-              (push (list "with-coalescing"
-                          :updates updates
-                          :renders renders
-                          :elapsed elapsed
-                          :effective-fps (/ renders elapsed)
-                          :coalescing-ratio (/ (float updates) renders))
-                    results)))
-          
-          ;; Record
-          (dolist (r results)
-            (apply #'vterm-bench--record "frame-coalescing" r))
-          
-          results)
-      (setq term nil))))
+  (let ((results nil))
+    (vterm-bench--with-term term 24 80
+      ;; Without coalescing (render every update)
+      (let* ((updates 1000)
+             (start (float-time)))
+        (dotimes (_ updates)
+          (vterm--write-input term "X")
+          (vterm--redraw term))
+        (let ((elapsed (- (float-time) start)))
+          (push (list "no-coalescing"
+                      :updates updates
+                      :renders updates
+                      :elapsed elapsed
+                      :effective-fps (/ updates elapsed))
+                results)))
+      
+      ;; With coalescing (batch updates, render once per batch)
+      (let* ((updates 1000)
+             (batch-size 16)
+             (renders 0)
+             (start (float-time)))
+        (dotimes (i updates)
+          (vterm--write-input term "X")
+          (when (= (mod i batch-size) 0)
+            (vterm--redraw term)
+            (cl-incf renders)))
+        (let ((elapsed (- (float-time) start)))
+          (push (list "with-coalescing"
+                      :updates updates
+                      :renders renders
+                      :elapsed elapsed
+                      :effective-fps (/ renders elapsed)
+                      :coalescing-ratio (/ (float updates) renders))
+                results)))
+      
+      ;; Record
+      (dolist (r results)
+        (apply #'vterm-bench--record "frame-coalescing" r))
+      
+      results)))
 
 ;;; ============================================================
 ;;; Markdown Report Generation

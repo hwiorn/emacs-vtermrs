@@ -84,19 +84,7 @@ With prefix ARG, prompt for shell command."
     (let ((inhibit-read-only t))
       (dolist (a args)
         (when (stringp a)
-          (insert a)))))
-
-(unless (fboundp 'vterm--redraw)
-  (defun vterm--redraw (&rest _args)
-    "Simulate a redraw by filling the buffer with placeholder X rows."  
-    (let ((inhibit-read-only t))
-      (goto-char (point-min))
-      (erase-buffer)
-      (dotimes (_ 24)
-        (insert (make-string 80 ?X) "\n")))))
-
-(unless (fboundp 'vterm--redraw-force)
-  (defalias 'vterm--redraw-force 'vterm--redraw))
+          (insert a))))))
 
 (provide 'vtermrs-compat)
 

@@ -76,13 +76,12 @@ unsafe extern "C" fn damage_callback(rect: vterm::VTermRect, user: *mut c_void) 
     let start = rect.start_row as u16;
     let end = rect.end_row as u16;
 
-    if guard.damage.is_full_redraw {
+    if guard.damage.end_row > guard.damage.start_row {
         guard.damage.start_row = guard.damage.start_row.min(start);
         guard.damage.end_row = guard.damage.end_row.max(end);
     } else {
         guard.damage.start_row = start;
         guard.damage.end_row = end;
-        guard.damage.is_full_redraw = true;
     }
     guard.is_invalidated = true;
 
@@ -110,9 +109,13 @@ unsafe extern "C" fn moverect_callback(
     let start = dest.start_row.min(src.start_row) as u16;
     let end = dest.end_row.max(src.end_row) as u16;
 
-    guard.damage.start_row = guard.damage.start_row.min(start);
-    guard.damage.end_row = guard.damage.end_row.max(end);
-    guard.damage.is_full_redraw = true;
+    if guard.damage.end_row > guard.damage.start_row {
+        guard.damage.start_row = guard.damage.start_row.min(start);
+        guard.damage.end_row = guard.damage.end_row.max(end);
+    } else {
+        guard.damage.start_row = start;
+        guard.damage.end_row = end;
+    }
     guard.is_invalidated = true;
     1
 }
@@ -120,7 +123,7 @@ unsafe extern "C" fn moverect_callback(
 #[cfg(feature = "backend-libvterm")]
 unsafe extern "C" fn movecursor_callback(
     pos: vterm::VTermPos,
-    oldpos: vterm::VTermPos,
+    _oldpos: vterm::VTermPos,
     _visible: c_int,
     user: *mut c_void,
 ) -> c_int {
@@ -132,12 +135,6 @@ unsafe extern "C" fn movecursor_callback(
 
     guard.cursor.row = pos.row as u16;
     guard.cursor.col = pos.col as u16;
-
-    let old_row = oldpos.row as u16;
-    let new_row = pos.row as u16;
-    guard.damage.start_row = guard.damage.start_row.min(old_row).min(new_row);
-    guard.damage.end_row = guard.damage.end_row.max(old_row + 1).max(new_row + 1);
-    guard.damage.is_full_redraw = true;
     guard.is_invalidated = true;
 
     if let Some(ref tx) = *ctx.event_tx.read() {

@@ -1,6 +1,6 @@
 # VTerm Rendering Benchmark Report
 
-**Generated:** 2026-01-16 01:16:33  
+**Generated:** 2026-01-16 19:31:34  
 **Emacs Version:** 30.2  
 **System:** darwin
 
@@ -8,43 +8,43 @@
 
 | Style | Description | FPS | Example |
 |-------|-------------|----:|--------|
-| **git** | Git clone/fetch | 28,056 | `Receiving objects: 45% (450/1000)` |
-| **rsync** | rsync file transfer | 27,922 | `1,234,567  45%  12.34MB/s  0:00:05` |
-| **apt** | Debian apt/dpkg | 27,105 | `Progress: [45%] [####........]` |
-| **wget** | GNU wget downloader | 26,067 | `45% [============>         ] 1.2M/s` |
-| **cargo** | Rust cargo build | 25,749 | `   Compiling [============>    ]` |
-| **yarn** | Yarn/npm with spinner | 24,378 | `⠹ Installing packages...` |
-| **tqdm** | Python tqdm library | 23,467 | `███████░░░░░░░░░░░░░░░░░░░░░░░░` |
-| **pip** | Python pip installer | 22,642 | `████████████░░░░░░░░░░░░░░░░░░░` |
-| **rich** | Python rich library | 21,778 | `━━━━━━━━━━━━━━━─────────────────` |
+| **rsync** | rsync file transfer | 167,593 | `1,234,567  45%  12.34MB/s  0:00:05` |
+| **git** | Git clone/fetch | 163,925 | `Receiving objects: 45% (450/1000)` |
+| **apt** | Debian apt/dpkg | 159,156 | `Progress: [45%] [####........]` |
+| **wget** | GNU wget downloader | 149,104 | `45% [============>         ] 1.2M/s` |
+| **cargo** | Rust cargo build | 115,567 | `   Compiling [============>    ]` |
+| **tqdm** | Python tqdm library | 106,608 | `███████░░░░░░░░░░░░░░░░░░░░░░░░` |
+| **yarn** | Yarn/npm with spinner | 101,729 | `⠹ Installing packages...` |
+| **pip** | Python pip installer | 70,770 | `████████████░░░░░░░░░░░░░░░░░░░` |
+| **rich** | Python rich library | 65,288 | `━━━━━━━━━━━━━━━─────────────────` |
 
 ## Multi-Line Progress Bar Styles
 
 | Style | Description | Bars | FPS |
 |-------|-------------|-----:|----:|
-| **multi-tqdm** | tqdm multi-progress (15 bars) | 15 | 8,470 |
-| **docker** | Docker pull (8 layers) | 8 | 15,810 |
+| **multi-tqdm** | tqdm multi-progress (15 bars) | 15 | 7,186 |
+| **docker** | Docker pull (8 layers) | 8 | 15,263 |
 
 ## Rendering Strategy Comparison
 
 | Scenario | Method | Ops/sec |
 |----------|--------|--------:|
-| Single line update | Overlay | 996,351 |
-| Single line update | Text-property | 1,049,626 |
-| Full screen update | Overlay | 23,519 |
-| Full screen update | Text-property | 28,248 |
+| Single line update | Overlay | 1,446,478 |
+| Single line update | Text-property | 1,750,301 |
+| Full screen update | Overlay | 26,042 |
+| Full screen update | Text-property | 32,855 |
 
 ### Analysis
 
-- **Single line updates:** Text-property is **1.1x faster**
-- **Full screen updates:** Text-property is **1.2x faster**
+- **Single line updates:** Text-property is **1.2x faster**
+- **Full screen updates:** Text-property is **1.3x faster**
 
 ## Frame Coalescing Effect
 
 | Mode | Updates | Renders | Effective FPS | Ratio |
 |------|--------:|--------:|--------------:|------:|
-| no-coalescing | 1000 | 1000 | 33308 | 1.0x |
-| with-coalescing | 1000 | 63 | 5129 | 15.9x |
+| no-coalescing | 1000 | 1000 | 221733 | 1.0x |
+| with-coalescing | 1000 | 63 | 57745 | 15.9x |
 
 ### Why Frame Coalescing is Always Needed
 
