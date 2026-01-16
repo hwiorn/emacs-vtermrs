@@ -937,6 +937,13 @@ export fn ghostty_vt_terminal_dump_viewport_rows_batch(
     var out = std.ArrayList(u8).init(alloc);
     errdefer out.deinit();
 
+    // Pre-calculate capacity to avoid reallocations
+    // Estimate: 2 bytes (row_count) + rows * (2 (text_len) + cols*1 (avg text) + 2 (cell_count) + cols*sizeof(CellStyle))
+    const cols = handle.terminal.screen.pages.cols;
+    const rows = end_row - start_row;
+    const est_size = 2 + @as(usize, rows) * (4 + @as(usize, cols) * (1 + @sizeOf(CellStyle)));
+    out.ensureTotalCapacity(est_size) catch return .{ .ptr = null, .len = 0 };
+
     const row_count: u16 = end_row - start_row;
     out.appendSlice(&std.mem.toBytes(row_count)) catch return .{ .ptr = null, .len = 0 };
 
@@ -944,35 +951,45 @@ export fn ghostty_vt_terminal_dump_viewport_rows_batch(
     while (row < end_row) : (row += 1) {
         const pt: terminal.point.Point = .{ .viewport = .{ .x = 0, .y = row } };
         const pin = handle.terminal.screen.pages.pin(pt) orelse {
-            out.appendSlice(&std.mem.toBytes(@as(u16, 0))) catch return .{ .ptr = null, .len = 0 };
-            out.appendSlice(&std.mem.toBytes(@as(u16, 0))) catch return .{ .ptr = null, .len = 0 };
+            // Empty row
+            out.appendSlice(&std.mem.toBytes(@as(u16, 0))) catch return .{ .ptr = null, .len = 0 }; // text_len
+            out.appendSlice(&std.mem.toBytes(@as(u16, 0))) catch return .{ .ptr = null, .len = 0 }; // cell_count
             continue;
         };
         const cells = pin.cells(.all);
 
-        var text_builder = std.ArrayList(u8).init(alloc);
-        defer text_builder.deinit();
+        // Reserve space for text_len (u16)
+        const text_len_idx = out.items.len;
+        out.appendSlice(&.{ 0, 0 }) catch return .{ .ptr = null, .len = 0 };
 
+        // Write text directly to out
+        var text_len: usize = 0;
         for (cells) |*cell| {
             if (cell.hasText()) {
                 const cp = cell.codepoint();
                 if (cp != 0) {
                     var buf: [4]u8 = undefined;
                     const len = std.unicode.utf8Encode(cp, &buf) catch continue;
-                    text_builder.appendSlice(buf[0..len]) catch return .{ .ptr = null, .len = 0 };
+                    out.appendSlice(buf[0..len]) catch return .{ .ptr = null, .len = 0 };
+                    text_len += len;
                 }
             } else {
-                text_builder.append(' ') catch return .{ .ptr = null, .len = 0 };
+                out.append(' ') catch return .{ .ptr = null, .len = 0 };
+                text_len += 1;
             }
         }
 
-        const text_len: u16 = @intCast(@min(text_builder.items.len, 65535));
-        out.appendSlice(&std.mem.toBytes(text_len)) catch return .{ .ptr = null, .len = 0 };
-        out.appendSlice(text_builder.items[0..text_len]) catch return .{ .ptr = null, .len = 0 };
+        // Update text_len
+        const final_text_len: u16 = @intCast(@min(text_len, 65535));
+        const len_bytes = std.mem.toBytes(final_text_len);
+        out.items[text_len_idx] = len_bytes[0];
+        out.items[text_len_idx + 1] = len_bytes[1];
 
+        // Write cell count
         const cell_count: u16 = @intCast(cells.len);
         out.appendSlice(&std.mem.toBytes(cell_count)) catch return .{ .ptr = null, .len = 0 };
 
+        // Write styles
         for (cells) |*cell| {
             const rec = resolveStyle(handle, pin, cell);
             out.appendSlice(std.mem.asBytes(&rec)) catch return .{ .ptr = null, .len = 0 };
@@ -1012,6 +1029,34 @@ export fn ghostty_simd_decode_utf8_until_control_seq(
 ) callconv(.C) usize {
     var i: usize = 0;
     var out_i: usize = 0;
+
+    // SIMD Fast Path for ASCII
+    const vec_len = 16;
+    const Vector = @Vector(vec_len, u8);
+
+    while (i + vec_len <= count) {
+        const chunk: Vector = input[i..][0..vec_len].*;
+
+        // Check for non-ASCII (>= 0x80) or ESC (0x1B)
+        const is_ascii = @reduce(.And, chunk < @as(Vector, @splat(0x80)));
+        const has_esc = @reduce(.Or, chunk == @as(Vector, @splat(0x1B)));
+
+        if (is_ascii and !has_esc) {
+            // Fast path: all ASCII, no ESC
+            // Expand u8 -> u32 and store
+            const v_u16 = @as(@Vector(vec_len, u16), chunk);
+            const v_u32 = @as(@Vector(vec_len, u32), v_u16);
+            output[out_i..][0..vec_len].* = v_u32;
+
+            i += vec_len;
+            out_i += vec_len;
+        } else {
+            // Found non-ASCII or ESC, break to scalar loop
+            break;
+        }
+    }
+
+    // Scalar fallback
     while (i < count) {
         if (input[i] == 0x1B) break;
 
