@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use crate::backend::{CellAttrs, Color, CursorPos, DamageRegion, VtBackend};
+use crate::backend::{Cell, CellAttrs, Color, CursorPos, DamageRegion, VtBackend};
 use emacs::{Env, IntoLisp, Result, Value};
 use similar::{ChangeTag, TextDiff};
 
@@ -269,17 +269,19 @@ impl BatchRenderer {
         let mut text = String::with_capacity((rows as usize) * (cols as usize + 1));
         let mut spans: Vec<(usize, usize, Color, Color, CellAttrs)> = Vec::new();
 
+        let all_rows = backend.get_rows_batch(0, rows);
+
         let mut pos = 0usize;
-        for row in 0..rows {
-            let mut col = 0u16;
+        for (row_idx, row_cells) in all_rows.iter().enumerate() {
+            let mut col = 0usize;
             let mut span_start = pos;
             let mut last_fg = Color::Default;
             let mut last_bg = Color::Default;
             let mut last_attrs = CellAttrs::empty();
             let mut first_cell = true;
 
-            while col < cols {
-                let cell = backend.get_cell(row, col);
+            while col < row_cells.len() && col < cols as usize {
+                let cell = &row_cells[col];
 
                 if !first_cell
                     && (cell.fg != last_fg || cell.bg != last_bg || cell.attrs != last_attrs)
@@ -305,7 +307,7 @@ impl BatchRenderer {
                 text.push(ch);
                 pos += ch.len_utf8();
 
-                col += cell.width.max(1) as u16;
+                col += cell.width.max(1) as usize;
             }
 
             if pos > span_start {
@@ -318,7 +320,7 @@ impl BatchRenderer {
                 ));
             }
 
-            if row < rows - 1 {
+            if row_idx < rows as usize - 1 {
                 text.push('\n');
                 pos += 1;
             }
@@ -412,10 +414,23 @@ impl BatchRenderer {
         row: i32,
         cols: u16,
     ) -> (String, Vec<(usize, usize, Color, Color, CellAttrs)>) {
+        let rows = backend.get_rows_batch(row, row + 1);
+        if let Some(row_cells) = rows.into_iter().next() {
+            self.render_cells_text_property(&row_cells, cols)
+        } else {
+            (String::new(), Vec::new())
+        }
+    }
+
+    fn render_cells_text_property(
+        &self,
+        row_cells: &[Cell],
+        cols: u16,
+    ) -> (String, Vec<(usize, usize, Color, Color, CellAttrs)>) {
         let mut text = String::with_capacity(cols as usize);
         let mut spans: Vec<(usize, usize, Color, Color, CellAttrs)> = Vec::new();
 
-        let mut col = 0u16;
+        let mut col = 0usize;
         let mut pos = 0usize;
         let mut span_start = 0usize;
         let mut last_fg = Color::Default;
@@ -423,8 +438,8 @@ impl BatchRenderer {
         let mut last_attrs = CellAttrs::empty();
         let mut first_cell = true;
 
-        while col < cols {
-            let cell = backend.get_cell(row, col);
+        while col < row_cells.len() && col < cols as usize {
+            let cell = &row_cells[col];
 
             if !first_cell && (cell.fg != last_fg || cell.bg != last_bg || cell.attrs != last_attrs)
             {
@@ -449,7 +464,7 @@ impl BatchRenderer {
             text.push(ch);
             pos += ch.len_utf8();
 
-            col += cell.width.max(1) as u16;
+            col += cell.width.max(1) as usize;
         }
 
         if pos > span_start {
@@ -547,15 +562,25 @@ impl BatchRenderer {
     }
 
     fn render_line(&self, env: &Env, backend: &dyn VtBackend, row: i32, cols: u16) -> Result<()> {
-        let mut col = 0u16;
-        let mut last_cell = backend.get_cell(row, 0);
+        let rows = backend.get_rows_batch(row, row + 1);
+        let row_cells = match rows.into_iter().next() {
+            Some(cells) => cells,
+            None => return Ok(()),
+        };
+
+        if row_cells.is_empty() {
+            return Ok(());
+        }
+
+        let mut col = 0usize;
+        let mut last_cell = row_cells[0].clone();
         let mut span_start_pos: i64 = env.call("point", [])?.into_rust()?;
         let mut buffer = String::with_capacity(cols as usize * 4);
 
-        while col < cols {
-            let cell = backend.get_cell(row, col);
+        while col < row_cells.len() && col < cols as usize {
+            let cell = &row_cells[col];
 
-            if !self.compare_cells(&cell, &last_cell) && !buffer.is_empty() {
+            if !self.compare_cells(cell, &last_cell) && !buffer.is_empty() {
                 env.call("insert", [buffer.as_str().into_lisp(env)?])?;
                 let current_pos: i64 = env.call("point", [])?.into_rust()?;
                 self.create_overlay(env, span_start_pos, current_pos, &last_cell)?;
@@ -566,7 +591,7 @@ impl BatchRenderer {
             last_cell = cell.clone();
             let ch = if cell.char == '\0' { ' ' } else { cell.char };
             buffer.push(ch);
-            col += cell.width.max(1) as u16;
+            col += cell.width.max(1) as usize;
         }
 
         if !buffer.is_empty() {
@@ -724,19 +749,19 @@ impl BatchRenderer {
         hash
     }
 
-    fn render_row_to_hash(&self, backend: &dyn VtBackend, row: i32, cols: u16) -> RowHash {
-        let mut content = String::with_capacity(cols as usize);
+    fn render_cells_to_hash(&self, cells: &[Cell]) -> RowHash {
+        let mut content = String::with_capacity(cells.len());
         let mut spans: Vec<(usize, usize, String)> = Vec::new();
 
-        let mut col = 0u16;
+        let mut col = 0usize;
         let mut span_start = 0usize;
         let mut last_fg = Color::Default;
         let mut last_bg = Color::Default;
         let mut last_attrs = CellAttrs::empty();
         let mut first_cell = true;
 
-        while col < cols {
-            let cell = backend.get_cell(row, col);
+        while col < cells.len() {
+            let cell = &cells[col];
 
             if !first_cell && (cell.fg != last_fg || cell.bg != last_bg || cell.attrs != last_attrs)
             {
@@ -755,7 +780,7 @@ impl BatchRenderer {
             let ch = if cell.char == '\0' { ' ' } else { cell.char };
             content.push(ch);
 
-            col += cell.width.max(1) as u16;
+            col += cell.width.max(1) as usize;
         }
 
         let face_str = self.build_face_string(&last_fg, &last_bg, &last_attrs);
@@ -773,6 +798,19 @@ impl BatchRenderer {
         }
     }
 
+    fn render_row_to_hash(&self, backend: &dyn VtBackend, row: i32, cols: u16) -> RowHash {
+        let cells = backend.get_rows_batch(row, row + 1);
+        if let Some(row_cells) = cells.into_iter().next() {
+            self.render_cells_to_hash(&row_cells)
+        } else {
+            RowHash {
+                hash: 0,
+                content: String::new(),
+                spans: Vec::new(),
+            }
+        }
+    }
+
     pub fn prerender_frame(&self, backend: &dyn VtBackend) -> PrerenderedFrame {
         let rows = backend.get_rows();
         let cols = backend.get_cols();
@@ -781,9 +819,11 @@ impl BatchRenderer {
         let mut text = String::with_capacity((rows as usize) * (cols as usize + 1));
         let mut spans: Vec<(usize, usize, String)> = Vec::new();
 
+        let all_rows = backend.get_rows_batch(0, rows as i32);
+
         let mut pos = 0usize;
-        for row in 0..rows as i32 {
-            let row_hash = self.render_row_to_hash(backend, row, cols);
+        for (row_idx, row_cells) in all_rows.iter().enumerate() {
+            let row_hash = self.render_cells_to_hash(row_cells);
 
             for (start, end, face_str) in &row_hash.spans {
                 spans.push((pos + start, pos + end, face_str.clone()));
@@ -792,7 +832,7 @@ impl BatchRenderer {
             text.push_str(&row_hash.content);
             pos += row_hash.content.len();
 
-            if row < rows as i32 - 1 {
+            if row_idx < rows as usize - 1 {
                 text.push('\n');
                 pos += 1;
             }
@@ -813,7 +853,6 @@ impl BatchRenderer {
         damage: &DamageRegion,
     ) -> Vec<(i32, RowHash)> {
         let rows = backend.get_rows();
-        let cols = backend.get_cols();
         let start_row = damage.start_row.min(rows) as i32;
         let end_row = damage.end_row.min(rows) as i32;
 
@@ -821,10 +860,16 @@ impl BatchRenderer {
             self.prev_rows.resize(rows as usize, None);
         }
 
+        if end_row <= start_row {
+            return Vec::new();
+        }
+
+        let batch_rows = backend.get_rows_batch(start_row, end_row);
         let mut changed_rows = Vec::new();
 
-        for row in start_row..end_row {
-            let new_hash = self.render_row_to_hash(backend, row, cols);
+        for (idx, row_cells) in batch_rows.iter().enumerate() {
+            let row = start_row + idx as i32;
+            let new_hash = self.render_cells_to_hash(row_cells);
 
             let needs_update = match &self.prev_rows[row as usize] {
                 Some(prev) => prev.hash != new_hash.hash || prev.content != new_hash.content,
