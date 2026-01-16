@@ -452,20 +452,22 @@ With prefix ARG, prompt for shell command."
                            (cl-incf vtermrs--buffer-counter)))
          (buf (get-buffer-create buf-name)))
     (with-current-buffer buf
-      (vtermrs-mode)
-      (let* ((term (vtermrs--new 24 80 vtermrs-max-scrollback nil nil nil nil nil)))
-        (setq vtermrs--term term)
-        (let ((proc (make-process
-                     :name "vtermrs"
-                     :buffer buf
-                     :command (list shell)
-                     :filter #'vtermrs--filter
-                     :sentinel #'vtermrs--sentinel
-                     :connection-type 'pty)))
-          (setq vtermrs--process proc)
-          (set-process-query-on-exit-flag proc nil))))
+      (vtermrs-mode))
     (switch-to-buffer buf)
-    (vtermrs--resize-to-window)
+    (let* ((width (max (window-body-width) 80))
+           (height (max (window-body-height) 24))
+           (term (vtermrs--new height width vtermrs-max-scrollback nil nil nil nil nil)))
+      (setq vtermrs--term term)
+      (let ((proc (make-process
+                   :name "vtermrs"
+                   :buffer buf
+                   :command (list shell)
+                   :filter #'vtermrs--filter
+                   :sentinel #'vtermrs--sentinel
+                   :connection-type 'pty)))
+        (setq vtermrs--process proc)
+        (set-process-query-on-exit-flag proc nil)
+        (set-process-window-size proc height width)))
     buf))
 
 (defun vtermrs--resize-to-window ()
