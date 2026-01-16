@@ -401,7 +401,6 @@ impl BatchRenderer {
     }
 
     fn render_line(&self, env: &Env, backend: &dyn VtBackend, row: i32, cols: u16) -> Result<()> {
-        let line_start = env.call("point", [])?;
         let mut col = 0u16;
         let mut last_cell = backend.get_cell(row, 0);
         let mut span_start_pos: i64 = env.call("point", [])?.into_rust()?;
@@ -419,16 +418,8 @@ impl BatchRenderer {
             }
 
             last_cell = cell.clone();
-
-            if cell.char == '\0' {
-                if self.is_eol(backend, row, col, cols) {
-                    break;
-                }
-                buffer.push(' ');
-            } else {
-                buffer.push(cell.char);
-            }
-
+            let ch = if cell.char == '\0' { ' ' } else { cell.char };
+            buffer.push(ch);
             col += cell.width.max(1) as u16;
         }
 
