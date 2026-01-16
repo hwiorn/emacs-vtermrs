@@ -780,13 +780,9 @@ vtermrs.el에서 shell을 시작할 때 반드시 `stty sane` 설정이 필요�
 
 6. **Alternative Backend 구현 과제**:
    - **Ghostty**: ✅ 완료. 70x 최적화된 get_cell, 완전한 scrollback 지원
-   - **Wezterm**: `tattoy-wezterm-term` 크레이트의 API 조사 필요:
-     - `Terminal::perform_action()` 메서드 존재 여부 불명확
-     - `Screen::lines` 필드가 private - 공개 API로 셀 접근 방법 필요
-     - `KeyEvent::encode()` 메서드 없음 - 수동 이스케이프 시퀀스 인코딩 필요
-     - 현재 stub 구현만 존재, 향후 API 문서 확인 후 구현
-   - **Alacritty**: `alacritty_terminal` 크레이트의 API가 크게 변경됨. `Term`, `Grid`, `SizeInfo` 등의 타입과 메서드 시그니처 재조사 필요.
-   - **권장사항**: libvterm (안정적) 또는 ghostty (고성능) 사용. 다른 백엔드는 특정 기능 필요 시 구현
+   - **Wezterm**: ✅ 완료. 4.2x 빠른 process_input, 1.6x 빠른 large_output
+   - **Alacritty**: 🚧 Stub. `alacritty_terminal` 크레이트의 API가 크게 변경됨
+   - **권장사항**: libvterm (안정적), wezterm (고성능), ghostty (최적화) 중 선택
 
 ### 8.9 테스트 실행 방법
 
@@ -976,7 +972,124 @@ cargo build --release --bin backend_bench --features "backend-libvterm,backend-g
 
 ---
 
-## 11. 참고 자료
+## 11. Backend 미구현 사항 및 개선점
+
+### 11.1 LibvtermBackend (Production Ready ✅)
+
+**구현 완료:**
+- ✅ 모든 VtBackend trait 메서드
+- ✅ 스크롤백 (RingScrollback으로 관리)
+- ✅ 키보드 입력 인코딩 (libvterm API 사용)
+- ✅ Damage tracking (콜백 기반)
+- ✅ Title/Directory OSC 지원
+- ✅ 색상 변환 (Indexed, RGB, Default)
+
+**미구현/개선점:**
+| 항목 | 상태 | 설명 |
+|------|------|------|
+| 메모리 중복 | ⚠️ | libvterm + Rust 양쪽에 스크롤백 데이터 저장 |
+| FFI 오버헤드 | ⚠️ | 모든 호출이 C FFI를 통과 |
+| Hyperlink 지원 | ❌ | OSC 8 하이퍼링크 미구현 |
+| 이미지 프로토콜 | ❌ | Sixel, iTerm2 이미지 미지원 |
+
+### 11.2 WeztermBackend (Production Ready ✅)
+
+**구현 완료:**
+- ✅ 모든 VtBackend trait 메서드
+- ✅ 스크롤백 (wezterm 내부 관리, 효율적)
+- ✅ 키보드 입력 인코딩 (수동 이스케이프 시퀀스)
+- ✅ Damage tracking (전체 화면 기반)
+- ✅ Title/Directory 지원
+- ✅ 색상/속성 변환
+
+**미구현/개선점:**
+| 항목 | 상태 | 설명 |
+|------|------|------|
+| `set_default_colors` | 🚧 TODO | 색상 팔레트 설정 미구현 (line 63) |
+| Damage 최적화 | ⚠️ | 항상 전체 화면 redraw, 부분 업데이트 미지원 |
+| `get_cell` RwLock | ⚠️ | 매 호출마다 write lock 획득 (성능 영향) |
+| Hyperlink 지원 | ❌ | wezterm은 지원하나 API 미노출 |
+| 이미지 프로토콜 | ❌ | wezterm은 지원하나 API 미노출 |
+| Keypad 키 | ⚠️ | Function 키만 구현, Keypad 키 미구현 |
+
+**개선 제안:**
+```rust
+// get_cell에서 read lock으로 변경 가능 여부 조사
+// 현재: terminal.write() 사용 (screen_mut 필요)
+// 개선: screen()이 &self로 셀 접근 가능하면 read lock 사용
+```
+
+### 11.3 GhosttyBackend (Production Ready ✅)
+
+**구현 완료:**
+- ✅ 모든 VtBackend trait 메서드
+- ✅ 스크롤백 (ghostty 내부 관리)
+- ✅ 키보드 입력 인코딩 (ghostty_vt API)
+- ✅ Damage tracking (dirty rows 기반)
+- ✅ Row cache (70x 성능 향상)
+- ✅ Hyperlink 지원 (`hyperlink_at`)
+- ✅ Viewport 스크롤 (`scroll_viewport`)
+
+**미구현/개선점:**
+| 항목 | 상태 | 설명 |
+|------|------|------|
+| `get_title` | ❌ | 항상 None 반환 (ghostty API 미노출?) |
+| `get_directory` | ❌ | 항상 None 반환 |
+| Wide character width | ⚠️ | 항상 width=1 반환, 실제 너비 미반영 |
+| 이미지 프로토콜 | ❌ | ghostty는 지원하나 API 미노출 |
+| Ctrl+특수문자 | ⚠️ | 알파벳만 처리, `@[\]^_` 미처리 |
+
+**개선 제안:**
+```rust
+// Wide character 너비 계산
+fn get_cell(&self, row: i32, col: u16) -> Cell {
+    // 현재: width: 1 (고정)
+    // 개선: unicode_width::UnicodeWidthChar 사용
+    let width = c.width().unwrap_or(1) as u8;
+}
+```
+
+### 11.4 AlacrittyBackend (Stub ❌)
+
+**구현 완료:**
+- ✅ 기본 구조체 정의
+- ✅ `new`, `resize`, `get_cursor`, `get_title`
+- ✅ 색상/속성 변환 함수
+
+**미구현 (TODO):**
+| 항목 | 상태 | 설명 |
+|------|------|------|
+| `process_input` | 🚧 | 바이트 단위 처리, 비효율적 |
+| `keyboard_unichar` | ❌ | TODO 주석만 존재 |
+| `keyboard_key` | ❌ | TODO 주석만 존재 |
+| `keyboard_start_paste` | ❌ | TODO 주석만 존재 |
+| `keyboard_end_paste` | ❌ | TODO 주석만 존재 |
+| `output_read` | ❌ | 항상 0 반환 |
+| `is_eol` | ❌ | 항상 false 반환 |
+| `get_damage` | ⚠️ | 항상 전체 화면 반환 |
+| `clear_damage` | ❌ | 빈 구현 |
+| Scrollback | ❌ | 미구현 |
+| `get_directory` | ❌ | 항상 None |
+
+**구현 필요 사항:**
+1. `alacritty_terminal` API 재조사 (버전 호환성)
+2. 키보드 입력 → 이스케이프 시퀀스 변환
+3. Output buffer 관리
+4. Damage tracking 구현
+
+### 11.5 공통 개선점
+
+| 항목 | 영향 백엔드 | 설명 |
+|------|-------------|------|
+| 이미지 프로토콜 | 전체 | Sixel, iTerm2, Kitty 이미지 지원 |
+| OSC 52 클립보드 | 전체 | 터미널 → 시스템 클립보드 |
+| Mouse 이벤트 | 전체 | 마우스 클릭/스크롤 지원 |
+| Alt screen 최적화 | 전체 | TUI 앱용 빠른 전환 |
+| Unicode 정규화 | 전체 | 조합 문자 처리 |
+
+---
+
+## 12. 참고 자료
 
 - [emacs-module-rs](https://github.com/ubolonton/emacs-module-rs)
 - [libvterm-rs](https://github.com/ajh/libvterm-rs)
