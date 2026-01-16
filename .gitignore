@@ -20,3 +20,6 @@ emacs-vtermrs.dylib
 # Zig build artifacts
 .zig-cache/
 zig-out/
+
+# Local vendor builds (not used - libvterm from Homebrew)
+vendor/libvterm/
