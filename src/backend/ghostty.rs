@@ -1,6 +1,3 @@
-//! Ghostty VT backend using gpui-ghostty's custom Zig bindings.
-//! Unlike ghostty-sys crate, this doesn't require Metal/GUI dependencies.
-
 #[cfg(feature = "backend-ghostty")]
 use ghostty_vt::{encode_key_named, KeyModifiers, Terminal};
 
@@ -9,13 +6,6 @@ use anyhow::Result;
 
 #[cfg(feature = "backend-ghostty")]
 use crate::event::EventSender;
-
-#[cfg(feature = "backend-ghostty")]
-struct RowCache {
-    row: i32,
-    chars: Vec<char>,
-    styles: Vec<ghostty_vt::CellStyle>,
-}
 
 #[cfg(feature = "backend-ghostty")]
 pub struct GhosttyBackend {
@@ -27,7 +17,6 @@ pub struct GhosttyBackend {
     full_redraw: bool,
     is_invalidated: bool,
     event_tx: Option<EventSender>,
-    row_cache: std::cell::RefCell<Option<RowCache>>,
 }
 
 #[cfg(not(feature = "backend-ghostty"))]
@@ -75,6 +64,16 @@ impl GhosttyBackend {
             .unwrap_or_default()
     }
 
+    pub fn get_row_combined(&self, row: u16) -> Option<ghostty_vt::RowData> {
+        self.terminal.dump_viewport_row_combined(row).ok()
+    }
+
+    pub fn get_rows_batch(&self, start_row: u16, end_row: u16) -> Vec<ghostty_vt::RowData> {
+        self.terminal
+            .dump_viewport_rows_batch(start_row, end_row)
+            .unwrap_or_default()
+    }
+
     pub fn hyperlink_at(&self, col: u16, row: u16) -> Option<String> {
         self.terminal.hyperlink_at(col, row)
     }
@@ -84,112 +83,12 @@ impl GhosttyBackend {
             .scroll_viewport(delta)
             .map_err(|e| anyhow::anyhow!("scroll failed: {}", e))
     }
-}
 
-#[cfg(not(feature = "backend-ghostty"))]
-impl GhosttyBackend {
-    pub fn set_event_sender(&mut self, _tx: crate::event::EventSender) {}
-    pub fn is_invalidated(&self) -> bool {
-        false
-    }
-    pub fn clear_invalidated(&mut self) {}
-}
-
-#[cfg(feature = "backend-ghostty")]
-impl VtBackend for GhosttyBackend {
-    fn new(rows: u16, cols: u16) -> Result<Self> {
-        let terminal = Terminal::new(cols, rows)
-            .map_err(|e| anyhow::anyhow!("Failed to create ghostty terminal: {}", e))?;
-
-        Ok(Self {
-            terminal,
-            rows,
-            cols,
-            output_buffer: Vec::with_capacity(256),
-            dirty_rows: Vec::new(),
-            full_redraw: true,
-            is_invalidated: true,
-            event_tx: None,
-            row_cache: std::cell::RefCell::new(None),
-        })
+    pub fn is_alt_screen(&self) -> bool {
+        self.terminal.is_alt_screen()
     }
 
-    fn process_input(&mut self, data: &[u8]) -> Result<()> {
-        self.terminal
-            .feed(data)
-            .map_err(|e| anyhow::anyhow!("Failed to feed data to terminal: {}", e))?;
-
-        let scrollback_delta = self.terminal.take_scrollback_delta();
-        if scrollback_delta > 0 {
-            if let Some(ref tx) = self.event_tx {
-                for _ in 0..scrollback_delta {
-                    tx.send(crate::event::TermEvent::ScrollbackPush);
-                }
-            }
-        }
-
-        if let Ok(dirty) = self.terminal.take_dirty_viewport_rows(self.rows) {
-            if !dirty.is_empty() {
-                self.dirty_rows = dirty;
-                self.is_invalidated = true;
-                *self.row_cache.borrow_mut() = None;
-            }
-        }
-
-        Ok(())
-    }
-
-    fn get_cell(&self, row: i32, col: u16) -> Cell {
-        let empty_cell = Cell {
-            char: ' ',
-            width: 1,
-            fg: Color::Default,
-            bg: Color::Default,
-            attrs: CellAttrs::empty(),
-        };
-
-        if row >= self.rows as i32 {
-            return empty_cell;
-        }
-
-        let mut cache = self.row_cache.borrow_mut();
-        let need_fetch = cache.as_ref().map_or(true, |c| c.row != row);
-
-        if need_fetch {
-            let (row_text, styles) = if row < 0 {
-                let sb_index = (-row - 1) as u32;
-                let text = self
-                    .terminal
-                    .dump_scrollback_row(sb_index)
-                    .unwrap_or_default();
-                let styles = self
-                    .terminal
-                    .dump_scrollback_row_cell_styles(sb_index)
-                    .unwrap_or_default();
-                (text, styles)
-            } else {
-                let text = self
-                    .terminal
-                    .dump_viewport_row(row as u16)
-                    .unwrap_or_default();
-                let styles = self
-                    .terminal
-                    .dump_viewport_row_cell_styles(row as u16)
-                    .unwrap_or_default();
-                (text, styles)
-            };
-
-            *cache = Some(RowCache {
-                row,
-                chars: row_text.chars().collect(),
-                styles,
-            });
-        }
-
-        let cached = cache.as_ref().unwrap();
-        let c = cached.chars.get(col as usize).copied().unwrap_or(' ');
-        let style = cached.styles.get(col as usize);
-
+    fn make_cell_from_style(&self, c: char, style: Option<&ghostty_vt::CellStyle>) -> Cell {
         let (fg, bg, attrs) = if let Some(s) = style {
             let fg = Color::Rgb(s.fg.r, s.fg.g, s.fg.b);
             let bg = Color::Rgb(s.bg.r, s.bg.g, s.bg.b);
@@ -224,6 +123,120 @@ impl VtBackend for GhosttyBackend {
             attrs,
         }
     }
+}
+
+#[cfg(not(feature = "backend-ghostty"))]
+impl GhosttyBackend {
+    pub fn set_event_sender(&mut self, _tx: crate::event::EventSender) {}
+    pub fn is_invalidated(&self) -> bool {
+        false
+    }
+    pub fn clear_invalidated(&mut self) {}
+}
+
+#[cfg(feature = "backend-ghostty")]
+impl VtBackend for GhosttyBackend {
+    fn new(rows: u16, cols: u16) -> Result<Self> {
+        let terminal = Terminal::new(cols, rows)
+            .map_err(|e| anyhow::anyhow!("Failed to create ghostty terminal: {}", e))?;
+
+        Ok(Self {
+            terminal,
+            rows,
+            cols,
+            output_buffer: Vec::with_capacity(256),
+            dirty_rows: Vec::new(),
+            full_redraw: true,
+            is_invalidated: true,
+            event_tx: None,
+        })
+    }
+
+    fn process_input(&mut self, data: &[u8]) -> Result<()> {
+        self.terminal
+            .feed(data)
+            .map_err(|e| anyhow::anyhow!("Failed to feed data to terminal: {}", e))?;
+
+        let scrollback_delta = self.terminal.take_scrollback_delta();
+        if scrollback_delta > 0 {
+            if let Some(ref tx) = self.event_tx {
+                for _ in 0..scrollback_delta {
+                    tx.send(crate::event::TermEvent::ScrollbackPush);
+                }
+            }
+        }
+
+        if let Ok(dirty) = self.terminal.take_dirty_viewport_rows(self.rows) {
+            if !dirty.is_empty() {
+                self.dirty_rows = dirty;
+                self.is_invalidated = true;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn get_cell(&self, row: i32, col: u16) -> Cell {
+        let empty_cell = Cell {
+            char: ' ',
+            width: 1,
+            fg: Color::Default,
+            bg: Color::Default,
+            attrs: CellAttrs::empty(),
+        };
+
+        if row < 0 {
+            let sb_index = (-row - 1) as u32;
+            let text = self
+                .terminal
+                .dump_scrollback_row(sb_index)
+                .unwrap_or_default();
+            let styles = self
+                .terminal
+                .dump_scrollback_row_cell_styles(sb_index)
+                .unwrap_or_default();
+
+            let chars: Vec<char> = text.chars().collect();
+            let c = chars.get(col as usize).copied().unwrap_or(' ');
+            let style = styles.get(col as usize);
+
+            return self.make_cell_from_style(c, style);
+        }
+
+        if row >= self.rows as i32 {
+            return empty_cell;
+        }
+
+        let cell_data = self.terminal.get_cell_at(row as u16, col);
+
+        let fg = Color::Rgb(cell_data.fg.r, cell_data.fg.g, cell_data.fg.b);
+        let bg = Color::Rgb(cell_data.bg.r, cell_data.bg.g, cell_data.bg.b);
+
+        let mut attrs = CellAttrs::empty();
+        if cell_data.flags & 0x02 != 0 {
+            attrs |= CellAttrs::BOLD;
+        }
+        if cell_data.flags & 0x04 != 0 {
+            attrs |= CellAttrs::ITALIC;
+        }
+        if cell_data.flags & 0x08 != 0 {
+            attrs |= CellAttrs::UNDERLINE;
+        }
+        if cell_data.flags & 0x01 != 0 {
+            attrs |= CellAttrs::REVERSE;
+        }
+        if cell_data.flags & 0x40 != 0 {
+            attrs |= CellAttrs::STRIKE;
+        }
+
+        Cell {
+            char: cell_data.char,
+            width: cell_data.width,
+            fg,
+            bg,
+            attrs,
+        }
+    }
 
     fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
         self.terminal
@@ -233,7 +246,6 @@ impl VtBackend for GhosttyBackend {
         self.cols = cols;
         self.full_redraw = true;
         self.is_invalidated = true;
-        *self.row_cache.borrow_mut() = None;
         Ok(())
     }
 

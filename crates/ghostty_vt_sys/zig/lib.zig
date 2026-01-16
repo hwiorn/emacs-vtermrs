@@ -303,6 +303,16 @@ export fn ghostty_vt_terminal_cursor_position(
     return true;
 }
 
+const ghostty_vt_bytes_t = extern struct {
+    ptr: ?[*]const u8,
+    len: usize,
+};
+
+export fn ghostty_vt_bytes_free(bytes: ghostty_vt_bytes_t) callconv(.C) void {
+    if (bytes.ptr == null or bytes.len == 0) return;
+    std.heap.c_allocator.free(bytes.ptr.?[0..bytes.len]);
+}
+
 export fn ghostty_vt_terminal_dump_viewport(terminal_ptr: ?*anyopaque) callconv(.C) ghostty_vt_bytes_t {
     if (terminal_ptr == null) return .{ .ptr = null, .len = 0 };
     const handle: *TerminalHandle = @ptrCast(@alignCast(terminal_ptr.?));
@@ -350,6 +360,49 @@ const CellStyle = extern struct {
     reserved: u8,
 };
 
+fn resolveStyle(
+    handle: *TerminalHandle,
+    pin: terminal.Pin,
+    cell: *const terminal.Cell,
+) CellStyle {
+    const s = pin.style(cell);
+    const default_fg = handle.default_fg;
+    const default_bg = handle.default_bg;
+    const palette = &handle.terminal.color_palette.colors;
+
+    var fg = s.fg(.{ .default = default_fg, .palette = palette, .bold = null });
+    var bg = s.bg(cell, palette) orelse default_bg;
+
+    var flags: u8 = 0;
+    if (s.flags.inverse) flags |= 0x01;
+    if (s.flags.bold) flags |= 0x02;
+    if (s.flags.italic) flags |= 0x04;
+    if (s.flags.underline != .none) flags |= 0x08;
+    if (s.flags.faint) flags |= 0x10;
+    if (s.flags.invisible) flags |= 0x20;
+    if (s.flags.strikethrough) flags |= 0x40;
+
+    if (s.flags.inverse) {
+        const tmp = fg;
+        fg = bg;
+        bg = tmp;
+    }
+    if (s.flags.invisible) {
+        fg = bg;
+    }
+
+    return .{
+        .fg_r = fg.r,
+        .fg_g = fg.g,
+        .fg_b = fg.b,
+        .bg_r = bg.r,
+        .bg_g = bg.g,
+        .bg_b = bg.b,
+        .flags = flags,
+        .reserved = 0,
+    };
+}
+
 export fn ghostty_vt_terminal_dump_viewport_row_cell_styles(
     terminal_ptr: ?*anyopaque,
     row: u16,
@@ -361,10 +414,6 @@ export fn ghostty_vt_terminal_dump_viewport_row_cell_styles(
     const pin = handle.terminal.screen.pages.pin(pt) orelse return .{ .ptr = null, .len = 0 };
     const cells = pin.cells(.all);
 
-    const default_fg: terminal.color.RGB = handle.default_fg;
-    const default_bg: terminal.color.RGB = handle.default_bg;
-    const palette: *const terminal.color.Palette = &handle.terminal.color_palette.colors;
-
     const alloc = std.heap.c_allocator;
     var out = std.ArrayList(u8).init(alloc);
     errdefer out.deinit();
@@ -372,39 +421,7 @@ export fn ghostty_vt_terminal_dump_viewport_row_cell_styles(
     out.ensureTotalCapacity(cells.len * @sizeOf(CellStyle)) catch return .{ .ptr = null, .len = 0 };
 
     for (cells) |*cell| {
-        const s = pin.style(cell);
-
-        var fg = s.fg(.{ .default = default_fg, .palette = palette, .bold = null });
-        var bg = s.bg(cell, palette) orelse default_bg;
-
-        var flags: u8 = 0;
-        if (s.flags.inverse) flags |= 0x01;
-        if (s.flags.bold) flags |= 0x02;
-        if (s.flags.italic) flags |= 0x04;
-        if (s.flags.underline != .none) flags |= 0x08;
-        if (s.flags.faint) flags |= 0x10;
-        if (s.flags.invisible) flags |= 0x20;
-        if (s.flags.strikethrough) flags |= 0x40;
-
-        if (s.flags.inverse) {
-            const tmp = fg;
-            fg = bg;
-            bg = tmp;
-        }
-        if (s.flags.invisible) {
-            fg = bg;
-        }
-
-        const rec = CellStyle{
-            .fg_r = fg.r,
-            .fg_g = fg.g,
-            .fg_b = fg.b,
-            .bg_r = bg.r,
-            .bg_g = bg.g,
-            .bg_b = bg.b,
-            .flags = flags,
-            .reserved = 0,
-        };
+        const rec = resolveStyle(handle, pin, cell);
         out.appendSlice(std.mem.asBytes(&rec)) catch return .{ .ptr = null, .len = 0 };
     }
 
@@ -425,29 +442,6 @@ const StyleRun = extern struct {
     reserved: u8,
 };
 
-fn resolvedStyle(
-    default_fg: terminal.color.RGB,
-    default_bg: terminal.color.RGB,
-    palette: *const terminal.color.Palette,
-    s: anytype,
-) struct {
-    fg: terminal.color.RGB,
-    bg: terminal.color.RGB,
-    flags: u8,
-} {
-    var flags: u8 = 0;
-    if (s.flags.inverse) flags |= 0x01;
-    if (s.flags.bold) flags |= 0x02;
-    if (s.flags.italic) flags |= 0x04;
-    if (s.flags.underline != .none) flags |= 0x08;
-    if (s.flags.faint) flags |= 0x10;
-    if (s.flags.invisible) flags |= 0x20;
-    if (s.flags.strikethrough) flags |= 0x40;
-
-    const fg = s.fg(.{ .default = default_fg, .palette = palette, .bold = null });
-    return .{ .fg = fg, .bg = default_bg, .flags = flags };
-}
-
 export fn ghostty_vt_terminal_dump_viewport_row_style_runs(
     terminal_ptr: ?*anyopaque,
     row: u16,
@@ -459,10 +453,6 @@ export fn ghostty_vt_terminal_dump_viewport_row_style_runs(
     const pin = handle.terminal.screen.pages.pin(pt) orelse return .{ .ptr = null, .len = 0 };
     const cells = pin.cells(.all);
 
-    const default_fg: terminal.color.RGB = handle.default_fg;
-    const default_bg: terminal.color.RGB = handle.default_bg;
-    const palette: *const terminal.color.Palette = &handle.terminal.color_palette.colors;
-
     const alloc = std.heap.c_allocator;
     var out = std.ArrayList(u8).init(alloc);
     errdefer out.deinit();
@@ -472,120 +462,52 @@ export fn ghostty_vt_terminal_dump_viewport_row_style_runs(
         return .{ .ptr = slice.ptr, .len = slice.len };
     }
 
-    var current_style_id = cells[0].style_id;
-    var current_style = pin.style(&cells[0]);
-    const defaults = resolvedStyle(default_fg, default_bg, palette, current_style);
-
-    var current_flags = defaults.flags;
-    var current_base_fg = defaults.fg;
-    var current_inverse = current_style.flags.inverse;
-    var current_invisible = current_style.flags.invisible;
-
-    var current_bg = current_style.bg(&cells[0], palette) orelse default_bg;
-    var current_fg = current_base_fg;
-    if (current_inverse) {
-        const tmp = current_fg;
-        current_fg = current_bg;
-        current_bg = tmp;
-    }
-    if (current_invisible) {
-        current_fg = current_bg;
-    }
-
-    var current_resolved = .{ .fg = current_fg, .bg = current_bg, .flags = current_flags };
+    var current_style = resolveStyle(handle, pin, &cells[0]);
     var run_start: u16 = 1;
 
     var col_idx: usize = 1;
     while (col_idx < cells.len) : (col_idx += 1) {
         const cell = &cells[col_idx];
-        if (cell.style_id != current_style_id) {
-            const end_col: u16 = @intCast(col_idx);
+        const new_style = resolveStyle(handle, pin, cell);
+
+        const same = current_style.fg_r == new_style.fg_r and
+            current_style.fg_g == new_style.fg_g and
+            current_style.fg_b == new_style.fg_b and
+            current_style.bg_r == new_style.bg_r and
+            current_style.bg_g == new_style.bg_g and
+            current_style.bg_b == new_style.bg_b and
+            current_style.flags == new_style.flags;
+
+        if (!same) {
             const rec = StyleRun{
                 .start_col = run_start,
-                .end_col = end_col,
-                .fg_r = current_resolved.fg.r,
-                .fg_g = current_resolved.fg.g,
-                .fg_b = current_resolved.fg.b,
-                .bg_r = current_resolved.bg.r,
-                .bg_g = current_resolved.bg.g,
-                .bg_b = current_resolved.bg.b,
-                .flags = current_resolved.flags,
+                .end_col = @intCast(col_idx),
+                .fg_r = current_style.fg_r,
+                .fg_g = current_style.fg_g,
+                .fg_b = current_style.fg_b,
+                .bg_r = current_style.bg_r,
+                .bg_g = current_style.bg_g,
+                .bg_b = current_style.bg_b,
+                .flags = current_style.flags,
                 .reserved = 0,
             };
             out.appendSlice(std.mem.asBytes(&rec)) catch return .{ .ptr = null, .len = 0 };
 
-            current_style_id = cell.style_id;
-            current_style = pin.style(cell);
-            const resolved = resolvedStyle(default_fg, default_bg, palette, current_style);
-            current_flags = resolved.flags;
-            current_base_fg = resolved.fg;
-            current_inverse = current_style.flags.inverse;
-            current_invisible = current_style.flags.invisible;
-
             run_start = @intCast(col_idx + 1);
-
-            const bg_cell = current_style.bg(cell, palette) orelse default_bg;
-            var fg_cell = current_base_fg;
-            var bg = bg_cell;
-            if (current_inverse) {
-                const tmp = fg_cell;
-                fg_cell = bg;
-                bg = tmp;
-            }
-            if (current_invisible) {
-                fg_cell = bg;
-            }
-
-            current_resolved = .{ .fg = fg_cell, .bg = bg, .flags = current_flags };
-            continue;
+            current_style = new_style;
         }
-
-        const bg_cell = current_style.bg(cell, palette) orelse default_bg;
-        var fg_cell = current_base_fg;
-        var bg = bg_cell;
-        if (current_inverse) {
-            const tmp = fg_cell;
-            fg_cell = bg;
-            bg = tmp;
-        }
-        if (current_invisible) {
-            fg_cell = bg;
-        }
-
-        const same = fg_cell.r == current_resolved.fg.r and fg_cell.g == current_resolved.fg.g and fg_cell.b == current_resolved.fg.b and
-            bg.r == current_resolved.bg.r and bg.g == current_resolved.bg.g and bg.b == current_resolved.bg.b and
-            current_flags == current_resolved.flags;
-        if (same) continue;
-
-        const end_col: u16 = @intCast(col_idx);
-        const rec = StyleRun{
-            .start_col = run_start,
-            .end_col = end_col,
-            .fg_r = current_resolved.fg.r,
-            .fg_g = current_resolved.fg.g,
-            .fg_b = current_resolved.fg.b,
-            .bg_r = current_resolved.bg.r,
-            .bg_g = current_resolved.bg.g,
-            .bg_b = current_resolved.bg.b,
-            .flags = current_resolved.flags,
-            .reserved = 0,
-        };
-        out.appendSlice(std.mem.asBytes(&rec)) catch return .{ .ptr = null, .len = 0 };
-
-        run_start = @intCast(col_idx + 1);
-        current_resolved = .{ .fg = fg_cell, .bg = bg, .flags = current_flags };
     }
 
     const last = StyleRun{
         .start_col = run_start,
         .end_col = @intCast(cells.len),
-        .fg_r = current_resolved.fg.r,
-        .fg_g = current_resolved.fg.g,
-        .fg_b = current_resolved.fg.b,
-        .bg_r = current_resolved.bg.r,
-        .bg_g = current_resolved.bg.g,
-        .bg_b = current_resolved.bg.b,
-        .flags = current_resolved.flags,
+        .fg_r = current_style.fg_r,
+        .fg_g = current_style.fg_g,
+        .fg_b = current_style.fg_b,
+        .bg_r = current_style.bg_r,
+        .bg_g = current_style.bg_g,
+        .bg_b = current_style.bg_b,
+        .flags = current_style.flags,
         .reserved = 0,
     };
     out.appendSlice(std.mem.asBytes(&last)) catch return .{ .ptr = null, .len = 0 };
@@ -602,7 +524,6 @@ export fn ghostty_vt_terminal_take_dirty_viewport_rows(
     const handle: *TerminalHandle = @ptrCast(@alignCast(terminal_ptr.?));
 
     const alloc = std.heap.c_allocator;
-
     var out = std.ArrayList(u8).init(alloc);
     errdefer out.deinit();
 
@@ -787,21 +708,6 @@ fn parse_function_key(digits: []const u8) ?ghostty_input.Key {
     return null;
 }
 
-const ghostty_vt_bytes_t = extern struct {
-    ptr: ?[*]const u8,
-    len: usize,
-};
-
-export fn ghostty_vt_bytes_free(bytes: ghostty_vt_bytes_t) callconv(.C) void {
-    if (bytes.ptr == null or bytes.len == 0) return;
-    std.heap.c_allocator.free(bytes.ptr.?[0..bytes.len]);
-}
-
-// ============================================================
-// Scrollback API
-// ============================================================
-
-/// Returns the number of scrollback lines available (lines above viewport)
 export fn ghostty_vt_terminal_scrollback_len(terminal_ptr: ?*anyopaque) callconv(.C) u32 {
     if (terminal_ptr == null) return 0;
     const handle: *TerminalHandle = @ptrCast(@alignCast(terminal_ptr.?));
@@ -810,8 +716,6 @@ export fn ghostty_vt_terminal_scrollback_len(terminal_ptr: ?*anyopaque) callconv
     return pinScreenRow(tl);
 }
 
-/// Dump a scrollback row (0 = most recent scrollback line, just above viewport)
-/// Returns empty if index >= scrollback_len
 export fn ghostty_vt_terminal_dump_scrollback_row(
     terminal_ptr: ?*anyopaque,
     index: u32,
@@ -822,8 +726,6 @@ export fn ghostty_vt_terminal_dump_scrollback_row(
     const scrollback_len = ghostty_vt_terminal_scrollback_len(terminal_ptr);
     if (index >= scrollback_len) return .{ .ptr = null, .len = 0 };
 
-    // scrollback row: index 0 = row just above viewport (scrollback_len - 1 in screen coords)
-    // screen row = scrollback_len - 1 - index
     const screen_row: u32 = scrollback_len - 1 - index;
 
     const pt: terminal.point.Point = .{ .screen = .{ .x = 0, .y = screen_row } };
@@ -843,7 +745,6 @@ export fn ghostty_vt_terminal_dump_scrollback_row(
     return .{ .ptr = slice.ptr, .len = slice.len };
 }
 
-/// Dump cell styles for a scrollback row
 export fn ghostty_vt_terminal_dump_scrollback_row_cell_styles(
     terminal_ptr: ?*anyopaque,
     index: u32,
@@ -860,10 +761,6 @@ export fn ghostty_vt_terminal_dump_scrollback_row_cell_styles(
     const pin = handle.terminal.screen.pages.pin(pt) orelse return .{ .ptr = null, .len = 0 };
     const cells = pin.cells(.all);
 
-    const default_fg: terminal.color.RGB = handle.default_fg;
-    const default_bg: terminal.color.RGB = handle.default_bg;
-    const palette: *const terminal.color.Palette = &handle.terminal.color_palette.colors;
-
     const alloc = std.heap.c_allocator;
     var out = std.ArrayList(u8).init(alloc);
     errdefer out.deinit();
@@ -871,39 +768,7 @@ export fn ghostty_vt_terminal_dump_scrollback_row_cell_styles(
     out.ensureTotalCapacity(cells.len * @sizeOf(CellStyle)) catch return .{ .ptr = null, .len = 0 };
 
     for (cells) |*cell| {
-        const s = pin.style(cell);
-
-        var fg = s.fg(.{ .default = default_fg, .palette = palette, .bold = null });
-        var bg = s.bg(cell, palette) orelse default_bg;
-
-        var flags: u8 = 0;
-        if (s.flags.inverse) flags |= 0x01;
-        if (s.flags.bold) flags |= 0x02;
-        if (s.flags.italic) flags |= 0x04;
-        if (s.flags.underline != .none) flags |= 0x08;
-        if (s.flags.faint) flags |= 0x10;
-        if (s.flags.invisible) flags |= 0x20;
-        if (s.flags.strikethrough) flags |= 0x40;
-
-        if (s.flags.inverse) {
-            const tmp = fg;
-            fg = bg;
-            bg = tmp;
-        }
-        if (s.flags.invisible) {
-            fg = bg;
-        }
-
-        const rec = CellStyle{
-            .fg_r = fg.r,
-            .fg_g = fg.g,
-            .fg_b = fg.b,
-            .bg_r = bg.r,
-            .bg_g = bg.g,
-            .bg_b = bg.b,
-            .flags = flags,
-            .reserved = 0,
-        };
+        const rec = resolveStyle(handle, pin, cell);
         out.appendSlice(std.mem.asBytes(&rec)) catch return .{ .ptr = null, .len = 0 };
     }
 
@@ -911,8 +776,6 @@ export fn ghostty_vt_terminal_dump_scrollback_row_cell_styles(
     return .{ .ptr = slice.ptr, .len = slice.len };
 }
 
-/// Returns the scroll delta since last call (positive = scrolled down, lines pushed to scrollback)
-/// This can be used to detect when new lines are pushed to scrollback
 export fn ghostty_vt_terminal_take_scrollback_delta(terminal_ptr: ?*anyopaque) callconv(.C) i32 {
     if (terminal_ptr == null) return 0;
     const handle: *TerminalHandle = @ptrCast(@alignCast(terminal_ptr.?));
@@ -934,8 +797,213 @@ export fn ghostty_vt_terminal_take_scrollback_delta(terminal_ptr: ?*anyopaque) c
     return @intCast(delta64);
 }
 
-// Ghostty's terminal stream uses this symbol as an optimization hook.
-// Provide a portable scalar implementation so we don't need C++ SIMD deps.
+const CellData = extern struct {
+    char_bytes: [4]u8,
+    char_len: u8,
+    width: u8,
+    fg_r: u8,
+    fg_g: u8,
+    fg_b: u8,
+    bg_r: u8,
+    bg_g: u8,
+    bg_b: u8,
+    flags: u8,
+    reserved: u8,
+};
+
+export fn ghostty_vt_terminal_get_cell_at(
+    terminal_ptr: ?*anyopaque,
+    row: u16,
+    col: u16,
+) callconv(.C) CellData {
+    const empty: CellData = .{
+        .char_bytes = .{ ' ', 0, 0, 0 },
+        .char_len = 1,
+        .width = 1,
+        .fg_r = 0xFF,
+        .fg_g = 0xFF,
+        .fg_b = 0xFF,
+        .bg_r = 0,
+        .bg_g = 0,
+        .bg_b = 0,
+        .flags = 0,
+        .reserved = 0,
+    };
+
+    if (terminal_ptr == null) return empty;
+    const handle: *TerminalHandle = @ptrCast(@alignCast(terminal_ptr.?));
+
+    const pt: terminal.point.Point = .{ .viewport = .{ .x = col, .y = row } };
+    const pin = handle.terminal.screen.pages.pin(pt) orelse return empty;
+    const rac = pin.rowAndCell();
+    const cell = rac.cell;
+
+    var char_bytes: [4]u8 = .{ ' ', 0, 0, 0 };
+    var char_len: u8 = 1;
+    var width: u8 = 1;
+
+    if (cell.hasText()) {
+        const cp = cell.codepoint();
+        if (cp != 0) {
+            char_len = std.unicode.utf8Encode(cp, &char_bytes) catch 1;
+        }
+        width = if (cell.wide == .wide) 2 else 1;
+    }
+
+    const style_rec = resolveStyle(handle, pin, cell);
+
+    return .{
+        .char_bytes = char_bytes,
+        .char_len = char_len,
+        .width = width,
+        .fg_r = style_rec.fg_r,
+        .fg_g = style_rec.fg_g,
+        .fg_b = style_rec.fg_b,
+        .bg_r = style_rec.bg_r,
+        .bg_g = style_rec.bg_g,
+        .bg_b = style_rec.bg_b,
+        .flags = style_rec.flags,
+        .reserved = 0,
+    };
+}
+
+export fn ghostty_vt_terminal_dump_viewport_row_combined(
+    terminal_ptr: ?*anyopaque,
+    row: u16,
+) callconv(.C) ghostty_vt_bytes_t {
+    if (terminal_ptr == null) return .{ .ptr = null, .len = 0 };
+    const handle: *TerminalHandle = @ptrCast(@alignCast(terminal_ptr.?));
+
+    const pt: terminal.point.Point = .{ .viewport = .{ .x = 0, .y = row } };
+    const pin = handle.terminal.screen.pages.pin(pt) orelse return .{ .ptr = null, .len = 0 };
+    const cells = pin.cells(.all);
+
+    const alloc = std.heap.c_allocator;
+
+    var text_builder = std.ArrayList(u8).init(alloc);
+    defer text_builder.deinit();
+
+    for (cells) |*cell| {
+        if (cell.hasText()) {
+            const cp = cell.codepoint();
+            if (cp != 0) {
+                var buf: [4]u8 = undefined;
+                const len = std.unicode.utf8Encode(cp, &buf) catch continue;
+                text_builder.appendSlice(buf[0..len]) catch return .{ .ptr = null, .len = 0 };
+            }
+        } else {
+            text_builder.append(' ') catch return .{ .ptr = null, .len = 0 };
+        }
+    }
+
+    const text_len: u32 = @intCast(text_builder.items.len);
+    const text_padded_len = (text_len + 3) & ~@as(u32, 3);
+    const styles_len = cells.len * @sizeOf(CellStyle);
+    const total_len = 4 + text_padded_len + styles_len;
+
+    var out = alloc.alloc(u8, total_len) catch return .{ .ptr = null, .len = 0 };
+    errdefer alloc.free(out);
+
+    out[0] = @intCast(text_len & 0xFF);
+    out[1] = @intCast((text_len >> 8) & 0xFF);
+    out[2] = @intCast((text_len >> 16) & 0xFF);
+    out[3] = @intCast((text_len >> 24) & 0xFF);
+
+    @memcpy(out[4 .. 4 + text_len], text_builder.items);
+
+    for (4 + text_len..4 + text_padded_len) |i| {
+        out[i] = 0;
+    }
+
+    var style_offset: usize = 4 + text_padded_len;
+    for (cells) |*cell| {
+        const rec = resolveStyle(handle, pin, cell);
+        @memcpy(out[style_offset .. style_offset + @sizeOf(CellStyle)], std.mem.asBytes(&rec));
+        style_offset += @sizeOf(CellStyle);
+    }
+
+    return .{ .ptr = out.ptr, .len = out.len };
+}
+
+export fn ghostty_vt_terminal_dump_viewport_rows_batch(
+    terminal_ptr: ?*anyopaque,
+    start_row: u16,
+    end_row: u16,
+) callconv(.C) ghostty_vt_bytes_t {
+    if (terminal_ptr == null or start_row >= end_row) return .{ .ptr = null, .len = 0 };
+    const handle: *TerminalHandle = @ptrCast(@alignCast(terminal_ptr.?));
+
+    const alloc = std.heap.c_allocator;
+    var out = std.ArrayList(u8).init(alloc);
+    errdefer out.deinit();
+
+    const row_count: u16 = end_row - start_row;
+    out.appendSlice(&std.mem.toBytes(row_count)) catch return .{ .ptr = null, .len = 0 };
+
+    var row: u16 = start_row;
+    while (row < end_row) : (row += 1) {
+        const pt: terminal.point.Point = .{ .viewport = .{ .x = 0, .y = row } };
+        const pin = handle.terminal.screen.pages.pin(pt) orelse {
+            out.appendSlice(&std.mem.toBytes(@as(u16, 0))) catch return .{ .ptr = null, .len = 0 };
+            out.appendSlice(&std.mem.toBytes(@as(u16, 0))) catch return .{ .ptr = null, .len = 0 };
+            continue;
+        };
+        const cells = pin.cells(.all);
+
+        var text_builder = std.ArrayList(u8).init(alloc);
+        defer text_builder.deinit();
+
+        for (cells) |*cell| {
+            if (cell.hasText()) {
+                const cp = cell.codepoint();
+                if (cp != 0) {
+                    var buf: [4]u8 = undefined;
+                    const len = std.unicode.utf8Encode(cp, &buf) catch continue;
+                    text_builder.appendSlice(buf[0..len]) catch return .{ .ptr = null, .len = 0 };
+                }
+            } else {
+                text_builder.append(' ') catch return .{ .ptr = null, .len = 0 };
+            }
+        }
+
+        const text_len: u16 = @intCast(@min(text_builder.items.len, 65535));
+        out.appendSlice(&std.mem.toBytes(text_len)) catch return .{ .ptr = null, .len = 0 };
+        out.appendSlice(text_builder.items[0..text_len]) catch return .{ .ptr = null, .len = 0 };
+
+        const cell_count: u16 = @intCast(cells.len);
+        out.appendSlice(&std.mem.toBytes(cell_count)) catch return .{ .ptr = null, .len = 0 };
+
+        for (cells) |*cell| {
+            const rec = resolveStyle(handle, pin, cell);
+            out.appendSlice(std.mem.asBytes(&rec)) catch return .{ .ptr = null, .len = 0 };
+        }
+    }
+
+    const slice = out.toOwnedSlice() catch return .{ .ptr = null, .len = 0 };
+    return .{ .ptr = slice.ptr, .len = slice.len };
+}
+
+export fn ghostty_vt_terminal_get_size(
+    terminal_ptr: ?*anyopaque,
+    cols_out: ?*u16,
+    rows_out: ?*u16,
+) callconv(.C) bool {
+    if (terminal_ptr == null) return false;
+    const handle: *TerminalHandle = @ptrCast(@alignCast(terminal_ptr.?));
+
+    if (cols_out) |c| c.* = @intCast(handle.terminal.screen.pages.cols);
+    if (rows_out) |r| r.* = @intCast(handle.terminal.screen.pages.rows);
+    return true;
+}
+
+export fn ghostty_vt_terminal_is_alt_screen(terminal_ptr: ?*anyopaque) callconv(.C) bool {
+    if (terminal_ptr == null) return false;
+    const handle: *TerminalHandle = @ptrCast(@alignCast(terminal_ptr.?));
+    return handle.terminal.modes.get(.alt_screen) or
+        handle.terminal.modes.get(.alt_screen_legacy) or
+        handle.terminal.modes.get(.alt_screen_save_cursor_clear_enter);
+}
+
 export fn ghostty_simd_decode_utf8_until_control_seq(
     input: [*]const u8,
     count: usize,

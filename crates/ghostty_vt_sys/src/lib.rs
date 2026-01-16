@@ -4,6 +4,30 @@ pub struct ghostty_vt_bytes_t {
     pub len: usize,
 }
 
+/// Cell data for direct cell access - matches Zig CellData struct
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ghostty_vt_cell_data_t {
+    /// UTF-8 encoded character (up to 4 bytes, null-padded)
+    pub char_bytes: [u8; 4],
+    /// Number of valid bytes in char_bytes
+    pub char_len: u8,
+    /// Cell width (1 for normal, 2 for wide chars)
+    pub width: u8,
+    /// Foreground color RGB
+    pub fg_r: u8,
+    pub fg_g: u8,
+    pub fg_b: u8,
+    /// Background color RGB
+    pub bg_r: u8,
+    pub bg_g: u8,
+    pub bg_b: u8,
+    /// Style flags
+    pub flags: u8,
+    /// Reserved for alignment
+    pub reserved: u8,
+}
+
 pub const PINNED_GHOSTTY_TAG: &str = "v1.2.3";
 pub const PINNED_ZIG_VERSION: &str = "0.14.1";
 
@@ -106,4 +130,40 @@ unsafe extern "C" {
     ) -> ghostty_vt_bytes_t;
 
     pub fn ghostty_vt_terminal_take_scrollback_delta(terminal: *mut core::ffi::c_void) -> i32;
+
+    // ============================================================
+    // Efficient Cell Access API (NEW)
+    // ============================================================
+
+    /// Get a single cell at (row, col) - most efficient for random access
+    pub fn ghostty_vt_terminal_get_cell_at(
+        terminal: *mut core::ffi::c_void,
+        row: u16,
+        col: u16,
+    ) -> ghostty_vt_cell_data_t;
+
+    /// Get row with text and styles combined in one call
+    /// Format: [text_len: u32][text: u8...][padding][styles: CellStyle...]
+    pub fn ghostty_vt_terminal_dump_viewport_row_combined(
+        terminal: *mut core::ffi::c_void,
+        row: u16,
+    ) -> ghostty_vt_bytes_t;
+
+    /// Batch dump multiple rows at once - reduces FFI call overhead
+    /// Format: [row_count: u16][row0_data][row1_data]...
+    pub fn ghostty_vt_terminal_dump_viewport_rows_batch(
+        terminal: *mut core::ffi::c_void,
+        start_row: u16,
+        end_row: u16,
+    ) -> ghostty_vt_bytes_t;
+
+    /// Get terminal dimensions
+    pub fn ghostty_vt_terminal_get_size(
+        terminal: *mut core::ffi::c_void,
+        cols_out: *mut u16,
+        rows_out: *mut u16,
+    ) -> bool;
+
+    /// Check if terminal is in alternate screen mode
+    pub fn ghostty_vt_terminal_is_alt_screen(terminal: *mut core::ffi::c_void) -> bool;
 }

@@ -27,14 +27,19 @@ typedef struct ghostty_vt_cell_style_s {
   uint8_t reserved;
 } ghostty_vt_cell_style_t;
 
-// flags bitset:
-// - 0x01: inverse
-// - 0x02: bold
-// - 0x04: italic
-// - 0x08: underline
-// - 0x10: faint
-// - 0x20: invisible
-// - 0x40: strikethrough
+typedef struct ghostty_vt_cell_data_s {
+  uint8_t char_bytes[4];
+  uint8_t char_len;
+  uint8_t width;
+  uint8_t fg_r;
+  uint8_t fg_g;
+  uint8_t fg_b;
+  uint8_t bg_r;
+  uint8_t bg_g;
+  uint8_t bg_b;
+  uint8_t flags;
+  uint8_t reserved;
+} ghostty_vt_cell_data_t;
 
 ghostty_vt_terminal_t ghostty_vt_terminal_new(uint16_t cols, uint16_t rows);
 void ghostty_vt_terminal_free(ghostty_vt_terminal_t terminal);
@@ -78,6 +83,19 @@ ghostty_vt_bytes_t ghostty_vt_encode_key_named(const uint8_t* name,
                                                size_t name_len,
                                                uint16_t modifiers);
 void ghostty_vt_bytes_free(ghostty_vt_bytes_t bytes);
+
+ghostty_vt_cell_data_t ghostty_vt_terminal_get_cell_at(ghostty_vt_terminal_t terminal,
+                                                       uint16_t row,
+                                                       uint16_t col);
+ghostty_vt_bytes_t ghostty_vt_terminal_dump_viewport_row_combined(ghostty_vt_terminal_t terminal,
+                                                                  uint16_t row);
+ghostty_vt_bytes_t ghostty_vt_terminal_dump_viewport_rows_batch(ghostty_vt_terminal_t terminal,
+                                                                uint16_t start_row,
+                                                                uint16_t end_row);
+bool ghostty_vt_terminal_get_size(ghostty_vt_terminal_t terminal,
+                                  uint16_t* cols_out,
+                                  uint16_t* rows_out);
+bool ghostty_vt_terminal_is_alt_screen(ghostty_vt_terminal_t terminal);
 
 #ifdef __cplusplus
 }

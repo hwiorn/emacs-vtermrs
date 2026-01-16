@@ -41,6 +41,37 @@ pub struct CellStyle {
     pub flags: u8,
 }
 
+#[derive(Clone, Debug)]
+pub struct CellData {
+    pub char: char,
+    pub width: u8,
+    pub fg: Rgb,
+    pub bg: Rgb,
+    pub flags: u8,
+}
+
+impl Default for CellData {
+    fn default() -> Self {
+        Self {
+            char: ' ',
+            width: 1,
+            fg: Rgb {
+                r: 0xFF,
+                g: 0xFF,
+                b: 0xFF,
+            },
+            bg: Rgb { r: 0, g: 0, b: 0 },
+            flags: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RowData {
+    pub text: String,
+    pub styles: Vec<CellStyle>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StyleRun {
     pub start_col: u16,
@@ -389,6 +420,173 @@ impl Terminal {
 
     pub fn take_scrollback_delta(&mut self) -> i32 {
         unsafe { ghostty_vt_sys::ghostty_vt_terminal_take_scrollback_delta(self.ptr.as_ptr()) }
+    }
+
+    pub fn get_cell_at(&self, row: u16, col: u16) -> CellData {
+        let raw =
+            unsafe { ghostty_vt_sys::ghostty_vt_terminal_get_cell_at(self.ptr.as_ptr(), row, col) };
+
+        let char_slice = &raw.char_bytes[..raw.char_len as usize];
+        let c = std::str::from_utf8(char_slice)
+            .ok()
+            .and_then(|s| s.chars().next())
+            .unwrap_or(' ');
+
+        CellData {
+            char: c,
+            width: raw.width,
+            fg: Rgb {
+                r: raw.fg_r,
+                g: raw.fg_g,
+                b: raw.fg_b,
+            },
+            bg: Rgb {
+                r: raw.bg_r,
+                g: raw.bg_g,
+                b: raw.bg_b,
+            },
+            flags: raw.flags,
+        }
+    }
+
+    pub fn dump_viewport_row_combined(&self, row: u16) -> Result<RowData, Error> {
+        let bytes = unsafe {
+            ghostty_vt_sys::ghostty_vt_terminal_dump_viewport_row_combined(self.ptr.as_ptr(), row)
+        };
+        if bytes.ptr.is_null() {
+            return Err(Error::DumpFailed);
+        }
+        if bytes.len < 4 {
+            unsafe { ghostty_vt_sys::ghostty_vt_bytes_free(bytes) };
+            return Err(Error::DumpFailed);
+        }
+
+        let slice = unsafe { std::slice::from_raw_parts(bytes.ptr, bytes.len) };
+
+        let text_len = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize;
+        let text_padded_len = (text_len + 3) & !3;
+
+        if bytes.len < 4 + text_padded_len {
+            unsafe { ghostty_vt_sys::ghostty_vt_bytes_free(bytes) };
+            return Err(Error::DumpFailed);
+        }
+
+        let text = String::from_utf8_lossy(&slice[4..4 + text_len]).into_owned();
+
+        let styles_start = 4 + text_padded_len;
+        let styles_slice = &slice[styles_start..];
+
+        if styles_slice.len() % 8 != 0 {
+            unsafe { ghostty_vt_sys::ghostty_vt_bytes_free(bytes) };
+            return Err(Error::DumpFailed);
+        }
+
+        let mut styles = Vec::with_capacity(styles_slice.len() / 8);
+        for chunk in styles_slice.chunks_exact(8) {
+            styles.push(CellStyle {
+                fg: Rgb {
+                    r: chunk[0],
+                    g: chunk[1],
+                    b: chunk[2],
+                },
+                bg: Rgb {
+                    r: chunk[3],
+                    g: chunk[4],
+                    b: chunk[5],
+                },
+                flags: chunk[6],
+            });
+        }
+
+        unsafe { ghostty_vt_sys::ghostty_vt_bytes_free(bytes) };
+        Ok(RowData { text, styles })
+    }
+
+    pub fn dump_viewport_rows_batch(
+        &self,
+        start_row: u16,
+        end_row: u16,
+    ) -> Result<Vec<RowData>, Error> {
+        let bytes = unsafe {
+            ghostty_vt_sys::ghostty_vt_terminal_dump_viewport_rows_batch(
+                self.ptr.as_ptr(),
+                start_row,
+                end_row,
+            )
+        };
+        if bytes.ptr.is_null() || bytes.len < 2 {
+            return Err(Error::DumpFailed);
+        }
+
+        let slice = unsafe { std::slice::from_raw_parts(bytes.ptr, bytes.len) };
+        let row_count = u16::from_le_bytes([slice[0], slice[1]]) as usize;
+
+        let mut rows = Vec::with_capacity(row_count);
+        let mut offset = 2;
+
+        for _ in 0..row_count {
+            if offset + 2 > slice.len() {
+                break;
+            }
+
+            let text_len = u16::from_le_bytes([slice[offset], slice[offset + 1]]) as usize;
+            offset += 2;
+
+            if offset + text_len > slice.len() {
+                break;
+            }
+
+            let text = String::from_utf8_lossy(&slice[offset..offset + text_len]).into_owned();
+            offset += text_len;
+
+            if offset + 2 > slice.len() {
+                break;
+            }
+
+            let cell_count = u16::from_le_bytes([slice[offset], slice[offset + 1]]) as usize;
+            offset += 2;
+
+            let styles_len = cell_count * 8;
+            if offset + styles_len > slice.len() {
+                break;
+            }
+
+            let mut styles = Vec::with_capacity(cell_count);
+            for chunk in slice[offset..offset + styles_len].chunks_exact(8) {
+                styles.push(CellStyle {
+                    fg: Rgb {
+                        r: chunk[0],
+                        g: chunk[1],
+                        b: chunk[2],
+                    },
+                    bg: Rgb {
+                        r: chunk[3],
+                        g: chunk[4],
+                        b: chunk[5],
+                    },
+                    flags: chunk[6],
+                });
+            }
+            offset += styles_len;
+
+            rows.push(RowData { text, styles });
+        }
+
+        unsafe { ghostty_vt_sys::ghostty_vt_bytes_free(bytes) };
+        Ok(rows)
+    }
+
+    pub fn get_size(&self) -> (u16, u16) {
+        let mut cols: u16 = 0;
+        let mut rows: u16 = 0;
+        unsafe {
+            ghostty_vt_sys::ghostty_vt_terminal_get_size(self.ptr.as_ptr(), &mut cols, &mut rows);
+        }
+        (cols, rows)
+    }
+
+    pub fn is_alt_screen(&self) -> bool {
+        unsafe { ghostty_vt_sys::ghostty_vt_terminal_is_alt_screen(self.ptr.as_ptr()) }
     }
 }
 
