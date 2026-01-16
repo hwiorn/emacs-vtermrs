@@ -319,8 +319,7 @@ ARGS is ignored (for compatibility)."
         (when vtermrs--term
           (let ((inhibit-read-only t))
             (vtermrs--write-input vtermrs--term input)
-            (vtermrs--update vtermrs--term)
-            (vtermrs--schedule-render)))))))
+            (vtermrs--update vtermrs--term)))))))
 
 ;;; ============================================================
 ;;; Key Handling
@@ -371,10 +370,19 @@ ARGS is ignored (for compatibility)."
 (define-derived-mode vtermrs-mode fundamental-mode "VTermRS"
   "Major mode for vtermrs terminal emulator."
   :group 'vtermrs
+  (buffer-disable-undo)
   (setq buffer-read-only t)
-  (setq-local truncate-lines t)
   (setq-local scroll-conservatively 101)
   (setq-local scroll-margin 0)
+  (setq-local hscroll-margin 0)
+  (setq-local hscroll-step 1)
+  (setq-local truncate-lines t)
+  ;; Disable automatic fontification
+  (setq-local font-lock-defaults '(nil t))
+  ;; Set display table to show space instead of $ for truncated lines
+  (let ((display-table (or buffer-display-table (make-display-table))))
+    (set-display-table-slot display-table 'truncation 32)
+    (setq buffer-display-table display-table))
   (add-hook 'kill-buffer-hook #'vtermrs--cleanup nil t))
 
 ;;; ============================================================
@@ -413,14 +421,21 @@ With prefix ARG, prompt for shell command."
       (vtermrs-mode))
     (switch-to-buffer buf)
     (let* ((width (window-body-width))
-           (height (window-body-height)))
+           (height (window-body-height))
+           ;; stty options: sane sets reasonable defaults including onlcr
+           ;; (translate LF to CR-LF on output), which is essential for
+           ;; proper newline handling in the terminal.
+           ;; iutf8 is for UTF-8 input handling (not available on BSD).
+           (stty-iutf8 (if (eq system-type 'berkeley-unix) "" "iutf8"))
+           (shell-command (format "stty -nl sane %s erase ^? rows %d columns %d >/dev/null && exec %s"
+                                  stty-iutf8 height width shell)))
       (message "vtermrs: Creating terminal %dx%d" width height)
       (let ((term (vtermrs--new height width vtermrs-max-scrollback nil nil nil nil nil)))
         (setq vtermrs--term term)
         (let ((proc (make-process
                      :name "vtermrs"
                      :buffer buf
-                     :command (list shell)
+                     :command (list "/bin/sh" "-c" shell-command)
                      :filter #'vtermrs--filter
                      :sentinel #'vtermrs--sentinel
                      :connection-type 'pty)))

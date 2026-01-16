@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 pub mod ghostty;
 pub mod libvterm;
 pub mod termwiz;

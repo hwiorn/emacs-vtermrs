@@ -1,5 +1,7 @@
 use super::{Cell, CursorPos, DamageRegion, Modifiers, TermKey, VtBackend};
 use anyhow::Result;
+
+#[cfg(feature = "backend-termwiz")]
 use parking_lot::{Mutex, RwLock};
 
 #[cfg(feature = "backend-termwiz")]

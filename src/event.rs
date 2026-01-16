@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use std::fs::File;
 use std::io::Write;

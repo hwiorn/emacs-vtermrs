@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use anyhow::Result;
 use parking_lot::{Mutex, RwLock};
 use std::sync::Arc;

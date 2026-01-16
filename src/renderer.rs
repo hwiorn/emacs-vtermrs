@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use crate::backend::{CellAttrs, Color, CursorPos, DamageRegion, VtBackend};
 use emacs::{Env, IntoLisp, Result, Value};
 use similar::{ChangeTag, TextDiff};
@@ -20,7 +22,7 @@ pub struct PrerenderedFrame {
 
 /// Row hash for diff-based rendering
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct RowHash {
+pub(crate) struct RowHash {
     /// Simple hash of row content for quick comparison
     hash: u64,
     /// Actual content for verification
@@ -197,30 +199,19 @@ impl BatchRenderer {
         &mut self,
         env: &Env,
         backend: &dyn VtBackend,
-        damage: &DamageRegion,
+        _damage: &DamageRegion,
         height: i64,
         cols: u16,
     ) -> Result<()> {
-        let start_row = (damage.start_row as i64).min(height) as i32;
-        let end_row = (damage.end_row as i64).min(height) as i32;
+        env.call("erase-buffer", [])?;
+        env.call("remove-overlays", [])?;
 
-        if end_row <= start_row {
-            return Ok(());
+        for row in 0..height as i32 {
+            self.render_line(env, backend, row, cols)?;
+            if row < height as i32 - 1 {
+                env.call("insert", ["\n".into_lisp(env)?])?;
+            }
         }
-
-        if self.alt_screen && damage.is_full_redraw {
-            return self.refresh_screen_text_property(env, backend, height as i32, cols);
-        }
-
-        self.delete_overlays_in_region(env, start_row, end_row)?;
-
-        let linenr = self.row_to_linenr(start_row);
-        self.goto_line(env, linenr)?;
-
-        let lines_to_delete = (end_row - start_row) as i64;
-        self.delete_lines(env, lines_to_delete)?;
-
-        self.refresh_lines_with_newlines(env, backend, start_row, end_row, cols, lines_to_delete)?;
 
         Ok(())
     }
@@ -354,7 +345,7 @@ impl BatchRenderer {
         cols: u16,
         newline_count: i64,
     ) -> Result<()> {
-        let num_rows = end_row - start_row;
+        let _num_rows = end_row - start_row;
         for (i, row) in (start_row..end_row).enumerate() {
             self.render_line(env, backend, row, cols)?;
             if (i as i64) < newline_count {
@@ -661,7 +652,7 @@ impl BatchRenderer {
         }
     }
 
-    pub fn prerender_diff(
+    pub(crate) fn prerender_diff(
         &mut self,
         backend: &dyn VtBackend,
         damage: &DamageRegion,

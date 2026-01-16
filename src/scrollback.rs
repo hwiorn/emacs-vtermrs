@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use crate::backend::{Cell, CellAttrs, Color};
 
 #[cfg(feature = "backend-libvterm")]
@@ -65,6 +67,7 @@ impl ScrollbackLine {
     }
 
     #[cfg(feature = "backend-libvterm")]
+    #[allow(unused_imports)]
     pub fn to_vterm_cells(&self, cells: *mut VTermScreenCell, cols: usize) {
         use crate::backend::vterm_ffi::{VTermColor, VTermScreenCellAttrs};
 

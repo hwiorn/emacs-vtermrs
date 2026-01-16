@@ -520,6 +520,7 @@ fn redraw_char_diff<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a
 }
 
 #[repr(C)]
+#[allow(dead_code)]
 struct EmacsEnv28 {
     size: isize,
     private_members: *mut c_void,
