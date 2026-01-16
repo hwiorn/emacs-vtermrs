@@ -17,6 +17,10 @@
 
 ;;; Code:
 
+(when (and (featurep 'vterm-module)
+           (not (featurep 'vtermrs)))
+  (error "vtermrs-compat: C vterm-module already loaded. Cannot override with Rust backend"))
+
 (require 'vtermrs)
 
 ;;; Module Function Aliases (vterm--* -> vtermrs--*)
