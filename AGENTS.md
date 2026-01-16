@@ -623,18 +623,15 @@ emacs-vtermrs/
 | Backend | 상태 | 설명 | 사용 방법 |
 |---------|------|------|-----------|
 | **libvterm** | ✅ 완료 | C 라이브러리 FFI 래핑, 안정적이고 완전한 VT100/ANSI 지원 | `(setq vtermrs-backend 'libvterm)` (기본값) |
-| **ghostty** | ✅ 완료 | Zig 기반 VT 파서, 70x 최적화된 get_cell, 완전한 scrollback 지원 | `(setq vtermrs-backend 'ghostty)` |
+| **ghostty** | ✅ 완료 | Zig 기반 VT 파서, 직접 cell 접근 API로 최적화, 대용량 출력 4.3x 빠름 | `(setq vtermrs-backend 'ghostty)` |
 | **wezterm** | ✅ 완료 | `tattoy-wezterm-term` 기반, process_input 4x 빠름, 대용량 출력 1.6x 빠름 | `(setq vtermrs-backend 'wezterm)` |
 | **alacritty** | 🚧 Stub | API 변경으로 인한 호환성 문제. `Term`, `Grid`, `SizeInfo` 등의 API 재조사 필요 | 향후 구현 예정 |
 
 **Ghostty 빌드 방법:**
 ```bash
-# ghostty 라이브러리 빌드 (Zig 0.15.2 필요, mise로 자동 설치)
-./build_ghostty.sh
-
-# cargo build 시 환경변수 설정
-export GHOSTTY_LOCATION=$(pwd)/ghostty-lib/lib
-cargo build --features backend-ghostty
+# Zig 0.14.1 필요 (ghostty v1.2.3 호환)
+ZIG=~/.local/share/mise/installs/zig/0.14.1/bin/zig \
+  cargo build --release --features backend-ghostty
 ```
 
 **Backend 선택 메커니즘:**
@@ -648,14 +645,16 @@ cargo build --features backend-ghostty
 
 **현재 권장사항:**
 - **프로덕션 사용**: `libvterm` (안정적, 완전 구현)
-- **고성능 사용**: `wezterm` (process_input 4x, large_output 1.6x 빠름)
-- **성능 테스트**: `ghostty` (70x 최적화된 get_cell, scrollback 지원)
+- **대용량 로그/출력**: `ghostty` (115.6 MB/sec, 4.3x 빠름)
+- **빠른 VT 파싱**: `ghostty` (1.19M ops/sec, 4.6x 빠름)
+- **균형잡힌 성능**: `wezterm` (process_input 4x, large_output 1.6x 빠름)
 - **개발 중**: `alacritty` (stub 구현만 존재)
 
-**Ghostty 백엔드 참고사항:**
-- `libghostty-vt`는 저수준 파싱 API만 제공 (OSC, SGR, Key encoding)
-- 터미널 상태 관리 (screen grid, cursor, scrollback)는 C API로 노출되지 않음
-- 완전한 VT 백엔드로 사용하려면 추가 구현 필요
+**Ghostty 백엔드 최적화 (2026-01-16):**
+- 직접 cell 접근 API 추가: `get_cell_at()`, `dump_viewport_row_combined()`, `dump_viewport_rows_batch()`
+- row_cache 제거로 메모리 오버헤드 감소
+- 성능: process_input 1.19M ops/sec, large_output 115.6 MB/sec
+- 상세 내용: `GHOSTTY_OPTIMIZATION.md` 참조
 
 **Ghostty 라이브러리 구조:**
 | 라이브러리 | 기능 | macOS 빌드 | 비고 |
@@ -672,7 +671,7 @@ Linux에서는 빌드 가능하지만 macOS에서 실행할 수 없습니다.
 |------|------|------|
 | VtBackend trait | `src/backend/mod.rs` | 추상화된 VT 백엔드 인터페이스 |
 | LibvtermBackend | `src/backend/libvterm.rs` | libvterm FFI 래핑 (완전 구현) |
-| GhosttyBackend | `src/backend/ghostty.rs` | 완전 구현 (70x 최적화, scrollback 지원) |
+| GhosttyBackend | `src/backend/ghostty.rs` | 완전 구현 (직접 cell 접근 API, 4.3x 빠른 대용량 출력) |
 | WeztermBackend | `src/backend/wezterm.rs` | 완전 구현 (tattoy-wezterm-term 기반, 4x 빠른 process_input) |
 | AlacrittyBackend | `src/backend/alacritty.rs` | 스텁 구현 (API 호환성 문제) |
 | Ring buffer scrollback | `src/scrollback.rs` | O(1) push/pop 스크롤백 |
