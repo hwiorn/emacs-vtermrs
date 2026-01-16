@@ -110,7 +110,118 @@ fn bench_resize<B: VtBackend>(name: &str) {
     );
 }
 
+fn test_keyboard<B: VtBackend>(name: &str) {
+    use backend::{Modifiers, TermKey};
+
+    let mut backend = B::new(ROWS, COLS).expect("Failed to create backend");
+
+    println!("{}: Keyboard encoding test", name);
+
+    // Test backspace
+    backend.keyboard_key(TermKey::Backspace, Modifiers::empty());
+    let mut buf = [0u8; 64];
+    let n = backend.output_read(&mut buf);
+    println!(
+        "  Backspace -> {:?} (hex: {:02x?})",
+        String::from_utf8_lossy(&buf[..n]),
+        &buf[..n]
+    );
+
+    // Test arrow up
+    backend.keyboard_key(TermKey::Up, Modifiers::empty());
+    let n = backend.output_read(&mut buf);
+    println!(
+        "  Up -> {:?} (hex: {:02x?})",
+        String::from_utf8_lossy(&buf[..n]),
+        &buf[..n]
+    );
+
+    // Test arrow down
+    backend.keyboard_key(TermKey::Down, Modifiers::empty());
+    let n = backend.output_read(&mut buf);
+    println!(
+        "  Down -> {:?} (hex: {:02x?})",
+        String::from_utf8_lossy(&buf[..n]),
+        &buf[..n]
+    );
+
+    // Test arrow left
+    backend.keyboard_key(TermKey::Left, Modifiers::empty());
+    let n = backend.output_read(&mut buf);
+    println!(
+        "  Left -> {:?} (hex: {:02x?})",
+        String::from_utf8_lossy(&buf[..n]),
+        &buf[..n]
+    );
+
+    // Test arrow right
+    backend.keyboard_key(TermKey::Right, Modifiers::empty());
+    let n = backend.output_read(&mut buf);
+    println!(
+        "  Right -> {:?} (hex: {:02x?})",
+        String::from_utf8_lossy(&buf[..n]),
+        &buf[..n]
+    );
+
+    // Test Enter (as unichar \r)
+    backend.keyboard_unichar('\r', Modifiers::empty());
+    let n = backend.output_read(&mut buf);
+    println!(
+        "  Enter (\\r) -> {:?} (hex: {:02x?})",
+        String::from_utf8_lossy(&buf[..n]),
+        &buf[..n]
+    );
+
+    // Test 'a'
+    backend.keyboard_unichar('a', Modifiers::empty());
+    let n = backend.output_read(&mut buf);
+    println!(
+        "  'a' -> {:?} (hex: {:02x?})",
+        String::from_utf8_lossy(&buf[..n]),
+        &buf[..n]
+    );
+
+    // Test Ctrl+C
+    backend.keyboard_unichar('c', Modifiers::CTRL);
+    let n = backend.output_read(&mut buf);
+    println!(
+        "  Ctrl+C -> {:?} (hex: {:02x?})",
+        String::from_utf8_lossy(&buf[..n]),
+        &buf[..n]
+    );
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let run_keyboard_test = args.iter().any(|a| a == "--keyboard" || a == "-k");
+
+    if run_keyboard_test {
+        println!("=== Keyboard Encoding Test ===\n");
+
+        #[cfg(feature = "backend-libvterm")]
+        {
+            use backend::libvterm::LibvtermBackend;
+            test_keyboard::<LibvtermBackend>("libvterm");
+            println!();
+        }
+
+        #[cfg(feature = "backend-ghostty")]
+        {
+            use backend::ghostty::GhosttyBackend;
+            test_keyboard::<GhosttyBackend>("ghostty");
+            println!();
+        }
+
+        #[cfg(feature = "backend-wezterm")]
+        {
+            use backend::wezterm::WeztermBackend;
+            test_keyboard::<WeztermBackend>("wezterm");
+            println!();
+        }
+
+        return;
+    }
+
     println!("=== VT Backend Benchmarks ===\n");
 
     #[cfg(feature = "backend-libvterm")]

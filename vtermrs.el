@@ -358,15 +358,169 @@ ARGS is ignored (for compatibility)."
 ;;; Mode Definition
 ;;; ============================================================
 
+(defun vtermrs--translate-event-to-args (event &optional meta)
+  "Translate EVENT as list of args for `vtermrs-send-key'.
+Returns a list like: ((\"m\" shift meta ctrl))."
+  (let* ((modifiers (event-modifiers event))
+         (shift (memq 'shift modifiers))
+         (meta (or meta (memq 'meta modifiers)))
+         (ctrl (memq 'control modifiers))
+         (raw-key (event-basic-type event))
+         keys)
+    (when-let ((key (key-description (vector raw-key))))
+      (when (and (not (symbolp event)) shift (not meta) (not ctrl))
+        (setq key (upcase key)))
+      (setq keys (list (list key shift meta ctrl))))
+    keys))
+
+(defun vtermrs--self-insert ()
+  "Send invoking key to terminal."
+  (interactive)
+  (when vtermrs--term
+    (dolist (key (vtermrs--translate-event-to-args last-command-event))
+      (apply #'vtermrs-send-key key))))
+
+(defun vtermrs--self-insert-meta ()
+  "Send invoking key with meta to terminal."
+  (interactive)
+  (when vtermrs--term
+    (dolist (key (vtermrs--translate-event-to-args last-command-event :meta))
+      (apply #'vtermrs-send-key key))))
+
+(defun vtermrs--exclude-keys (map exceptions)
+  "Setup key bindings in MAP, excluding EXCEPTIONS."
+  ;; Bind function keys F1-F12
+  (dolist (n (number-sequence 1 12))
+    (let ((key (format "<f%d>" n)))
+      (unless (member key exceptions)
+        (define-key map (kbd key) #'vtermrs--self-insert))))
+  ;; Bind all printable characters and control sequences
+  (let ((esc-map (lookup-key map "\e")))
+    (unless esc-map (setq esc-map (make-keymap)))
+    (dotimes (i 128)
+      (let ((key (make-string 1 i)))
+        (unless (member (key-description key) exceptions)
+          (define-key map key #'vtermrs--self-insert))
+        ;; Avoid O and [ which are used in escape sequences
+        (unless (or (eq i ?O) (eq i 91))
+          (unless (member (key-description key "\e") exceptions)
+            (define-key esc-map key #'vtermrs--self-insert-meta)))))
+    (define-key map "\e" esc-map)))
+
+(defcustom vtermrs-keymap-exceptions
+  '("C-c" "C-x" "C-g" "C-h" "C-u" "M-x" "M-o" "C-y" "M-y")
+  "Exceptions for keymap bindings.
+These keys will not be sent to the terminal."
+  :type '(repeat string)
+  :group 'vtermrs)
+
 (defvar vtermrs-mode-map
   (let ((map (make-sparse-keymap)))
-    (define-key map [remap self-insert-command] #'vtermrs-self-insert)
-    (define-key map (kbd "RET") #'vtermrs-send-return)
-    (define-key map (kbd "C-c C-c") (lambda () (interactive) (vtermrs-send-key "C-c" nil nil t)))
-    (define-key map (kbd "C-c C-z") (lambda () (interactive) (vtermrs-send-key "C-z" nil nil t)))
-    (define-key map (kbd "C-c C-\\") (lambda () (interactive) (vtermrs-send-key "C-\\" nil nil t)))
+    (vtermrs--exclude-keys map vtermrs-keymap-exceptions)
+    ;; Special keys
+    (define-key map [tab]                       #'vtermrs-send-tab)
+    (define-key map (kbd "TAB")                 #'vtermrs-send-tab)
+    (define-key map [backtab]                   #'vtermrs--self-insert)
+    (define-key map [backspace]                 #'vtermrs-send-backspace)
+    (define-key map (kbd "DEL")                 #'vtermrs-send-backspace)
+    (define-key map [delete]                    #'vtermrs-send-delete)
+    (define-key map [M-backspace]               #'vtermrs-send-meta-backspace)
+    (define-key map (kbd "M-DEL")               #'vtermrs-send-meta-backspace)
+    (define-key map [C-backspace]               #'vtermrs-send-meta-backspace)
+    (define-key map [return]                    #'vtermrs-send-return)
+    (define-key map (kbd "RET")                 #'vtermrs-send-return)
+    ;; Arrow keys with modifiers
+    (define-key map [C-left]                    #'vtermrs--self-insert)
+    (define-key map [M-left]                    #'vtermrs--self-insert)
+    (define-key map [C-right]                   #'vtermrs--self-insert)
+    (define-key map [M-right]                   #'vtermrs--self-insert)
+    (define-key map [C-up]                      #'vtermrs--self-insert)
+    (define-key map [C-down]                    #'vtermrs--self-insert)
+    (define-key map [M-up]                      #'vtermrs--self-insert)
+    (define-key map [M-down]                    #'vtermrs--self-insert)
+    ;; Arrow keys
+    (define-key map [left]                      #'vtermrs--self-insert)
+    (define-key map [right]                     #'vtermrs--self-insert)
+    (define-key map [up]                        #'vtermrs--self-insert)
+    (define-key map [down]                      #'vtermrs--self-insert)
+    ;; Navigation keys
+    (define-key map [prior]                     #'vtermrs--self-insert)
+    (define-key map [S-prior]                   #'scroll-down-command)
+    (define-key map [next]                      #'vtermrs--self-insert)
+    (define-key map [S-next]                    #'scroll-up-command)
+    (define-key map [home]                      #'vtermrs--self-insert)
+    (define-key map [end]                       #'vtermrs--self-insert)
+    (define-key map [C-home]                    #'vtermrs--self-insert)
+    (define-key map [C-end]                     #'vtermrs--self-insert)
+    (define-key map [insert]                    #'vtermrs--self-insert)
+    (define-key map [escape]                    #'vtermrs--self-insert)
+    ;; Remap commands
+    (define-key map [remap self-insert-command] #'vtermrs--self-insert)
+    (define-key map [remap yank]                #'vtermrs-yank)
+    ;; Special control keys
+    (define-key map (kbd "C-]")                 #'vtermrs--self-insert)
+    (define-key map (kbd "M-<")                 #'vtermrs--self-insert)
+    (define-key map (kbd "M->")                 #'vtermrs--self-insert)
+    (define-key map (kbd "C-SPC")               #'vtermrs--self-insert)
+    (define-key map (kbd "S-SPC")               #'vtermrs-send-space)
+    (define-key map (kbd "C-_")                 #'vtermrs--self-insert)
+    (define-key map (kbd "M-.")                 #'vtermrs--self-insert)
+    (define-key map (kbd "M-,")                 #'vtermrs--self-insert)
+    (define-key map (kbd "C-\\")                #'vtermrs--self-insert)
+    ;; C-c prefix commands
+    (define-key map (kbd "C-c C-c")             #'vtermrs--self-insert)
+    (define-key map (kbd "C-c C-y")             #'vtermrs--self-insert)
+    (define-key map (kbd "C-c C-g")             #'vtermrs--self-insert)
+    (define-key map (kbd "C-c C-u")             #'vtermrs--self-insert)
+    (define-key map (kbd "C-c C-l")             #'vtermrs-clear-scrollback)
+    (define-key map (kbd "C-l")                 #'vtermrs-clear)
     map)
   "Keymap for vtermrs-mode.")
+
+(defun vtermrs-send-tab ()
+  "Send tab to the terminal."
+  (interactive)
+  (vtermrs-send-key "<tab>"))
+
+(defun vtermrs-send-backspace ()
+  "Send backspace to the terminal."
+  (interactive)
+  (vtermrs-send-key "<backspace>"))
+
+(defun vtermrs-send-delete ()
+  "Send delete to the terminal."
+  (interactive)
+  (vtermrs-send-key "<delete>"))
+
+(defun vtermrs-send-meta-backspace ()
+  "Send M-backspace to the terminal."
+  (interactive)
+  (vtermrs-send-key "<backspace>" nil t))
+
+(defun vtermrs-send-space ()
+  "Send space to the terminal."
+  (interactive)
+  (vtermrs-send-key " "))
+
+(defun vtermrs-clear-scrollback ()
+  "Clear scrollback buffer."
+  (interactive)
+  (vtermrs-send-key "<clear_scrollback>"))
+
+(defun vtermrs-clear ()
+  "Clear the terminal screen."
+  (interactive)
+  (vtermrs-send-key "l" nil nil t))
+
+(defun vtermrs-yank ()
+  "Yank text into the terminal."
+  (interactive)
+  (let ((text (current-kill 0)))
+    (when text
+      (vtermrs-send-key "<start_paste>")
+      (dolist (char (string-to-list text))
+        (vtermrs-send-key (char-to-string char)))
+      (vtermrs-send-key "<end_paste>"))))
 
 (define-derived-mode vtermrs-mode fundamental-mode "VTermRS"
   "Major mode for vtermrs terminal emulator."
