@@ -626,9 +626,11 @@ emacs-vtermrs/
 | LibvtermBackend | `src/backend/libvterm.rs` | libvterm FFI 래핑 |
 | Ring buffer scrollback | `src/scrollback.rs` | O(1) push/pop 스크롤백 |
 | Event channel | `src/event.rs` | crossbeam 기반 비동기 이벤트 |
-| Batch renderer | `src/renderer.rs` | Rayon 병렬 렌더링 (snapshot 기반) |
-| Emacs interface | `src/lib.rs` | vterm--new, vterm--update 등 |
-| ERT 테스트 | `test/vterm-test.el` | 18개 테스트 케이스 |
+| Batch renderer | `src/renderer.rs` | 다양한 렌더링 전략 (normal, row-diff, char-diff) |
+| Emacs interface | `src/lib.rs` | vtermrs--new, vtermrs--update 등 |
+| vtermrs.el | `vtermrs.el` | 독립 실행 가능한 Emacs 패키지 |
+| vtermrs-compat.el | `vtermrs-compat.el` | vterm.el 호환 레이어 |
+| ERT 테스트 | `test/vterm-test.el` | 105개 테스트 케이스 |
 
 ### 8.3 libvterm 콜백 구현 상태
 
@@ -688,26 +690,44 @@ let snapshot = backend.snapshot_screen();  // 단일 스레드에서 수집
 
 이 수정이 없으면 shell 출력이 VT 파서에 전달되어도 Emacs 버퍼가 업데이트되지 않습니다.
 
-### 8.7 알려진 이슈
+### 8.7 PTY 초기화 (중요)
+
+vtermrs.el에서 shell을 시작할 때 반드시 `stty sane` 설정이 필요합니다:
+
+```elisp
+;; 올바른 방식 (vtermrs.el)
+(make-process
+ :command (list "/bin/sh" "-c"
+                (format "stty -nl sane %s erase ^? rows %d columns %d >/dev/null && exec %s"
+                        (if (eq system-type 'berkeley-unix) "" "iutf8")
+                        height width shell))
+ :connection-type 'pty
+ ...)
+```
+
+**왜 필요한가?**
+- `stty sane`은 `onlcr` (Output NL-CR) 옵션을 활성화
+- 이 옵션이 없으면 `\n` (LF)이 `\r\n` (CR-LF)으로 변환되지 않음
+- 터미널에서 `\n`은 커서를 아래로만 이동시키고, column 0으로 리셋하지 않음
+- 결과적으로 출력이 계단식으로 표시되는 버그 발생
+
+### 8.8 알려진 이슈
 
 1. ~~**Shell이 시작되지 않는 문제**~~: 해결됨. `vterm-send-key`에서 키보드 출력을 process에 전송하고, `vterm--filter`에서 `vterm--invalidate` 호출.
 
-2. **Emacs 27 지원**: `open_channel`은 Emacs 28+ 전용. timer polling fallback 필요.
+2. ~~**터미널 출력이 계단식으로 표시되는 문제**~~: 해결됨. `stty sane` 설정 추가로 `onlcr` 활성화.
 
-3. **Windows 지원**: 현재 Unix 전용. `open_channel` 대체 메커니즘 필요.
+3. **Emacs 27 지원**: `open_channel`은 Emacs 28+ 전용. timer polling fallback 필요.
 
-4. **키 반복 시 입력 지연 (청크 업데이트)**: 키를 길게 누르고 있을 때 문자가 하나씩 나오지 않고 청크 단위로 업데이트되는 현상.
+4. **Windows 지원**: 현재 Unix 전용. `open_channel` 대체 메커니즘 필요.
+
+5. **키 반복 시 입력 지연 (청크 업데이트)**: 키를 길게 누르고 있을 때 문자가 하나씩 나오지 않고 청크 단위로 업데이트되는 현상.
    - **원인**: Emacs 이벤트 루프에서 키 이벤트가 process filter보다 우선순위가 높음
    - **현재 상태**: `accept-process-output`으로 키 입력 후 즉시 shell 응답을 처리하도록 개선했으나, `redisplay`가 키 반복 중에는 실행되지 않음
-   - **시도한 방법들**:
-     - `redisplay t` 호출 → 키 반복 중에는 무시됨
-     - `sit-for 0` 호출 → 효과 없음
-     - 키 입력 throttle → 효과 없음
-     - 렌더링 throttle → 효과 없음
    - **근본 원인**: Emacs의 `redisplay`는 pending input이 있으면 화면 갱신을 건너뜀
    - **향후 조사 필요**: 원본 C vterm의 동작 방식 분석
 
-### 8.8 테스트 실행 방법
+### 8.9 테스트 실행 방법
 
 ```bash
 # Rust 단위 테스트
