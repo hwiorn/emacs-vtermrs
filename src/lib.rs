@@ -114,12 +114,13 @@ fn init(env: &Env) -> Result<()> {
         };
 
         if is_invalidated {
-            let invalidate_sym =
-                unsafe { intern(env, b"vterm--invalidate\0".as_ptr() as *const i8) };
-            unsafe { funcall(env, invalidate_sym, 0, std::ptr::null_mut()) };
+            let redraw_sym = unsafe { intern(env, b"vterm--redraw-force\0".as_ptr() as *const i8) };
+            let mut redraw_args = [args_slice[0]];
+            unsafe { funcall(env, redraw_sym, 1, redraw_args.as_mut_ptr()) };
         }
 
-        unsafe { make_integer(env, 0) }
+        let ret = if is_invalidated { 1 } else { 0 };
+        unsafe { make_integer(env, ret) }
     }
 
     let func = unsafe {
@@ -238,12 +239,7 @@ fn write_input<'a>(env: &'a Env, term_handle: Value<'a>, input: String) -> Resul
     0i64.into_lisp(env)
 }
 
-#[defun]
-fn redraw<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
-    let ptr = term_handle.get_user_ptr()?;
-    let handle = unsafe { &*(ptr as *mut TermHandle) };
-    let term = handle.read();
-
+fn do_redraw<'a>(env: &'a Env, term: &Term, force_redraw: bool) -> Result<Value<'a>> {
     let events = term.drain_events();
     let mut sb_count = 0i64;
     let mut alt_screen_change: Option<bool> = None;
@@ -258,8 +254,9 @@ fn redraw<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
 
     let mut backend = term.backend.write();
     let height = backend.get_rows() as i64;
+    let needs_render = backend.is_invalidated() || force_redraw;
 
-    if backend.is_invalidated() {
+    if needs_render {
         let mut damage = backend.get_damage();
         let mut renderer = term.renderer.lock();
 
@@ -275,12 +272,34 @@ fn redraw<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
             renderer.add_scrollback_pending(sb_count);
         }
 
+        if force_redraw && !backend.is_invalidated() {
+            damage.start_row = 0;
+            damage.end_row = height as u16;
+            damage.is_full_redraw = true;
+        }
+
         renderer.render_and_flush(env, &*backend, &damage)?;
         backend.clear_damage();
         backend.clear_invalidated();
     }
 
     env.intern("nil")
+}
+
+#[defun]
+fn redraw<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
+    let ptr = term_handle.get_user_ptr()?;
+    let handle = unsafe { &*(ptr as *mut TermHandle) };
+    let term = handle.read();
+    do_redraw(env, &term, false)
+}
+
+#[defun]
+fn redraw_force<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
+    let ptr = term_handle.get_user_ptr()?;
+    let handle = unsafe { &*(ptr as *mut TermHandle) };
+    let term = handle.read();
+    do_redraw(env, &term, true)
 }
 
 #[defun]

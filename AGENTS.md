@@ -696,6 +696,17 @@ let snapshot = backend.snapshot_screen();  // 단일 스레드에서 수집
 
 3. **Windows 지원**: 현재 Unix 전용. `open_channel` 대체 메커니즘 필요.
 
+4. **키 반복 시 입력 지연 (청크 업데이트)**: 키를 길게 누르고 있을 때 문자가 하나씩 나오지 않고 청크 단위로 업데이트되는 현상.
+   - **원인**: Emacs 이벤트 루프에서 키 이벤트가 process filter보다 우선순위가 높음
+   - **현재 상태**: `accept-process-output`으로 키 입력 후 즉시 shell 응답을 처리하도록 개선했으나, `redisplay`가 키 반복 중에는 실행되지 않음
+   - **시도한 방법들**:
+     - `redisplay t` 호출 → 키 반복 중에는 무시됨
+     - `sit-for 0` 호출 → 효과 없음
+     - 키 입력 throttle → 효과 없음
+     - 렌더링 throttle → 효과 없음
+   - **근본 원인**: Emacs의 `redisplay`는 pending input이 있으면 화면 갱신을 건너뜀
+   - **향후 조사 필요**: 원본 C vterm의 동작 방식 분석
+
 ### 8.8 테스트 실행 방법
 
 ```bash
