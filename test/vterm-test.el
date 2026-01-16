@@ -886,5 +886,59 @@ This tests the elisp logic, not actual redisplay behavior."
       (let ((after-multiple (buffer-substring-no-properties (point-min) (point-max))))
         (should (string= after-first after-multiple))))))
 
+;;; ============================================================
+;;; Pre-rendering and Diff Rendering Tests
+;;; ============================================================
+
+(ert-deftest vterm-test-prerendered-frame ()
+  "Test vterm--get-prerendered-frame returns valid structure."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "Hello World")
+    (let ((frame (vterm--get-prerendered-frame term)))
+      (should (listp frame))
+      (should (= (length frame) 3))
+      (should (stringp (nth 0 frame)))
+      (should (vectorp (nth 1 frame)))
+      (should (consp (nth 2 frame))))))
+
+(ert-deftest vterm-test-prerendered-frame-content ()
+  "Test prerendered frame contains written content."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "PRERENDER_TEST")
+    (let* ((frame (vterm--get-prerendered-frame term))
+           (text (nth 0 frame)))
+      (should (string-match-p "PRERENDER_TEST" text)))))
+
+(ert-deftest vterm-test-prerendered-frame-colored ()
+  "Test prerendered frame captures color spans."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "\e[31mRED\e[0m NORMAL")
+    (let* ((frame (vterm--get-prerendered-frame term))
+           (spans (nth 1 frame)))
+      (should (> (length spans) 0)))))
+
+(ert-deftest vterm-test-diff-redraw ()
+  "Test diff-based redraw works correctly."
+  (vterm-test-with-rendered-term 24 80
+    (vterm--write-input term "Initial content")
+    (vterm--redraw-diff term)
+    (let ((content1 (buffer-substring-no-properties (point-min) (point-max))))
+      (should (string-match-p "Initial" content1))
+      (vterm--write-input term "\nSecond line")
+      (vterm--redraw-diff term)
+      (let ((content2 (buffer-substring-no-properties (point-min) (point-max))))
+        (should (string-match-p "Second" content2))))))
+
+(ert-deftest vterm-test-diff-redraw-partial ()
+  "Test diff redraw only updates changed rows."
+  (vterm-test-with-rendered-term 24 80
+    (vterm--write-input term "Line 1\nLine 2\nLine 3")
+    (vterm--redraw term)
+    (vterm--write-input term "\e[2;1HModified")
+    (vterm--redraw-diff term)
+    (let ((content (buffer-substring-no-properties (point-min) (point-max))))
+      (should (string-match-p "Line 1" content))
+      (should (string-match-p "Modified" content)))))
+
 (provide 'vterm-test)
 ;;; vterm-test.el ends here

@@ -73,14 +73,19 @@
 **난이도**: 낮음
 **효과**: 높음 (ratatui 같은 고속 TUI에서 CPU 사용량 대폭 감소)
 
-### Phase 2: Damage-based Diff Rendering
-**목표**: 변경된 셀만 업데이트
+### ✅ Phase 2: Damage-based Diff Rendering
+**목표**: 변경된 행만 업데이트
 
-**상태**: 연기
-**이유**: 벤치마크 결과 full screen overlay가 116fps로 충분히 빠름. 
-        현재 구조에서 셀 단위 diff는 복잡도 대비 효과가 낮음.
-**난이도**: 높음
-**효과**: 낮음 (현재 성능으로 충분)
+**구현 완료**: `src/renderer.rs`
+- `RowHash`: 행 내용의 해시값 + 실제 내용 + face spans 저장
+- `prerender_diff()`: 이전 프레임과 비교하여 변경된 행만 반환
+- `render_diff_and_flush()`: 변경된 행만 Emacs 버퍼에 적용
+
+**API**: `vterm--redraw-diff`
+
+**상태**: ✅ 완료
+**난이도**: 중간
+**효과**: 중간 (부분 업데이트 시 성능 향상)
 
 ### ✅ Phase 3: Alt Screen Fast Path (Text-Property)
 **목표**: Alt screen에서 text-property 기반 배치 렌더링
@@ -98,18 +103,23 @@
 **난이도**: 중간
 **효과**: 높음 (ratatui, htop 등에서 체감 성능 향상)
 
-### Phase 4: Pre-rendering in Rust
+### ✅ Phase 4: Pre-rendering in Rust
 **목표**: Rust에서 frame 데이터 준비, Elisp에서 적용만
 
-```rust
-#[defun]
-fn get_prerendered_frame(env: &Env, term: Value) -> Result<Value> {
-    // Returns: (text . spans-vector)
-    // spans-vector: [[start end fg bg attrs] ...]
-}
+**구현 완료**: `src/renderer.rs` + `src/lib.rs`
+- `PrerenderedFrame`: 텍스트 + face spans + 커서 위치
+- `prerender_frame()`: 전체 프레임을 Rust에서 준비
+- `vterm--get-prerendered-frame`: Elisp에서 호출 가능한 API
+
+**반환 형식** (Elisp):
+```elisp
+(text spans-vector cursor-cons)
+;; text: "Hello World\nLine 2"
+;; spans: [[0 5 ":foreground \"#FF0000\""] [6 11 ":weight bold"]]
+;; cursor: (0 . 5)
 ```
 
-**상태**: 미구현
+**상태**: ✅ 완료
 **난이도**: 높음
 **효과**: 중간 (FFI 호출 횟수 감소)
 

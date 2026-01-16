@@ -1,5 +1,32 @@
-use crate::backend::{CellAttrs, Color, CursorPos, DamageRegion, VtBackend};
+use crate::backend::{Cell, CellAttrs, Color, CursorPos, DamageRegion, VtBackend};
 use emacs::{Env, IntoLisp, Result, Value};
+
+/// Pre-rendered frame data for efficient Elisp application
+#[derive(Debug, Clone)]
+pub struct PrerenderedFrame {
+    /// Full text content of the frame
+    pub text: String,
+    /// Face spans: (start_byte, end_byte, face_spec)
+    /// face_spec is a string like ":foreground \"#FF0000\" :weight bold"
+    pub spans: Vec<(usize, usize, String)>,
+    /// Cursor position (row, col)
+    pub cursor: (u16, u16),
+    /// Number of rows
+    pub rows: u16,
+    /// Number of columns
+    pub cols: u16,
+}
+
+/// Row hash for diff-based rendering
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RowHash {
+    /// Simple hash of row content for quick comparison
+    hash: u64,
+    /// Actual content for verification
+    content: String,
+    /// Face spans for this row
+    spans: Vec<(usize, usize, String)>,
+}
 
 pub struct BatchRenderer {
     last_cursor: CursorPos,
@@ -9,6 +36,8 @@ pub struct BatchRenderer {
     initialized: bool,
     alt_screen: bool,
     saved_sb_current: i64,
+    /// Cache of previous frame's row hashes for diff rendering
+    prev_rows: Vec<Option<RowHash>>,
 }
 
 impl BatchRenderer {
@@ -21,6 +50,7 @@ impl BatchRenderer {
             initialized: false,
             alt_screen: false,
             saved_sb_current: 0,
+            prev_rows: Vec::new(),
         }
     }
 
@@ -449,5 +479,285 @@ impl BatchRenderer {
                 Ok(Some(color_str.into_lisp(env)?))
             }
         }
+    }
+
+    fn color_to_string(&self, color: &Color) -> Option<String> {
+        match color {
+            Color::Default => None,
+            Color::Indexed(idx) => Some(format!("idx:{}", idx)),
+            Color::Rgb(r, g, b) => Some(format!("#{:02X}{:02X}{:02X}", r, g, b)),
+        }
+    }
+
+    fn build_face_string(&self, fg: &Color, bg: &Color, attrs: &CellAttrs) -> String {
+        let mut parts = Vec::new();
+
+        if let Some(fg_str) = self.color_to_string(fg) {
+            parts.push(format!(":foreground \"{}\"", fg_str));
+        }
+        if let Some(bg_str) = self.color_to_string(bg) {
+            parts.push(format!(":background \"{}\"", bg_str));
+        }
+        if attrs.contains(CellAttrs::BOLD) {
+            parts.push(":weight bold".to_string());
+        }
+        if attrs.contains(CellAttrs::ITALIC) {
+            parts.push(":slant italic".to_string());
+        }
+        if attrs.contains(CellAttrs::UNDERLINE) {
+            parts.push(":underline t".to_string());
+        }
+        if attrs.contains(CellAttrs::STRIKE) {
+            parts.push(":strike-through t".to_string());
+        }
+        if attrs.contains(CellAttrs::REVERSE) {
+            parts.push(":inverse-video t".to_string());
+        }
+
+        parts.join(" ")
+    }
+
+    fn simple_hash(s: &str) -> u64 {
+        let mut hash: u64 = 5381;
+        for byte in s.bytes() {
+            hash = hash.wrapping_mul(33).wrapping_add(byte as u64);
+        }
+        hash
+    }
+
+    fn render_row_to_hash(&self, backend: &dyn VtBackend, row: i32, cols: u16) -> RowHash {
+        let mut content = String::with_capacity(cols as usize);
+        let mut spans: Vec<(usize, usize, String)> = Vec::new();
+
+        let mut col = 0u16;
+        let mut span_start = 0usize;
+        let mut last_fg = Color::Default;
+        let mut last_bg = Color::Default;
+        let mut last_attrs = CellAttrs::empty();
+        let mut first_cell = true;
+
+        while col < cols {
+            let cell = backend.get_cell(row, col);
+
+            if !first_cell && (cell.fg != last_fg || cell.bg != last_bg || cell.attrs != last_attrs)
+            {
+                let face_str = self.build_face_string(&last_fg, &last_bg, &last_attrs);
+                if !face_str.is_empty() && content.len() > span_start {
+                    spans.push((span_start, content.len(), face_str));
+                }
+                span_start = content.len();
+            }
+
+            last_fg = cell.fg.clone();
+            last_bg = cell.bg.clone();
+            last_attrs = cell.attrs;
+            first_cell = false;
+
+            let ch = if cell.char == '\0' { ' ' } else { cell.char };
+            content.push(ch);
+
+            col += cell.width.max(1) as u16;
+        }
+
+        let face_str = self.build_face_string(&last_fg, &last_bg, &last_attrs);
+        if !face_str.is_empty() && content.len() > span_start {
+            spans.push((span_start, content.len(), face_str));
+        }
+
+        let content_trimmed = content.trim_end().to_string();
+        let hash = Self::simple_hash(&content_trimmed);
+
+        RowHash {
+            hash,
+            content: content_trimmed,
+            spans,
+        }
+    }
+
+    pub fn prerender_frame(&self, backend: &dyn VtBackend) -> PrerenderedFrame {
+        let rows = backend.get_rows();
+        let cols = backend.get_cols();
+        let cursor = backend.get_cursor();
+
+        let mut text = String::with_capacity((rows as usize) * (cols as usize + 1));
+        let mut spans: Vec<(usize, usize, String)> = Vec::new();
+
+        let mut pos = 0usize;
+        for row in 0..rows as i32 {
+            let row_hash = self.render_row_to_hash(backend, row, cols);
+
+            for (start, end, face_str) in &row_hash.spans {
+                spans.push((pos + start, pos + end, face_str.clone()));
+            }
+
+            text.push_str(&row_hash.content);
+            pos += row_hash.content.len();
+
+            if row < rows as i32 - 1 {
+                text.push('\n');
+                pos += 1;
+            }
+        }
+
+        PrerenderedFrame {
+            text,
+            spans,
+            cursor: (cursor.row, cursor.col),
+            rows,
+            cols,
+        }
+    }
+
+    pub fn prerender_diff(
+        &mut self,
+        backend: &dyn VtBackend,
+        damage: &DamageRegion,
+    ) -> Vec<(i32, RowHash)> {
+        let rows = backend.get_rows();
+        let cols = backend.get_cols();
+        let start_row = damage.start_row.min(rows) as i32;
+        let end_row = damage.end_row.min(rows) as i32;
+
+        if self.prev_rows.len() != rows as usize {
+            self.prev_rows.resize(rows as usize, None);
+        }
+
+        let mut changed_rows = Vec::new();
+
+        for row in start_row..end_row {
+            let new_hash = self.render_row_to_hash(backend, row, cols);
+
+            let needs_update = match &self.prev_rows[row as usize] {
+                Some(prev) => prev.hash != new_hash.hash || prev.content != new_hash.content,
+                None => true,
+            };
+
+            if needs_update {
+                changed_rows.push((row, new_hash.clone()));
+                self.prev_rows[row as usize] = Some(new_hash);
+            }
+        }
+
+        changed_rows
+    }
+
+    pub fn render_diff_and_flush(
+        &mut self,
+        env: &Env,
+        backend: &dyn VtBackend,
+        damage: &DamageRegion,
+    ) -> Result<()> {
+        let height = backend.get_rows() as i64;
+        let cursor = backend.get_cursor();
+
+        let changed_rows = self.prerender_diff(backend, damage);
+
+        if changed_rows.is_empty() {
+            self.adjust_cursor(env, cursor)?;
+            return Ok(());
+        }
+
+        for (row, row_hash) in &changed_rows {
+            let linenr = self.row_to_linenr(*row);
+            self.goto_line(env, linenr)?;
+
+            let line_start: i64 = env.call("point", [])?.into_rust()?;
+            let line_end = env.call("line-end-position", [])?;
+            env.call("remove-overlays", [line_start.into_lisp(env)?, line_end])?;
+            env.call("delete-region", [line_start.into_lisp(env)?, line_end])?;
+
+            env.call("insert", [row_hash.content.as_str().into_lisp(env)?])?;
+
+            for (start, end, face_str) in &row_hash.spans {
+                if !face_str.is_empty() {
+                    let span_start = line_start + *start as i64;
+                    let span_end = line_start + *end as i64;
+                    let face = self.parse_face_string(env, face_str)?;
+                    if face.is_not_nil() {
+                        let overlay = env.call(
+                            "make-overlay",
+                            [span_start.into_lisp(env)?, span_end.into_lisp(env)?],
+                        )?;
+                        env.call("overlay-put", [overlay, env.intern("face")?, face])?;
+                    }
+                }
+            }
+        }
+
+        self.adjust_cursor(env, cursor)?;
+        self.last_cursor = cursor;
+
+        Ok(())
+    }
+
+    fn parse_face_string<'a>(&self, env: &'a Env, face_str: &str) -> Result<Value<'a>> {
+        let mut props: Vec<Value> = Vec::new();
+
+        let parts: Vec<&str> = face_str.split_whitespace().collect();
+        let mut i = 0;
+        while i < parts.len() {
+            match parts[i] {
+                ":foreground" | ":background" => {
+                    if i + 1 < parts.len() {
+                        let key = env.intern(parts[i])?;
+                        let val_str = parts[i + 1].trim_matches('"');
+                        if val_str.starts_with("idx:") {
+                            let idx: i64 = val_str[4..].parse().unwrap_or(0);
+                            let args = env.call("list", &[])?;
+                            let color =
+                                env.call("vterm--get-color", [idx.into_lisp(env)?, args])?;
+                            if color.is_not_nil() {
+                                props.push(key);
+                                props.push(color);
+                            }
+                        } else {
+                            props.push(key);
+                            props.push(val_str.into_lisp(env)?);
+                        }
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                ":weight" => {
+                    if i + 1 < parts.len() {
+                        props.push(env.intern(":weight")?);
+                        props.push(env.intern(parts[i + 1])?);
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                ":slant" => {
+                    if i + 1 < parts.len() {
+                        props.push(env.intern(":slant")?);
+                        props.push(env.intern(parts[i + 1])?);
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                ":underline" | ":strike-through" | ":inverse-video" => {
+                    if i + 1 < parts.len() && parts[i + 1] == "t" {
+                        props.push(env.intern(parts[i])?);
+                        props.push(env.intern("t")?);
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+
+        if props.is_empty() {
+            return env.intern("nil");
+        }
+
+        env.call("list", &props)
+    }
+
+    pub fn clear_row_cache(&mut self) {
+        self.prev_rows.clear();
     }
 }

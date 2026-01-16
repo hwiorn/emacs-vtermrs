@@ -722,7 +722,108 @@ emacs -Q --batch -L . -L test -l ert -l vterm-test.el -f ert-run-tests-batch-and
 
 ---
 
-## 9. 참고 자료
+## 9. 렌더링 최적화 전략
+
+TUI 앱(ratatui, htop 등)의 빠른 렌더링을 위한 4가지 최적화 전략:
+
+### 9.1 Phase 1: Frame Coalescing ✅
+
+**목표**: 빠른 연속 업데이트를 하나로 병합하여 불필요한 redraw 방지
+
+**구현**: `vterm-ext.el`
+- `vterm-ext-frame-rate`: 최대 프레임 레이트 (기본 144fps)
+- `vterm-ext--schedule-render`: 타이머 기반 렌더 스케줄링
+
+**효과**:
+```
+Without coalescing:  1000 updates/sec → 1000 renders → CPU 100%
+With coalescing:     1000 updates/sec →  144 renders → CPU ~14%
+```
+
+### 9.2 Phase 2: Diff-based Rendering ✅
+
+**목표**: 변경된 행만 업데이트하여 렌더링 비용 절감
+
+**구현**: `src/renderer.rs`
+- `RowHash`: 행 내용의 해시값 + 실제 내용 + face spans 저장
+- `prerender_diff()`: 이전 프레임과 비교하여 변경된 행만 반환
+- `render_diff_and_flush()`: 변경된 행만 Emacs 버퍼에 적용
+
+**알고리즘**:
+```rust
+for row in damage_region {
+    let new_hash = render_row_to_hash(backend, row);
+    if prev_rows[row] != new_hash {
+        changed_rows.push((row, new_hash));
+        prev_rows[row] = new_hash;
+    }
+}
+```
+
+**API**: `vterm--redraw-diff`
+
+### 9.3 Phase 3: Alt Screen Fast Path ✅
+
+**목표**: Alt screen에서 text-property 기반 배치 렌더링
+
+**구현**: `src/renderer.rs`의 `refresh_screen_text_property()`
+- Alt screen + full redraw 시 자동으로 text-property 방식 사용
+- 전체 화면을 한 번에 문자열로 생성 후 insert
+- span 단위로 face 속성 적용
+
+**전략**:
+| 화면 모드 | 렌더링 방식 | 이유 |
+|-----------|-------------|------|
+| Normal screen | Overlay | scrollback과 호환 |
+| Alt screen | Text-property | 매 프레임 전체 교체 |
+
+### 9.4 Phase 4: Pre-rendering in Rust ✅
+
+**목표**: Rust에서 frame 데이터 준비, Elisp에서 적용만
+
+**구현**: `src/renderer.rs` + `src/lib.rs`
+- `PrerenderedFrame`: 텍스트 + face spans + 커서 위치
+- `prerender_frame()`: 전체 프레임을 Rust에서 준비
+- `vterm--get-prerendered-frame`: Elisp에서 호출 가능한 API
+
+**데이터 구조**:
+```rust
+pub struct PrerenderedFrame {
+    pub text: String,                           // 전체 텍스트
+    pub spans: Vec<(usize, usize, String)>,     // (start, end, face_spec)
+    pub cursor: (u16, u16),                     // (row, col)
+}
+```
+
+**반환 형식** (Elisp):
+```elisp
+(text spans-vector cursor-cons)
+;; text: "Hello World\nLine 2"
+;; spans: [[0 5 ":foreground \"#FF0000\""] [6 11 ":weight bold"]]
+;; cursor: (0 . 5)
+```
+
+### 9.5 벤치마크 결과
+
+| 시나리오 | Overlay | Text-Property | Diff |
+|---------|---------|---------------|------|
+| Full screen 24x80 | 116 fps | 55 fps | - |
+| Partial update | 299K ops/s | 1.19M ops/s | - |
+| Progress bar | 17.8K ops/s | 291K ops/s | - |
+| Alt screen (ratatui) | - | 2,361 fps | - |
+
+### 9.6 사용 권장
+
+| 사용 사례 | 권장 방식 | API |
+|----------|----------|-----|
+| 일반 터미널 | Overlay + Frame Coalescing | `vterm--redraw` |
+| TUI 앱 (htop, ratatui) | Text-property (자동) | `vterm--redraw` |
+| 부분 업데이트 최적화 | Diff rendering | `vterm--redraw-diff` |
+| 커스텀 렌더링 | Pre-rendering | `vterm--get-prerendered-frame` |
+
+---
+
+## 10. 참고 자료
 
 - [emacs-module-rs](https://github.com/ubolonton/emacs-module-rs)
 - [libvterm-rs](https://github.com/ajh/libvterm-rs)
