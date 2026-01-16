@@ -18,36 +18,38 @@ if [ ! -f "$ARTIFACT" ]; then
 	exit 1
 fi
 
-# 3. Create symlink in target/debug for Emacs to find as vterm-module.so
-pushd "$PROJECT_ROOT/target/debug" >/dev/null
+# 3. Create symlink for vtermrs-module.so
+ln -sf "$ARTIFACT" "$PROJECT_ROOT/vtermrs-module.so"
 
-ln -sf "libemacs_vtermrs.$EXT" vterm-module.so
-
-# 4. Run Test (load vterm.el from project root)
-echo "Testing vterm loading in Emacs..."
-emacs -Q -L "$PROJECT_ROOT" -L . --batch \
+# 4. Run Test - vtermrs standalone
+echo "Testing vtermrs loading in Emacs..."
+emacs -Q -L "$PROJECT_ROOT" --batch \
 	--eval "(condition-case err \
                 (progn \
-                  (require 'vterm) \
-                  (message \"[SUCCESS] vterm loaded.\") \
-                  (if (fboundp 'vterm--new) \
-                      (message \"[SUCCESS] vterm--new is bound.\") \
-                    (error \"vterm--new is NOT bound\"))) \
+                  (require 'vtermrs) \
+                  (message \"[SUCCESS] vtermrs loaded.\") \
+                  (if (fboundp 'vtermrs--new) \
+                      (message \"[SUCCESS] vtermrs--new is bound.\") \
+                    (error \"vtermrs--new is NOT bound\"))) \
               (error (message \"[FAILURE] %s\" err) (kill-emacs 1)))"
 
-# 5. Test vterm--update function binding
+# 5. Test vtermrs-compat (vterm compatibility layer)
 echo ""
-echo "Testing vterm--update function binding..."
-emacs -Q -L "$PROJECT_ROOT" -L . --batch \
+echo "Testing vtermrs-compat (vterm compatibility)..."
+emacs -Q -L "$PROJECT_ROOT" --batch \
 	--eval "(condition-case err
                 (progn
-                  (require 'vterm)
-                  (if (fboundp 'vterm--update)
-                      (message \"[SUCCESS] vterm--update is bound\")
-                    (error \"vterm--update is NOT bound\"))
+                  (require 'vtermrs-compat)
+                  (message \"[SUCCESS] vtermrs-compat loaded\")
+                  (if (featurep 'vterm-module)
+                      (message \"[SUCCESS] vterm-module feature provided\")
+                    (error \"vterm-module feature NOT provided\"))
                   (if (fboundp 'vterm--new)
                       (message \"[SUCCESS] vterm--new is bound\")
                     (error \"vterm--new is NOT bound\"))
+                  (if (fboundp 'vterm--update)
+                      (message \"[SUCCESS] vterm--update is bound\")
+                    (error \"vterm--update is NOT bound\"))
                   (if (fboundp 'vterm--redraw)
                       (message \"[SUCCESS] vterm--redraw is bound\")
                     (error \"vterm--redraw is NOT bound\"))
@@ -57,15 +59,30 @@ emacs -Q -L "$PROJECT_ROOT" -L . --batch \
                   (if (fboundp 'vterm--set-size)
                       (message \"[SUCCESS] vterm--set-size is bound\")
                     (error \"vterm--set-size is NOT bound\"))
-                  (message \"[SUCCESS] All function bindings verified!\"))
+                  (message \"[SUCCESS] All vterm compatibility bindings verified!\"))
               (error (message \"[FAILURE] %s\" err) (kill-emacs 1)))"
 
-popd >/dev/null
+# 6. Test vterm.el loads with vtermrs-compat
+echo ""
+echo "Testing vterm.el with vtermrs backend..."
+emacs -Q -L "$PROJECT_ROOT" --batch \
+	--eval "(condition-case err
+                (progn
+                  ;; Load compat first to provide vterm-module feature
+                  (require 'vtermrs-compat)
+                  ;; Now load vterm.el - it should use vtermrs backend
+                  (require 'vterm)
+                  (message \"[SUCCESS] vterm.el loaded with vtermrs backend\")
+                  (if (fboundp 'vterm)
+                      (message \"[SUCCESS] vterm command available\")
+                    (error \"vterm command NOT available\")))
+              (error (message \"[FAILURE] %s\" err) (kill-emacs 1)))"
 
-# 6. Run ERT tests
+# 7. Run ERT tests with vtermrs-compat
 echo ""
 echo "Running ERT tests..."
 emacs -Q -L "$PROJECT_ROOT" -L "$PROJECT_ROOT/test" --batch \
+	-l vtermrs-compat \
 	-l ert \
 	-l vterm-test.el \
 	-f ert-run-tests-batch-and-exit
