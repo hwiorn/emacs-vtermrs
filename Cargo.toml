@@ -51,7 +51,7 @@ ghostty_vt = { path = "crates/ghostty_vt", optional = true }
 default = ["backend-libvterm"]
 backend-libvterm = []
 backend-ghostty = ["dep:ghostty_vt"]
-backend-termwiz = ["dep:termwiz", "dep:vtparse"]
+backend-wezterm = []
 backend-alacritty = ["dep:alacritty_terminal"]
 
 [build-dependencies]

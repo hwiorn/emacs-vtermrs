@@ -1,43 +1,26 @@
-use super::{Cell, CursorPos, DamageRegion, Modifiers, TermKey, VtBackend};
+use super::{Cell, CellAttrs, Color, CursorPos, DamageRegion, Modifiers, TermKey, VtBackend};
 use anyhow::Result;
 
-#[cfg(feature = "backend-termwiz")]
-use parking_lot::{Mutex, RwLock};
-
-#[cfg(feature = "backend-termwiz")]
-use termwiz::escape::parser::Parser;
-#[cfg(feature = "backend-termwiz")]
-use termwiz::surface::Surface;
-
-pub struct TermwizBackend {
-    #[cfg(feature = "backend-termwiz")]
-    surface: RwLock<Surface>,
-    #[cfg(feature = "backend-termwiz")]
-    parser: Mutex<Parser>,
+pub struct WeztermBackend {
     rows: u16,
     cols: u16,
 }
 
-impl VtBackend for TermwizBackend {
+impl WeztermBackend {
+    pub fn set_event_sender(&mut self, _tx: crate::event::EventSender) {}
+    pub fn is_invalidated(&self) -> bool {
+        false
+    }
+    pub fn clear_invalidated(&mut self) {}
+    pub fn set_default_colors(&mut self, _fg: (u8, u8, u8), _bg: (u8, u8, u8)) {}
+}
+
+impl VtBackend for WeztermBackend {
     fn new(rows: u16, cols: u16) -> Result<Self> {
-        Ok(Self {
-            #[cfg(feature = "backend-termwiz")]
-            surface: RwLock::new(Surface::new(rows as usize, cols as usize)),
-            #[cfg(feature = "backend-termwiz")]
-            parser: Mutex::new(Parser::new()),
-            rows,
-            cols,
-        })
+        Ok(Self { rows, cols })
     }
 
     fn process_input(&mut self, _data: &[u8]) -> Result<()> {
-        #[cfg(feature = "backend-termwiz")]
-        {
-            let mut parser = self.parser.lock();
-            let mut _surface = self.surface.write();
-
-            parser.parse(_data, |_action| {});
-        }
         Ok(())
     }
 
@@ -45,9 +28,9 @@ impl VtBackend for TermwizBackend {
         Cell {
             char: ' ',
             width: 1,
-            fg: crate::backend::Color::Default,
-            bg: crate::backend::Color::Default,
-            attrs: crate::backend::CellAttrs::empty(),
+            fg: Color::Default,
+            bg: Color::Default,
+            attrs: CellAttrs::empty(),
         }
     }
 
@@ -96,3 +79,6 @@ impl VtBackend for TermwizBackend {
         self.cols
     }
 }
+
+unsafe impl Send for WeztermBackend {}
+unsafe impl Sync for WeztermBackend {}

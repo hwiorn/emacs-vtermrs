@@ -3,8 +3,8 @@
 pub mod alacritty;
 pub mod ghostty;
 pub mod libvterm;
-pub mod termwiz;
 pub mod vterm_ffi;
+pub mod wezterm;
 
 use anyhow::Result;
 use bitflags::bitflags;
