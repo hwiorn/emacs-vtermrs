@@ -127,7 +127,8 @@ Set to 0 to disable frame coalescing."
 Currently only libvterm is fully supported."
   :type '(choice (const :tag "libvterm (default)" libvterm)
                  (const :tag "termwiz (experimental)" termwiz)
-                 (const :tag "ghostty (experimental)" ghostty))
+                 (const :tag "ghostty (experimental)" ghostty)
+                 (const :tag "wezterm (experimental)" wezterm))
   :group 'vtermrs)
 
 (defvar vtermrs-exit-functions nil

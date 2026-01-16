@@ -135,8 +135,23 @@ fn main() {
         println!();
     }
 
-    #[cfg(not(any(feature = "backend-libvterm", feature = "backend-ghostty")))]
+    #[cfg(feature = "backend-wezterm")]
     {
-        println!("No backends enabled. Run with --features backend-libvterm or --features backend-ghostty");
+        use backend::wezterm::WeztermBackend;
+        println!("--- WeztermBackend ---");
+        bench_process_input::<WeztermBackend>("wezterm");
+        bench_get_cell::<WeztermBackend>("wezterm");
+        bench_large_output::<WeztermBackend>("wezterm");
+        bench_resize::<WeztermBackend>("wezterm");
+        println!();
+    }
+
+    #[cfg(not(any(
+        feature = "backend-libvterm",
+        feature = "backend-ghostty",
+        feature = "backend-wezterm"
+    )))]
+    {
+        println!("No backends enabled. Run with --features backend-libvterm, --features backend-ghostty, or --features backend-wezterm");
     }
 }

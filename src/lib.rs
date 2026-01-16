@@ -21,6 +21,9 @@ use crate::term::{BackendExt, Term};
 #[cfg(feature = "backend-ghostty")]
 use crate::backend::ghostty::GhosttyBackend;
 
+#[cfg(feature = "backend-wezterm")]
+use crate::backend::wezterm::WeztermBackend;
+
 emacs::plugin_is_GPL_compatible!();
 
 type LibvtermTermHandle = Arc<RwLock<Term<LibvtermBackend>>>;
@@ -28,10 +31,15 @@ type LibvtermTermHandle = Arc<RwLock<Term<LibvtermBackend>>>;
 #[cfg(feature = "backend-ghostty")]
 type GhosttyTermHandle = Arc<RwLock<Term<GhosttyBackend>>>;
 
+#[cfg(feature = "backend-wezterm")]
+type WeztermTermHandle = Arc<RwLock<Term<WeztermBackend>>>;
+
 enum TermHandleEnum {
     Libvterm(LibvtermTermHandle),
     #[cfg(feature = "backend-ghostty")]
     Ghostty(GhosttyTermHandle),
+    #[cfg(feature = "backend-wezterm")]
+    Wezterm(WeztermTermHandle),
 }
 
 unsafe extern "C" fn term_finalizer(ptr: *mut c_void) {
@@ -100,6 +108,12 @@ fn init(env: &Env) -> Result<()> {
                         let mut backend = term.backend.write();
                         process_key_generic(&mut *backend, &key_str, modifiers);
                     }
+                    #[cfg(feature = "backend-wezterm")]
+                    TermHandleEnum::Wezterm(handle) => {
+                        let term = handle.read();
+                        let mut backend = term.backend.write();
+                        process_key_generic(&mut *backend, &key_str, modifiers);
+                    }
                 }
             }
         }
@@ -134,6 +148,17 @@ fn init(env: &Env) -> Result<()> {
                     output.extend_from_slice(&buf[..n]);
                 }
             }
+            #[cfg(feature = "backend-wezterm")]
+            TermHandleEnum::Wezterm(handle) => {
+                let term = handle.read();
+                loop {
+                    let n = term.read_output(&mut buf);
+                    if n == 0 {
+                        break;
+                    }
+                    output.extend_from_slice(&buf[..n]);
+                }
+            }
         }
 
         if !output.is_empty() {
@@ -153,6 +178,12 @@ fn init(env: &Env) -> Result<()> {
             }
             #[cfg(feature = "backend-ghostty")]
             TermHandleEnum::Ghostty(handle) => {
+                let term = handle.read();
+                let backend = term.backend.read();
+                backend.is_invalidated()
+            }
+            #[cfg(feature = "backend-wezterm")]
+            TermHandleEnum::Wezterm(handle) => {
                 let term = handle.read();
                 let backend = term.backend.read();
                 backend.is_invalidated()
@@ -222,8 +253,16 @@ fn new<'a>(
             let term = Term::new(backend, rows, cols)?;
             TermHandleEnum::Libvterm(Arc::new(RwLock::new(term)))
         }
-        "termwiz" => {
-            env.message("vtermrs: termwiz backend not yet implemented, using libvterm")?;
+        #[cfg(feature = "backend-wezterm")]
+        "wezterm" => {
+            let mut backend = WeztermBackend::new(rows, cols)?;
+            backend.set_default_colors(fg_color, bg_color);
+            let term = Term::new(backend, rows, cols)?;
+            TermHandleEnum::Wezterm(Arc::new(RwLock::new(term)))
+        }
+        #[cfg(not(feature = "backend-wezterm"))]
+        "wezterm" => {
+            env.message("vtermrs: wezterm backend not compiled, using libvterm")?;
             let backend = LibvtermBackend::new(rows, cols)?;
             let term = Term::new(backend, rows, cols)?;
             TermHandleEnum::Libvterm(Arc::new(RwLock::new(term)))
@@ -345,6 +384,12 @@ macro_rules! with_term {
                 let mut $backend = $term.backend.write();
                 $body
             }
+            #[cfg(feature = "backend-wezterm")]
+            TermHandleEnum::Wezterm(handle) => {
+                let $term = handle.read();
+                let mut $backend = $term.backend.write();
+                $body
+            }
         }
     }};
 }
@@ -365,6 +410,12 @@ macro_rules! with_term_read {
                 let $backend = $term.backend.read();
                 $body
             }
+            #[cfg(feature = "backend-wezterm")]
+            TermHandleEnum::Wezterm(handle) => {
+                let $term = handle.read();
+                let $backend = $term.backend.read();
+                $body
+            }
         }
     }};
 }
@@ -381,6 +432,11 @@ fn write_input<'a>(env: &'a Env, term_handle: Value<'a>, input: String) -> Resul
         }
         #[cfg(feature = "backend-ghostty")]
         TermHandleEnum::Ghostty(handle) => {
+            let term = handle.read();
+            term.write_input(input.as_bytes())?;
+        }
+        #[cfg(feature = "backend-wezterm")]
+        TermHandleEnum::Wezterm(handle) => {
             let term = handle.read();
             term.write_input(input.as_bytes())?;
         }
@@ -455,6 +511,11 @@ fn redraw<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
             let term = handle.read();
             do_redraw_impl(env, &term, false)
         }
+        #[cfg(feature = "backend-wezterm")]
+        TermHandleEnum::Wezterm(handle) => {
+            let term = handle.read();
+            do_redraw_impl(env, &term, false)
+        }
     }
 }
 
@@ -473,6 +534,11 @@ fn redraw_force<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
             let term = handle.read();
             do_redraw_impl(env, &term, true)
         }
+        #[cfg(feature = "backend-wezterm")]
+        TermHandleEnum::Wezterm(handle) => {
+            let term = handle.read();
+            do_redraw_impl(env, &term, true)
+        }
     }
 }
 
@@ -485,6 +551,8 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
         TermHandleEnum::Libvterm(handle) => handle.read().drain_events(),
         #[cfg(feature = "backend-ghostty")]
         TermHandleEnum::Ghostty(handle) => handle.read().drain_events(),
+        #[cfg(feature = "backend-wezterm")]
+        TermHandleEnum::Wezterm(handle) => handle.read().drain_events(),
     };
 
     if events.is_empty() {
@@ -531,6 +599,17 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                     backend.clear_damage();
                 }
             }
+            #[cfg(feature = "backend-wezterm")]
+            TermHandleEnum::Wezterm(handle) => {
+                let term = handle.read();
+                let mut backend = term.backend.write();
+                let damage = backend.get_damage();
+                if damage.is_full_redraw {
+                    let mut renderer = term.renderer.lock();
+                    renderer.render_and_flush(env, &*backend, &damage)?;
+                    backend.clear_damage();
+                }
+            }
         }
     }
 
@@ -550,6 +629,12 @@ fn set_size<'a>(env: &'a Env, term_handle: Value<'a>, rows: i64, cols: i64) -> R
         }
         #[cfg(feature = "backend-ghostty")]
         TermHandleEnum::Ghostty(handle) => {
+            let mut term = handle.write();
+            term.resize(rows as u16, cols as u16)?;
+            term.renderer.lock().handle_resize(rows);
+        }
+        #[cfg(feature = "backend-wezterm")]
+        TermHandleEnum::Wezterm(handle) => {
             let mut term = handle.write();
             term.resize(rows as u16, cols as u16)?;
             term.renderer.lock().handle_resize(rows);
@@ -594,6 +679,13 @@ fn get_prerendered_frame<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Val
         }
         #[cfg(feature = "backend-ghostty")]
         TermHandleEnum::Ghostty(handle) => {
+            let term = handle.read();
+            let backend = term.backend.read();
+            let renderer = term.renderer.lock();
+            renderer.prerender_frame(&*backend)
+        }
+        #[cfg(feature = "backend-wezterm")]
+        TermHandleEnum::Wezterm(handle) => {
             let term = handle.read();
             let backend = term.backend.read();
             let renderer = term.renderer.lock();
@@ -693,6 +785,11 @@ fn redraw_diff<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
             let term = handle.read();
             do_redraw_diff_impl(env, &term)
         }
+        #[cfg(feature = "backend-wezterm")]
+        TermHandleEnum::Wezterm(handle) => {
+            let term = handle.read();
+            do_redraw_diff_impl(env, &term)
+        }
     }
 }
 
@@ -755,6 +852,11 @@ fn redraw_char_diff<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a
         }
         #[cfg(feature = "backend-ghostty")]
         TermHandleEnum::Ghostty(handle) => {
+            let term = handle.read();
+            do_redraw_char_diff_impl(env, &term)
+        }
+        #[cfg(feature = "backend-wezterm")]
+        TermHandleEnum::Wezterm(handle) => {
             let term = handle.read();
             do_redraw_char_diff_impl(env, &term)
         }
@@ -828,6 +930,11 @@ fn set_channel<'a>(
         }
         #[cfg(feature = "backend-ghostty")]
         TermHandleEnum::Ghostty(handle) => {
+            let term = handle.read();
+            term.event_channel.set_channel_fd(fd);
+        }
+        #[cfg(feature = "backend-wezterm")]
+        TermHandleEnum::Wezterm(handle) => {
             let term = handle.read();
             term.event_channel.set_channel_fd(fd);
         }

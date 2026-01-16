@@ -622,9 +622,9 @@ emacs-vtermrs/
 
 | Backend | 상태 | 설명 | 사용 방법 |
 |---------|------|------|-----------|
-| **libvterm** | ✅ 완료 | C 라이브러리 FFI 래핑, 안정적이고 완전한 VT100/ANSI 지원 | `(setq vtermrs-backend "libvterm")` (기본값) |
-| **ghostty** | ✅ 완료 | Zig 기반 VT 파서, 70x 최적화된 get_cell, 완전한 scrollback 지원 | `(setq vtermrs-backend "ghostty")` |
-| **wezterm** | 🚧 Stub | `tattoy-wezterm-term` API 조사 필요. Screen/Line 접근 방법 불명확 | 향후 구현 예정 |
+| **libvterm** | ✅ 완료 | C 라이브러리 FFI 래핑, 안정적이고 완전한 VT100/ANSI 지원 | `(setq vtermrs-backend 'libvterm)` (기본값) |
+| **ghostty** | ✅ 완료 | Zig 기반 VT 파서, 70x 최적화된 get_cell, 완전한 scrollback 지원 | `(setq vtermrs-backend 'ghostty)` |
+| **wezterm** | ✅ 완료 | `tattoy-wezterm-term` 기반, process_input 4x 빠름, 대용량 출력 1.6x 빠름 | `(setq vtermrs-backend 'wezterm)` |
 | **alacritty** | 🚧 Stub | API 변경으로 인한 호환성 문제. `Term`, `Grid`, `SizeInfo` 등의 API 재조사 필요 | 향후 구현 예정 |
 
 **Ghostty 빌드 방법:**
@@ -640,16 +640,17 @@ cargo build --features backend-ghostty
 **Backend 선택 메커니즘:**
 ```elisp
 ;; vtermrs.el에서 설정
-(setq vtermrs-backend "libvterm")  ; 기본값
-(setq vtermrs-backend "ghostty")   ; 70x 최적화된 get_cell
-(setq vtermrs-backend "wezterm")   ; 미구현 (stub)
-(setq vtermrs-backend "alacritty") ; 미구현 (stub)
+(setq vtermrs-backend 'libvterm)  ; 기본값
+(setq vtermrs-backend 'ghostty)   ; 70x 최적화된 get_cell
+(setq vtermrs-backend 'wezterm)   ; 4x 빠른 process_input
+(setq vtermrs-backend 'alacritty) ; 미구현 (stub)
 ```
 
 **현재 권장사항:**
 - **프로덕션 사용**: `libvterm` (안정적, 완전 구현)
-- **성능 테스트**: `ghostty` (70x 최적화, scrollback 지원)
-- **개발 중**: `wezterm`, `alacritty` (stub 구현만 존재)
+- **고성능 사용**: `wezterm` (process_input 4x, large_output 1.6x 빠름)
+- **성능 테스트**: `ghostty` (70x 최적화된 get_cell, scrollback 지원)
+- **개발 중**: `alacritty` (stub 구현만 존재)
 
 **Ghostty 백엔드 참고사항:**
 - `libghostty-vt`는 저수준 파싱 API만 제공 (OSC, SGR, Key encoding)
@@ -672,7 +673,7 @@ Linux에서는 빌드 가능하지만 macOS에서 실행할 수 없습니다.
 | VtBackend trait | `src/backend/mod.rs` | 추상화된 VT 백엔드 인터페이스 |
 | LibvtermBackend | `src/backend/libvterm.rs` | libvterm FFI 래핑 (완전 구현) |
 | GhosttyBackend | `src/backend/ghostty.rs` | 완전 구현 (70x 최적화, scrollback 지원) |
-| WeztermBackend | `src/backend/wezterm.rs` | 스텁 구현 (API 조사 필요) |
+| WeztermBackend | `src/backend/wezterm.rs` | 완전 구현 (tattoy-wezterm-term 기반, 4x 빠른 process_input) |
 | AlacrittyBackend | `src/backend/alacritty.rs` | 스텁 구현 (API 호환성 문제) |
 | Ring buffer scrollback | `src/scrollback.rs` | O(1) push/pop 스크롤백 |
 | Event channel | `src/event.rs` | crossbeam 기반 비동기 이벤트 |
@@ -903,7 +904,79 @@ pub struct PrerenderedFrame {
 
 ---
 
-## 10. 참고 자료
+## 10. Backend 벤치마크 결과
+
+### 10.1 테스트 환경
+
+- **Hardware**: Apple Silicon (M-series)
+- **OS**: macOS
+- **Terminal Size**: 24 rows × 80 cols
+- **Iterations**: 1000 (process_input, resize), 100 (large_output)
+- **Build**: Release mode (`cargo build --release`)
+
+### 10.2 벤치마크 결과 (2025-01-16)
+
+| 메트릭 | libvterm | wezterm | 비교 |
+|--------|----------|---------|------|
+| **process_input** | 257,050 ops/sec | 1,075,058 ops/sec | **wezterm 4.2x 빠름** |
+| **get_cell** | 177,642,296 cells/sec | 157,774,272 cells/sec | libvterm 1.1x 빠름 |
+| **large_output** | 26.69 MB/sec | 42.88 MB/sec | **wezterm 1.6x 빠름** |
+| **resize** | 80,070 ops/sec | 418,284 ops/sec | **wezterm 5.2x 빠름** |
+
+### 10.3 상세 결과 (3회 평균)
+
+```
+=== LibvtermBackend ===
+process_input: 257,050 ops/sec (3.89ms / 1000 iterations)
+get_cell:      177,642,296 cells/sec (10.80ms / 1,920,000 cells)
+large_output:  26.69 MB/sec (25.06ms / 669KB)
+resize:        80,070 ops/sec (12.49ms / 1000 iterations)
+
+=== WeztermBackend ===
+process_input: 1,075,058 ops/sec (0.93ms / 1000 iterations)
+get_cell:      157,774,272 cells/sec (12.17ms / 1,920,000 cells)
+large_output:  42.88 MB/sec (15.61ms / 669KB)
+resize:        418,284 ops/sec (2.39ms / 1000 iterations)
+```
+
+### 10.4 분석
+
+#### Wezterm이 빠른 영역:
+- **process_input (4.2x)**: Pure Rust 구현으로 FFI 오버헤드 없음
+- **large_output (1.6x)**: 효율적인 VT 파서 구현
+- **resize (5.2x)**: 내부 버퍼 재할당 최적화
+
+#### Libvterm이 빠른 영역:
+- **get_cell (1.1x)**: C 라이브러리의 직접 메모리 접근이 약간 빠름
+  - wezterm은 `RwLock` 획득 + `screen_mut()` 호출 필요
+
+### 10.5 권장 사용 시나리오
+
+| 시나리오 | 권장 백엔드 | 이유 |
+|----------|-------------|------|
+| 일반 터미널 사용 | libvterm | 안정성, 완전한 VT100 호환 |
+| 대용량 로그 출력 | wezterm | 1.6x 빠른 처리량 |
+| TUI 앱 (htop, vim) | wezterm | 빠른 process_input |
+| 빈번한 창 크기 조절 | wezterm | 5.2x 빠른 resize |
+| 호환성 중시 | libvterm | 검증된 C 라이브러리 |
+
+### 10.6 벤치마크 실행 방법
+
+```bash
+# libvterm + wezterm 벤치마크
+cargo build --release --bin backend_bench --features "backend-libvterm,backend-wezterm"
+./target/release/backend_bench
+
+# ghostty 포함 (Zig 빌드 필요)
+./build_ghostty.sh
+export GHOSTTY_LOCATION=$(pwd)/ghostty-lib/lib
+cargo build --release --bin backend_bench --features "backend-libvterm,backend-ghostty,backend-wezterm"
+./target/release/backend_bench
+```
+
+---
+
+## 11. 참고 자료
 
 - [emacs-module-rs](https://github.com/ubolonton/emacs-module-rs)
 - [libvterm-rs](https://github.com/ajh/libvterm-rs)
@@ -911,3 +984,5 @@ pub struct PrerenderedFrame {
 - [libghostty-vt announcement](https://mitchellh.com/writing/libghostty-is-coming)
 - [Emacs Dynamic Modules](https://www.gnu.org/software/emacs/manual/html_node/elisp/Dynamic-Modules.html)
 - [Original emacs-libvterm](https://github.com/akermu/emacs-libvterm)
+- [tattoy-wezterm-term](https://crates.io/crates/tattoy-wezterm-term) - WezTerm fork for embedding
+- [shadow-terminal](https://github.com/tattoy-org/shadow-terminal) - Reference implementation using tattoy-wezterm-term

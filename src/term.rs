@@ -96,3 +96,21 @@ impl BackendExt for GhosttyBackend {
         GhosttyBackend::clear_invalidated(self);
     }
 }
+
+#[cfg(feature = "backend-wezterm")]
+use crate::backend::wezterm::WeztermBackend;
+
+#[cfg(feature = "backend-wezterm")]
+impl BackendExt for WeztermBackend {
+    fn set_event_sender(&mut self, tx: crate::event::EventSender) {
+        WeztermBackend::set_event_sender(self, tx);
+    }
+
+    fn is_invalidated(&self) -> bool {
+        WeztermBackend::is_invalidated(self)
+    }
+
+    fn clear_invalidated(&mut self) {
+        WeztermBackend::clear_invalidated(self);
+    }
+}
