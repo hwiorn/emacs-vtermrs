@@ -107,7 +107,7 @@ Set to 0 to disable frame coalescing."
   :type 'integer
   :group 'vtermrs)
 
-(defcustom vtermrs-render-method 'char-diff
+(defcustom vtermrs-render-method 'normal
   "Rendering method to use.
 - `normal': Full redraw (most compatible)
 - `row-diff': Row-level diff (faster)
@@ -412,20 +412,21 @@ With prefix ARG, prompt for shell command."
     (with-current-buffer buf
       (vtermrs-mode))
     (switch-to-buffer buf)
-    (let* ((width (max (window-body-width) 80))
-           (height (max (window-body-height) 24))
-           (term (vtermrs--new height width vtermrs-max-scrollback nil nil nil nil nil)))
-      (setq vtermrs--term term)
-      (let ((proc (make-process
-                   :name "vtermrs"
-                   :buffer buf
-                   :command (list shell)
-                   :filter #'vtermrs--filter
-                   :sentinel #'vtermrs--sentinel
-                   :connection-type 'pty)))
-        (setq vtermrs--process proc)
-        (set-process-query-on-exit-flag proc nil)
-        (set-process-window-size proc height width)))
+    (let* ((width (window-body-width))
+           (height (window-body-height)))
+      (message "vtermrs: Creating terminal %dx%d" width height)
+      (let ((term (vtermrs--new height width vtermrs-max-scrollback nil nil nil nil nil)))
+        (setq vtermrs--term term)
+        (let ((proc (make-process
+                     :name "vtermrs"
+                     :buffer buf
+                     :command (list shell)
+                     :filter #'vtermrs--filter
+                     :sentinel #'vtermrs--sentinel
+                     :connection-type 'pty)))
+          (setq vtermrs--process proc)
+          (set-process-query-on-exit-flag proc nil)
+          (set-process-window-size proc height width))))
     buf))
 
 (defun vtermrs--resize-to-window ()
