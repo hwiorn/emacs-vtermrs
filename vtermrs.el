@@ -414,6 +414,7 @@ ARGS is ignored (for compatibility)."
   "Major mode for vtermrs terminal emulator."
   :group 'vtermrs
   (setq buffer-read-only t)
+  (setq-local truncate-lines t)
   (setq-local scroll-conservatively 101)
   (setq-local scroll-margin 0)
   (add-hook 'kill-buffer-hook #'vtermrs--cleanup nil t))
@@ -473,7 +474,9 @@ With prefix ARG, prompt for shell command."
     (let ((height (max (window-body-height) 1))
           (width (max (window-body-width) 1)))
       (set-process-window-size vtermrs--process height width)
-      (vtermrs--set-size vtermrs--term height width))))
+      (vtermrs--set-size vtermrs--term height width)
+      (let ((inhibit-read-only t))
+        (vtermrs--redraw-force vtermrs--term)))))
 
 (defun vtermrs--window-size-change (frame)
   "Handle window size changes in FRAME."
