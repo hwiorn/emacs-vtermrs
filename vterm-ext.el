@@ -12,12 +12,12 @@
 ;;; Configuration
 ;;; ============================================================
 
-(defcustom vterm-ext-frame-rate 60
+(defcustom vterm-ext-frame-rate 144
   "Maximum frame rate for terminal rendering.
 Higher values give smoother updates but use more CPU.
 Common values:
-  - 144: High refresh rate monitors
-  - 60: Standard monitors (default)
+  - 144: High refresh rate monitors (default)
+  - 60: Standard monitors
   - 30: Battery saving mode
   - 0: Disable frame coalescing (render immediately, not recommended)"
   :type 'integer

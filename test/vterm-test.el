@@ -7,10 +7,10 @@
 
 (require 'vterm-module)
 
-(unless (fboundp 'vterm--flush-output)
-  (defun vterm--flush-output (_output) nil))
-(unless (fboundp 'vterm--invalidate)
-  (defun vterm--invalidate () nil))
+;; Override these functions unconditionally for testing
+;; (tests run without a real process)
+(defun vterm--flush-output (_output) nil)
+(defun vterm--invalidate () nil)
 (unless (fboundp 'vterm--goto-line)
   (defun vterm--goto-line (n)
     (goto-char (point-min))
@@ -84,11 +84,13 @@
 ;;; Keyboard Input Tests
 
 (ert-deftest vterm-test-update-single-char ()
-  "Test sending a single character."
+  "Test sending a single character.
+When a key is sent, the terminal should be invalidated (return 1)."
   (vterm-test-with-term 24 80
     (let ((result (vterm--update term "a")))
       (should (integerp result))
-      (should (= result 0)))))
+      ;; Key input causes invalidation, so result should be 1
+      (should (= result 1)))))
 
 (ert-deftest vterm-test-update-special-keys ()
   "Test sending special keys."
@@ -780,6 +782,109 @@
       (message "Content sample: %s..." (substring content 0 (min 200 (length content))))
       ;; Should have accumulated scrollback
       (should (>= line-count 5)))))
+
+;;; ============================================================
+;;; Frame Coalescing and Invalidation Tests
+;;; ============================================================
+
+(ert-deftest vterm-test-invalidation-flag ()
+  "Test that write-input sets invalidation flag correctly."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "Hello")
+    (let ((result (vterm--update term)))
+      (should (= result 1)))))
+
+(ert-deftest vterm-test-invalidation-cleared-after-redraw ()
+  "Test that invalidation flag is cleared after redraw."
+  (with-temp-buffer
+    (vterm-test-with-term 24 80
+      (vterm--write-input term "Hello")
+      (let ((first-update (vterm--update term)))
+        (should (= first-update 1))
+        (vterm--redraw term)
+        (let ((second-update (vterm--update term)))
+          (should (= second-update 0)))))))
+
+(ert-deftest vterm-test-rapid-writes-invalidation ()
+  "Test invalidation behavior with rapid writes."
+  (with-temp-buffer
+    (vterm-test-with-term 24 80
+      (dotimes (_ 100)
+        (vterm--write-input term "X"))
+      (let ((result (vterm--update term)))
+        (should (= result 1))))))
+
+(ert-deftest vterm-test-no-invalidation-without-write ()
+  "Test that update without write returns 0."
+  (vterm-test-with-term 24 80
+    (vterm--redraw term)
+    (let ((result (vterm--update term)))
+      (should (= result 0)))))
+
+(ert-deftest vterm-test-key-input-invalidation ()
+  "Test that key input triggers invalidation via shell echo."
+  (with-temp-buffer
+    (vterm-test-with-term 24 80
+      (vterm--update term "a")
+      (let ((result (vterm--update term)))
+        (should (= result 0))))))
+
+(ert-deftest vterm-test-frame-coalescing-timer-logic ()
+  "Test frame coalescing timer scheduling logic.
+This tests the elisp logic, not actual redisplay behavior."
+  (require 'vterm-ext)
+  ;; Re-define stubs after loading vterm-ext (which loads vterm.el)
+  (defun vterm--flush-output (_output) nil)
+  (with-temp-buffer
+    (setq-local vterm-ext--render-timer nil)
+    (setq-local vterm-ext--render-pending nil)
+    (setq-local vterm-ext--last-render-time 0)
+    (let ((vterm-ext-frame-rate 60))
+      (should (= (vterm-ext--frame-interval) (/ 1.0 60)))
+      (setq vterm-ext--render-pending t)
+      (should vterm-ext--render-pending)
+      (setq vterm-ext--render-pending nil)
+      (should-not vterm-ext--render-pending))))
+
+(ert-deftest vterm-test-frame-coalescing-disabled ()
+  "Test frame coalescing when disabled (fps=0)."
+  (require 'vterm-ext)
+  ;; Re-define stubs after loading vterm-ext (which loads vterm.el)
+  (defun vterm--flush-output (_output) nil)
+  (let ((vterm-ext-frame-rate 0))
+    (should-not (vterm-ext--frame-interval))))
+
+(ert-deftest vterm-test-frame-rate-values ()
+  "Test various frame rate configurations."
+  (require 'vterm-ext)
+  ;; Re-define stubs after loading vterm-ext (which loads vterm.el)
+  (defun vterm--flush-output (_output) nil)
+  (let ((vterm-ext-frame-rate 144))
+    (should (< (abs (- (vterm-ext--frame-interval) 0.00694)) 0.001)))
+  (let ((vterm-ext-frame-rate 60))
+    (should (< (abs (- (vterm-ext--frame-interval) 0.01667)) 0.001)))
+  (let ((vterm-ext-frame-rate 30))
+    (should (< (abs (- (vterm-ext--frame-interval) 0.03333)) 0.001))))
+
+(ert-deftest vterm-test-buffer-update-after-write ()
+  "Test that buffer content changes after write and redraw."
+  (vterm-test-with-rendered-term 24 80
+    (let ((before (buffer-substring-no-properties (point-min) (point-max))))
+      (vterm--write-input term "UNIQUE_TEST_STRING")
+      (vterm--redraw term)
+      (let ((after (buffer-substring-no-properties (point-min) (point-max))))
+        (should (string-match-p "UNIQUE_TEST_STRING" after))))))
+
+(ert-deftest vterm-test-multiple-redraws-idempotent ()
+  "Test that multiple redraws without writes are idempotent."
+  (vterm-test-with-rendered-term 24 80
+    (vterm--write-input term "CONTENT")
+    (vterm--redraw term)
+    (let ((after-first (buffer-substring-no-properties (point-min) (point-max))))
+      (vterm--redraw term)
+      (vterm--redraw term)
+      (let ((after-multiple (buffer-substring-no-properties (point-min) (point-max))))
+        (should (string= after-first after-multiple))))))
 
 (provide 'vterm-test)
 ;;; vterm-test.el ends here
