@@ -1089,7 +1089,376 @@ fn get_cell(&self, row: i32, col: u16) -> Cell {
 
 ---
 
-## 12. 참고 자료
+## 12. 향후 구현 계획
+
+### 12.1 구현 우선순위 테이블
+
+| 기능 | 구현 레이어 | 난이도 | 우선순위 | 설명 |
+|------|-------------|--------|----------|------|
+| Wezterm Damage 최적화 | Backend | 낮음 | **높음** | 부분 업데이트로 렌더링 성능 향상 |
+| 마우스 이벤트 | vtermrs.el + lib.rs + Backend | 중간 | **중간** | vim, htop 등 TUI 앱 마우스 지원 |
+| OSC 52 클립보드 | Backend + lib.rs + vtermrs.el | 중간 | **중간** | 터미널 앱에서 시스템 클립보드 접근 |
+| Ghostty wide char | Backend | 낮음 | 중간 | 한글/이모지 너비 정확히 표시 |
+| Wezterm Keypad 키 | Backend | 낮음 | 낮음 | 숫자패드 키 지원 |
+| Unicode 정규화 | Backend (Cell 구조체) | 중간 | 낮음 | 조합 문자 (악센트 등) 처리 |
+| 이미지 프로토콜 | Backend + lib.rs + vtermrs.el | **높음** | 낮음 | Sixel, iTerm2, Kitty 이미지 표시 |
+| Alacritty 전체 구현 | Backend | 높음 | 낮음 | 네 번째 백엔드 옵션 |
+
+### 12.2 공통 기능 구현 가이드
+
+#### 12.2.1 이미지 프로토콜 (Sixel, iTerm2, Kitty)
+
+터미널에서 이미지를 표시하기 위한 이스케이프 시퀀스 프로토콜.
+
+**프로토콜 종류:**
+| 프로토콜 | 개발 | 시퀀스 예시 | 지원 터미널 |
+|----------|------|-------------|-------------|
+| Sixel | DEC (1980년대) | `\x1bPq...data...\x1b\\` | xterm, mlterm, foot |
+| iTerm2 | iTerm2 | `\x1b]1337;File=inline=1:base64...\x07` | iTerm2, WezTerm |
+| Kitty | Kitty | `\x1b_Ga=T,f=100;base64...\x1b\\` | Kitty, WezTerm, Ghostty |
+
+**구현 레이어:**
+```
+┌─────────────────────────────────────────────────────────────┐
+│ vtermrs.el                                                  │
+│ - 이미지 이벤트 수신                                         │
+│ - Emacs 버퍼에 overlay + insert-image로 표시                │
+└─────────────────────────────────────────────────────────────┘
+                              ↑ ImageEvent { row, col, data }
+┌─────────────────────────────────────────────────────────────┐
+│ lib.rs                                                      │
+│ - 이미지 이벤트를 Emacs로 전달                               │
+└─────────────────────────────────────────────────────────────┘
+                              ↑ TermEvent::Image(ImageData)
+┌─────────────────────────────────────────────────────────────┐
+│ Backend                                                     │
+│ - 이미지 이스케이프 시퀀스 파싱                              │
+│ - 이미지 데이터 추출 (base64 디코딩)                         │
+│ - ImageData 구조체 생성                                     │
+└─────────────────────────────────────────────────────────────┘
+```
+
+**VtBackend trait 확장:**
+```rust
+pub struct ImageData {
+    pub protocol: ImageProtocol,  // Sixel, ITerm2, Kitty
+    pub row: u16,
+    pub col: u16,
+    pub width: u16,   // 셀 단위
+    pub height: u16,  // 셀 단위
+    pub data: Vec<u8>,  // PNG 또는 raw pixel data
+}
+
+pub trait VtBackend {
+    // 기존 메서드들...
+    fn get_pending_images(&mut self) -> Vec<ImageData> { vec![] }
+}
+```
+
+**난이도가 높은 이유:**
+- 각 백엔드 라이브러리가 이미지 파싱을 지원해야 함
+- libvterm: 미지원 (직접 구현 필요)
+- wezterm/ghostty: 지원하나 API 노출 여부 불명확
+
+#### 12.2.2 OSC 52 클립보드
+
+터미널 앱이 시스템 클립보드에 접근하는 프로토콜.
+
+**시퀀스:**
+```
+복사: \x1b]52;c;base64_encoded_text\x07
+붙여넣기 요청: \x1b]52;c;?\x07
+```
+
+**구현 레이어:**
+```
+┌─────────────────────────────────────────────────────────────┐
+│ vtermrs.el                                                  │
+│ - ClipboardSet 이벤트 → (kill-new data)                     │
+│ - ClipboardQuery 이벤트 → 클립보드 내용 PTY로 전송           │
+└─────────────────────────────────────────────────────────────┘
+                              ↑
+┌─────────────────────────────────────────────────────────────┐
+│ lib.rs                                                      │
+│ - 클립보드 이벤트 전달                                       │
+└─────────────────────────────────────────────────────────────┘
+                              ↑
+┌─────────────────────────────────────────────────────────────┐
+│ Backend                                                     │
+│ - OSC 52 시퀀스 파싱                                        │
+│ - base64 디코딩                                             │
+│ - TermEvent::ClipboardSet/Query 발생                        │
+└─────────────────────────────────────────────────────────────┘
+```
+
+**event.rs 확장:**
+```rust
+pub enum TermEvent {
+    // 기존 이벤트들...
+    ClipboardSet { data: String },
+    ClipboardQuery,
+}
+```
+
+**vtermrs.el 구현:**
+```elisp
+(defun vtermrs--handle-clipboard-set (data)
+  "Handle OSC 52 clipboard set."
+  (kill-new data)
+  (message "Copied %d chars to clipboard" (length data)))
+
+(defun vtermrs--handle-clipboard-query ()
+  "Handle OSC 52 clipboard query."
+  (let ((content (current-kill 0 t)))
+    (when content
+      (vtermrs--send-clipboard-response content))))
+```
+
+#### 12.2.3 마우스 이벤트
+
+TUI 앱에서 마우스 클릭, 드래그, 스크롤을 사용하는 기능.
+
+**마우스 모드 활성화 시퀀스:**
+| 모드 | 시퀀스 | 설명 |
+|------|--------|------|
+| X10 | `\x1b[?9h` | 클릭만 |
+| Normal | `\x1b[?1000h` | 클릭 + 릴리즈 |
+| Button | `\x1b[?1002h` | + 드래그 |
+| Any | `\x1b[?1003h` | + 모든 이동 |
+| SGR | `\x1b[?1006h` | 확장 좌표 형식 |
+
+**마우스 이벤트 전송 형식 (SGR):**
+```
+클릭:   \x1b[<Btn;Col;RowM
+릴리즈: \x1b[<Btn;Col;Rowm
+스크롤: \x1b[<64;Col;RowM (up) / \x1b[<65;Col;RowM (down)
+```
+
+**구현 레이어:**
+```
+┌─────────────────────────────────────────────────────────────┐
+│ vtermrs.el                                                  │
+│ - 마우스 이벤트 수신 (mouse-1, wheel-up 등)                 │
+│ - 좌표 계산 (버퍼 위치 → 터미널 셀 좌표)                     │
+│ - vtermrs--send-mouse 호출                                  │
+└─────────────────────────────────────────────────────────────┘
+                              ↓
+┌─────────────────────────────────────────────────────────────┐
+│ lib.rs                                                      │
+│ - 마우스 이벤트를 Backend로 전달                             │
+│ - 또는 직접 이스케이프 시퀀스 생성하여 output_buffer에 추가  │
+└─────────────────────────────────────────────────────────────┘
+                              ↓
+┌─────────────────────────────────────────────────────────────┐
+│ Backend                                                     │
+│ - 마우스 모드 상태 추적 (settermprop 콜백)                   │
+│ - mouse_event() 메서드로 이스케이프 시퀀스 생성              │
+└─────────────────────────────────────────────────────────────┘
+```
+
+**VtBackend trait 확장:**
+```rust
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
+    WheelUp,
+    WheelDown,
+    Release,
+}
+
+pub enum MouseEventType {
+    Press,
+    Release,
+    Drag,
+    Move,
+}
+
+pub trait VtBackend {
+    // 기존 메서드들...
+    
+    /// 마우스 모드가 활성화되어 있는지
+    fn mouse_enabled(&self) -> bool { false }
+    
+    /// 마우스 이벤트를 이스케이프 시퀀스로 변환
+    fn mouse_event(&mut self, button: MouseButton, col: u16, row: u16, 
+                   event_type: MouseEventType, mods: Modifiers);
+}
+```
+
+**vtermrs.el 구현:**
+```elisp
+(defvar-local vtermrs--mouse-enabled nil
+  "Non-nil if mouse reporting is enabled.")
+
+(defun vtermrs--mouse-handler (event)
+  "Handle mouse event in terminal buffer."
+  (interactive "e")
+  (when vtermrs--mouse-enabled
+    (let* ((start (event-start event))
+           (pos (posn-col-row start))
+           (col (1+ (car pos)))
+           (row (1+ (cdr pos)))
+           (type (event-basic-type event))
+           (button (cond
+                    ((eq type 'mouse-1) 0)
+                    ((eq type 'mouse-2) 1)
+                    ((eq type 'mouse-3) 2)
+                    ((eq type 'wheel-up) 64)
+                    ((eq type 'wheel-down) 65))))
+      (when button
+        (process-send-string 
+         vtermrs--process
+         (format "\x1b[<%d;%d;%dM" button col row))))))
+
+(define-key vtermrs-mode-map [mouse-1] #'vtermrs--mouse-handler)
+(define-key vtermrs-mode-map [mouse-2] #'vtermrs--mouse-handler)
+(define-key vtermrs-mode-map [mouse-3] #'vtermrs--mouse-handler)
+(define-key vtermrs-mode-map [wheel-up] #'vtermrs--mouse-handler)
+(define-key vtermrs-mode-map [wheel-down] #'vtermrs--mouse-handler)
+```
+
+#### 12.2.4 Unicode 정규화 (조합 문자)
+
+악센트 등 조합 문자(combining characters)를 올바르게 처리.
+
+**문제:**
+```
+"é" = U+00E9 (precomposed) - 1 코드포인트
+"é" = U+0065 + U+0301 (decomposed) - 2 코드포인트 (e + combining acute)
+```
+
+**현재 Cell 구조체:**
+```rust
+pub struct Cell {
+    pub char: char,  // 단일 문자만 저장 가능
+    // ...
+}
+```
+
+**개선된 Cell 구조체:**
+```rust
+pub struct Cell {
+    pub chars: [char; 6],  // 기본 문자 + 최대 5개 조합 문자
+    pub char_count: u8,    // 실제 문자 수
+    pub width: u8,
+    pub fg: Color,
+    pub bg: Color,
+    pub attrs: CellAttrs,
+}
+
+impl Cell {
+    pub fn to_string(&self) -> String {
+        self.chars[..self.char_count as usize].iter().collect()
+    }
+}
+```
+
+**구현 위치:** Backend 레이어
+- libvterm: 이미 `VTermScreenCell.chars[6]` 지원
+- wezterm: `cell.str()` 메서드가 전체 문자열 반환
+- ghostty: 확인 필요
+
+### 12.3 백엔드별 개선 구현 가이드
+
+#### 12.3.1 WeztermBackend - Damage 최적화
+
+**현재 문제:** 항상 전체 화면 redraw
+```rust
+self.damage = DamageRegion {
+    start_row: 0,
+    end_row: self.rows,
+    is_full_redraw: true,  // 항상 true
+};
+```
+
+**개선 방향:** wezterm의 dirty tracking 활용
+```rust
+fn process_input(&mut self, data: &[u8]) -> Result<()> {
+    let mut terminal = self.terminal.write();
+    terminal.advance_bytes(data);
+    
+    // wezterm API 확인 필요: dirty line tracking
+    // 옵션 1: terminal.take_dirty_lines() 같은 API가 있다면
+    // 옵션 2: 없다면 자체 diff 구현 (이전 화면과 비교)
+    
+    // 현재는 전체 redraw 유지
+    self.damage = DamageRegion { ... };
+}
+```
+
+#### 12.3.2 WeztermBackend - Keypad 키
+
+**현재:** Function 키만 구현
+
+**추가 구현:**
+```rust
+fn keyboard_key(&mut self, key: TermKey, modifiers: Modifiers) {
+    let base_seq: &[u8] = match key {
+        // 기존 키들...
+        
+        // Keypad 키 (Application mode)
+        TermKey::Keypad(0) => b"\x1bOp",
+        TermKey::Keypad(1) => b"\x1bOq",
+        TermKey::Keypad(2) => b"\x1bOr",
+        TermKey::Keypad(3) => b"\x1bOs",
+        TermKey::Keypad(4) => b"\x1bOt",
+        TermKey::Keypad(5) => b"\x1bOu",
+        TermKey::Keypad(6) => b"\x1bOv",
+        TermKey::Keypad(7) => b"\x1bOw",
+        TermKey::Keypad(8) => b"\x1bOx",
+        TermKey::Keypad(9) => b"\x1bOy",
+        TermKey::KeypadPlus => b"\x1bOk",
+        TermKey::KeypadMinus => b"\x1bOm",
+        TermKey::KeypadMult => b"\x1bOj",
+        TermKey::KeypadDivide => b"\x1bOo",
+        TermKey::KeypadEnter => b"\x1bOM",
+        TermKey::KeypadPeriod => b"\x1bOn",
+        TermKey::KeypadComma => b"\x1bOl",
+        TermKey::KeypadEqual => b"\x1bOX",
+        _ => return,
+    };
+    self.output_buffer.extend_from_slice(base_seq);
+}
+```
+
+#### 12.3.3 GhosttyBackend - Wide Character Width
+
+**현재:** 항상 width=1
+```rust
+Cell {
+    char: c,
+    width: 1,  // 고정
+    // ...
+}
+```
+
+**개선:**
+```rust
+use unicode_width::UnicodeWidthChar;
+
+fn get_cell(&self, row: i32, col: u16) -> Cell {
+    // ...
+    let c = cached.chars.get(col as usize).copied().unwrap_or(' ');
+    let width = c.width().unwrap_or(1) as u8;
+    
+    Cell {
+        char: c,
+        width,  // 실제 너비 (한글=2, 이모지=2, ASCII=1)
+        // ...
+    }
+}
+```
+
+**Cargo.toml 의존성 추가:**
+```toml
+[dependencies]
+unicode-width = "0.1"
+```
+
+---
+
+## 13. 참고 자료
 
 - [emacs-module-rs](https://github.com/ubolonton/emacs-module-rs)
 - [libvterm-rs](https://github.com/ajh/libvterm-rs)
