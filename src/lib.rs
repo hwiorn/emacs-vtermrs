@@ -205,7 +205,7 @@ fn new<'a>(
         .and_then(|v| v.into_rust().ok())
         .unwrap_or_else(|| "libvterm".to_string());
 
-    let (fg_color, bg_color) = get_emacs_default_colors(env);
+    let (fg_color, bg_color) = get_vtermrs_default_colors(env);
 
     let handle_enum = match backend_name.as_str() {
         #[cfg(feature = "backend-ghostty")]
@@ -245,9 +245,9 @@ fn new<'a>(
     }
 }
 
-fn get_emacs_default_colors(env: &Env) -> ((u8, u8, u8), (u8, u8, u8)) {
-    let default_fg = (0xFF, 0xFF, 0xFF);
-    let default_bg = (0x00, 0x00, 0x00);
+fn get_vtermrs_default_colors(env: &Env) -> ((u8, u8, u8), (u8, u8, u8)) {
+    let default_fg = (0xF0, 0xF0, 0xF0);
+    let default_bg = (0x2B, 0x2B, 0x2B);
 
     let parse_color = |color_str: &str| -> Option<(u8, u8, u8)> {
         if color_str.starts_with('#') && color_str.len() == 7 {
@@ -261,7 +261,7 @@ fn get_emacs_default_colors(env: &Env) -> ((u8, u8, u8), (u8, u8, u8)) {
     };
 
     let fg = env
-        .intern("default")
+        .intern("vtermrs-color-white")
         .ok()
         .and_then(|sym| env.call("face-foreground", [sym]).ok())
         .and_then(|v| v.into_rust::<String>().ok())
@@ -269,7 +269,7 @@ fn get_emacs_default_colors(env: &Env) -> ((u8, u8, u8), (u8, u8, u8)) {
         .unwrap_or(default_fg);
 
     let bg = env
-        .intern("default")
+        .intern("vtermrs-color-black")
         .ok()
         .and_then(|sym| env.call("face-background", [sym]).ok())
         .and_then(|v| v.into_rust::<String>().ok())
