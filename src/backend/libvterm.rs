@@ -589,6 +589,21 @@ impl VtBackend for LibvtermBackend {
     fn get_cols(&self) -> u16 {
         self.cols
     }
+
+    fn supports_scrollback(&self) -> bool {
+        true
+    }
+
+    #[cfg(feature = "backend-libvterm")]
+    fn scrollback_len(&self) -> usize {
+        let guard = self.ctx().state.read();
+        guard.scrollback.len()
+    }
+
+    #[cfg(not(feature = "backend-libvterm"))]
+    fn scrollback_len(&self) -> usize {
+        0
+    }
 }
 
 #[cfg(feature = "backend-libvterm")]

@@ -33,6 +33,18 @@ pub trait VtBackend: Send + Sync {
     fn get_rows(&self) -> u16;
     fn get_cols(&self) -> u16;
 
+    /// Returns true if this backend supports scrollback via negative row indices in get_cell().
+    /// Backends without native scrollback support should return false.
+    /// When false, Emacs buffer mode should be used for scrollback management.
+    fn supports_scrollback(&self) -> bool {
+        false
+    }
+
+    /// Returns the number of scrollback lines available (for backends that support it).
+    fn scrollback_len(&self) -> usize {
+        0
+    }
+
     fn snapshot_screen(&self) -> ScreenSnapshot {
         let rows = self.get_rows();
         let cols = self.get_cols();
