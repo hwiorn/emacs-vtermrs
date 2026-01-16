@@ -16,15 +16,27 @@ mod utils;
 
 use crate::backend::libvterm::LibvtermBackend;
 use crate::backend::{Modifiers, TermKey, VtBackend};
-use crate::term::Term;
+use crate::term::{BackendExt, Term};
+
+#[cfg(feature = "backend-ghostty")]
+use crate::backend::ghostty::GhosttyBackend;
 
 emacs::plugin_is_GPL_compatible!();
 
-type TermHandle = Arc<RwLock<Term>>;
+type LibvtermTermHandle = Arc<RwLock<Term<LibvtermBackend>>>;
+
+#[cfg(feature = "backend-ghostty")]
+type GhosttyTermHandle = Arc<RwLock<Term<GhosttyBackend>>>;
+
+enum TermHandleEnum {
+    Libvterm(LibvtermTermHandle),
+    #[cfg(feature = "backend-ghostty")]
+    Ghostty(GhosttyTermHandle),
+}
 
 unsafe extern "C" fn term_finalizer(ptr: *mut c_void) {
     unsafe {
-        let _ = Box::from_raw(ptr as *mut TermHandle);
+        let _ = Box::from_raw(ptr as *mut TermHandleEnum);
     }
 }
 
@@ -40,8 +52,7 @@ fn init(env: &Env) -> Result<()> {
         let args_slice = unsafe { std::slice::from_raw_parts(args, nargs as usize) };
 
         let term_ptr = unsafe { (env_ref.get_user_ptr.unwrap())(env, args_slice[0]) };
-        let handle = unsafe { &*(term_ptr as *mut TermHandle) };
-        let term = handle.read();
+        let handle_enum = unsafe { &*(term_ptr as *mut TermHandleEnum) };
 
         if nargs > 1 {
             let mut key_len: isize = 0;
@@ -77,9 +88,18 @@ fn init(env: &Env) -> Result<()> {
                     modifiers |= Modifiers::CTRL;
                 }
 
-                {
-                    let mut backend = term.backend.write();
-                    process_key(&mut *backend, &key_str, modifiers);
+                match handle_enum {
+                    TermHandleEnum::Libvterm(handle) => {
+                        let term = handle.read();
+                        let mut backend = term.backend.write();
+                        process_key(&mut *backend, &key_str, modifiers);
+                    }
+                    #[cfg(feature = "backend-ghostty")]
+                    TermHandleEnum::Ghostty(handle) => {
+                        let term = handle.read();
+                        let mut backend = term.backend.write();
+                        process_key_generic(&mut *backend, &key_str, modifiers);
+                    }
                 }
             }
         }
@@ -91,12 +111,29 @@ fn init(env: &Env) -> Result<()> {
 
         let mut buf = [0u8; 4096];
         let mut output = Vec::new();
-        loop {
-            let n = term.read_output(&mut buf);
-            if n == 0 {
-                break;
+
+        match handle_enum {
+            TermHandleEnum::Libvterm(handle) => {
+                let term = handle.read();
+                loop {
+                    let n = term.read_output(&mut buf);
+                    if n == 0 {
+                        break;
+                    }
+                    output.extend_from_slice(&buf[..n]);
+                }
             }
-            output.extend_from_slice(&buf[..n]);
+            #[cfg(feature = "backend-ghostty")]
+            TermHandleEnum::Ghostty(handle) => {
+                let term = handle.read();
+                loop {
+                    let n = term.read_output(&mut buf);
+                    if n == 0 {
+                        break;
+                    }
+                    output.extend_from_slice(&buf[..n]);
+                }
+            }
         }
 
         if !output.is_empty() {
@@ -108,9 +145,18 @@ fn init(env: &Env) -> Result<()> {
             unsafe { funcall(env, flush_output_sym, 1, args.as_mut_ptr()) };
         }
 
-        let is_invalidated = {
-            let backend = term.backend.read();
-            backend.is_invalidated()
+        let is_invalidated = match handle_enum {
+            TermHandleEnum::Libvterm(handle) => {
+                let term = handle.read();
+                let backend = term.backend.read();
+                backend.is_invalidated()
+            }
+            #[cfg(feature = "backend-ghostty")]
+            TermHandleEnum::Ghostty(handle) => {
+                let term = handle.read();
+                let backend = term.backend.read();
+                backend.is_invalidated()
+            }
         };
 
         if is_invalidated {
@@ -159,21 +205,34 @@ fn new<'a>(
         .and_then(|v| v.into_rust().ok())
         .unwrap_or_else(|| "libvterm".to_string());
 
-    let backend = match backend_name.as_str() {
+    let handle_enum = match backend_name.as_str() {
+        #[cfg(feature = "backend-ghostty")]
+        "ghostty" => {
+            let backend = GhosttyBackend::new(rows, cols)?;
+            let term = Term::new(backend, rows, cols)?;
+            TermHandleEnum::Ghostty(Arc::new(RwLock::new(term)))
+        }
+        #[cfg(not(feature = "backend-ghostty"))]
+        "ghostty" => {
+            env.message("vtermrs: ghostty backend not compiled, using libvterm")?;
+            let backend = LibvtermBackend::new(rows, cols)?;
+            let term = Term::new(backend, rows, cols)?;
+            TermHandleEnum::Libvterm(Arc::new(RwLock::new(term)))
+        }
         "termwiz" => {
             env.message("vtermrs: termwiz backend not yet implemented, using libvterm")?;
-            LibvtermBackend::new(rows, cols)?
+            let backend = LibvtermBackend::new(rows, cols)?;
+            let term = Term::new(backend, rows, cols)?;
+            TermHandleEnum::Libvterm(Arc::new(RwLock::new(term)))
         }
-        "ghostty" => {
-            env.message("vtermrs: ghostty backend not yet implemented, using libvterm")?;
-            LibvtermBackend::new(rows, cols)?
+        _ => {
+            let backend = LibvtermBackend::new(rows, cols)?;
+            let term = Term::new(backend, rows, cols)?;
+            TermHandleEnum::Libvterm(Arc::new(RwLock::new(term)))
         }
-        _ => LibvtermBackend::new(rows, cols)?,
     };
 
-    let term = Term::new(backend, rows, cols)?;
-    let handle = Arc::new(RwLock::new(term));
-    let boxed_handle = Box::new(handle);
+    let boxed_handle = Box::new(handle_enum);
 
     unsafe {
         env.make_user_ptr(
@@ -184,6 +243,10 @@ fn new<'a>(
 }
 
 fn process_key(backend: &mut LibvtermBackend, key: &str, modifiers: Modifiers) {
+    process_key_generic(backend, key, modifiers);
+}
+
+fn process_key_generic<B: VtBackend>(backend: &mut B, key: &str, modifiers: Modifiers) {
     match key {
         "<start_paste>" => backend.keyboard_start_paste(),
         "<end_paste>" => backend.keyboard_end_paste(),
@@ -229,18 +292,71 @@ fn process_key(backend: &mut LibvtermBackend, key: &str, modifiers: Modifiers) {
     }
 }
 
+macro_rules! with_term {
+    ($env:expr, $term_handle:expr, |$term:ident, $backend:ident| $body:expr) => {{
+        let ptr = $term_handle.get_user_ptr()?;
+        let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+        match handle_enum {
+            TermHandleEnum::Libvterm(handle) => {
+                let $term = handle.read();
+                let mut $backend = $term.backend.write();
+                $body
+            }
+            #[cfg(feature = "backend-ghostty")]
+            TermHandleEnum::Ghostty(handle) => {
+                let $term = handle.read();
+                let mut $backend = $term.backend.write();
+                $body
+            }
+        }
+    }};
+}
+
+macro_rules! with_term_read {
+    ($env:expr, $term_handle:expr, |$term:ident, $backend:ident| $body:expr) => {{
+        let ptr = $term_handle.get_user_ptr()?;
+        let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+        match handle_enum {
+            TermHandleEnum::Libvterm(handle) => {
+                let $term = handle.read();
+                let $backend = $term.backend.read();
+                $body
+            }
+            #[cfg(feature = "backend-ghostty")]
+            TermHandleEnum::Ghostty(handle) => {
+                let $term = handle.read();
+                let $backend = $term.backend.read();
+                $body
+            }
+        }
+    }};
+}
+
 #[defun]
 fn write_input<'a>(env: &'a Env, term_handle: Value<'a>, input: String) -> Result<Value<'a>> {
     let ptr = term_handle.get_user_ptr()?;
-    let handle = unsafe { &*(ptr as *mut TermHandle) };
-    let term = handle.read();
+    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
 
-    term.write_input(input.as_bytes())?;
+    match handle_enum {
+        TermHandleEnum::Libvterm(handle) => {
+            let term = handle.read();
+            term.write_input(input.as_bytes())?;
+        }
+        #[cfg(feature = "backend-ghostty")]
+        TermHandleEnum::Ghostty(handle) => {
+            let term = handle.read();
+            term.write_input(input.as_bytes())?;
+        }
+    }
 
     0i64.into_lisp(env)
 }
 
-fn do_redraw<'a>(env: &'a Env, term: &Term, force_redraw: bool) -> Result<Value<'a>> {
+fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
+    env: &'a Env,
+    term: &Term<B>,
+    force_redraw: bool,
+) -> Result<Value<'a>> {
     let events = term.drain_events();
     let mut sb_count = 0i64;
     let mut alt_screen_change: Option<bool> = None;
@@ -290,32 +406,56 @@ fn do_redraw<'a>(env: &'a Env, term: &Term, force_redraw: bool) -> Result<Value<
 #[defun]
 fn redraw<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
     let ptr = term_handle.get_user_ptr()?;
-    let handle = unsafe { &*(ptr as *mut TermHandle) };
-    let term = handle.read();
-    do_redraw(env, &term, false)
+    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+
+    match handle_enum {
+        TermHandleEnum::Libvterm(handle) => {
+            let term = handle.read();
+            do_redraw_impl(env, &term, false)
+        }
+        #[cfg(feature = "backend-ghostty")]
+        TermHandleEnum::Ghostty(handle) => {
+            let term = handle.read();
+            do_redraw_impl(env, &term, false)
+        }
+    }
 }
 
 #[defun]
 fn redraw_force<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
     let ptr = term_handle.get_user_ptr()?;
-    let handle = unsafe { &*(ptr as *mut TermHandle) };
-    let term = handle.read();
-    do_redraw(env, &term, true)
+    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+
+    match handle_enum {
+        TermHandleEnum::Libvterm(handle) => {
+            let term = handle.read();
+            do_redraw_impl(env, &term, true)
+        }
+        #[cfg(feature = "backend-ghostty")]
+        TermHandleEnum::Ghostty(handle) => {
+            let term = handle.read();
+            do_redraw_impl(env, &term, true)
+        }
+    }
 }
 
 #[defun]
 fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
     let ptr = term_handle.get_user_ptr()?;
-    let handle = unsafe { &*(ptr as *mut TermHandle) };
-    let term = handle.read();
+    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
 
-    let events = term.drain_events();
+    let events = match handle_enum {
+        TermHandleEnum::Libvterm(handle) => handle.read().drain_events(),
+        #[cfg(feature = "backend-ghostty")]
+        TermHandleEnum::Ghostty(handle) => handle.read().drain_events(),
+    };
+
     if events.is_empty() {
         return env.intern("nil");
     }
 
     let mut has_damage = false;
-    for event in events {
+    for event in &events {
         match event {
             crate::event::TermEvent::Damage { .. } => has_damage = true,
             crate::event::TermEvent::Bell => {
@@ -323,7 +463,7 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
             }
             crate::event::TermEvent::ProcessExited(code) => {
                 env.call("run-hooks", [env.intern("vtermrs-exit-functions")?])?;
-                if code != 0 {
+                if *code != 0 {
                     env.message(format!("Process exited with code {}", code))?;
                 }
             }
@@ -332,14 +472,28 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
     }
 
     if has_damage {
-        drop(term);
-        let term = handle.read();
-        let mut backend = term.backend.write();
-        let damage = backend.get_damage();
-        if damage.is_full_redraw {
-            let mut renderer = term.renderer.lock();
-            renderer.render_and_flush(env, &*backend, &damage)?;
-            backend.clear_damage();
+        match handle_enum {
+            TermHandleEnum::Libvterm(handle) => {
+                let term = handle.read();
+                let mut backend = term.backend.write();
+                let damage = backend.get_damage();
+                if damage.is_full_redraw {
+                    let mut renderer = term.renderer.lock();
+                    renderer.render_and_flush(env, &*backend, &damage)?;
+                    backend.clear_damage();
+                }
+            }
+            #[cfg(feature = "backend-ghostty")]
+            TermHandleEnum::Ghostty(handle) => {
+                let term = handle.read();
+                let mut backend = term.backend.write();
+                let damage = backend.get_damage();
+                if damage.is_full_redraw {
+                    let mut renderer = term.renderer.lock();
+                    renderer.render_and_flush(env, &*backend, &damage)?;
+                    backend.clear_damage();
+                }
+            }
         }
     }
 
@@ -349,15 +503,23 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
 #[defun]
 fn set_size<'a>(env: &'a Env, term_handle: Value<'a>, rows: i64, cols: i64) -> Result<Value<'a>> {
     let ptr = term_handle.get_user_ptr()?;
-    let handle = unsafe { &*(ptr as *mut TermHandle) };
-    let mut term = handle.write();
+    let handle_enum = unsafe { &mut *(ptr as *mut TermHandleEnum) };
 
-    term.resize(rows as u16, cols as u16)?;
-    term.renderer.lock().handle_resize(rows);
+    match handle_enum {
+        TermHandleEnum::Libvterm(handle) => {
+            let mut term = handle.write();
+            term.resize(rows as u16, cols as u16)?;
+            term.renderer.lock().handle_resize(rows);
+        }
+        #[cfg(feature = "backend-ghostty")]
+        TermHandleEnum::Ghostty(handle) => {
+            let mut term = handle.write();
+            term.resize(rows as u16, cols as u16)?;
+            term.renderer.lock().handle_resize(rows);
+        }
+    }
 
-    drop(term);
     env.call("vtermrs--invalidate", [])?;
-
     env.intern("nil")
 }
 
@@ -384,12 +546,23 @@ fn get_icrnl(_env: &Env, _term_handle: Value<'_>) -> Result<bool> {
 #[defun]
 fn get_prerendered_frame<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
     let ptr = term_handle.get_user_ptr()?;
-    let handle = unsafe { &*(ptr as *mut TermHandle) };
-    let term = handle.read();
+    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
 
-    let backend = term.backend.read();
-    let renderer = term.renderer.lock();
-    let frame = renderer.prerender_frame(&*backend);
+    let frame = match handle_enum {
+        TermHandleEnum::Libvterm(handle) => {
+            let term = handle.read();
+            let backend = term.backend.read();
+            let renderer = term.renderer.lock();
+            renderer.prerender_frame(&*backend)
+        }
+        #[cfg(feature = "backend-ghostty")]
+        TermHandleEnum::Ghostty(handle) => {
+            let term = handle.read();
+            let backend = term.backend.read();
+            let renderer = term.renderer.lock();
+            renderer.prerender_frame(&*backend)
+        }
+    };
 
     let text = frame.text.into_lisp(env)?;
 
@@ -421,12 +594,10 @@ fn get_prerendered_frame<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Val
     env.call("list", [text, spans, cursor])
 }
 
-#[defun]
-fn redraw_diff<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
-    let ptr = term_handle.get_user_ptr()?;
-    let handle = unsafe { &*(ptr as *mut TermHandle) };
-    let term = handle.read();
-
+fn do_redraw_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
+    env: &'a Env,
+    term: &Term<B>,
+) -> Result<Value<'a>> {
     let events = term.drain_events();
     let mut sb_count = 0i64;
     let mut alt_screen_change: Option<bool> = None;
@@ -471,11 +642,27 @@ fn redraw_diff<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
 }
 
 #[defun]
-fn redraw_char_diff<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
+fn redraw_diff<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
     let ptr = term_handle.get_user_ptr()?;
-    let handle = unsafe { &*(ptr as *mut TermHandle) };
-    let term = handle.read();
+    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
 
+    match handle_enum {
+        TermHandleEnum::Libvterm(handle) => {
+            let term = handle.read();
+            do_redraw_diff_impl(env, &term)
+        }
+        #[cfg(feature = "backend-ghostty")]
+        TermHandleEnum::Ghostty(handle) => {
+            let term = handle.read();
+            do_redraw_diff_impl(env, &term)
+        }
+    }
+}
+
+fn do_redraw_char_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
+    env: &'a Env,
+    term: &Term<B>,
+) -> Result<Value<'a>> {
     let events = term.drain_events();
     let mut sb_count = 0i64;
     let mut alt_screen_change: Option<bool> = None;
@@ -517,6 +704,24 @@ fn redraw_char_diff<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a
     }
 
     env.intern("nil")
+}
+
+#[defun]
+fn redraw_char_diff<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
+    let ptr = term_handle.get_user_ptr()?;
+    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+
+    match handle_enum {
+        TermHandleEnum::Libvterm(handle) => {
+            let term = handle.read();
+            do_redraw_char_diff_impl(env, &term)
+        }
+        #[cfg(feature = "backend-ghostty")]
+        TermHandleEnum::Ghostty(handle) => {
+            let term = handle.read();
+            do_redraw_char_diff_impl(env, &term)
+        }
+    }
 }
 
 #[repr(C)]
@@ -575,11 +780,21 @@ fn set_channel<'a>(
     pipe_process: Value<'a>,
 ) -> Result<Value<'a>> {
     let ptr = term_handle.get_user_ptr()?;
-    let handle = unsafe { &*(ptr as *mut TermHandle) };
-    let term = handle.read();
+    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
 
     let fd = open_channel_raw(env, pipe_process)?;
-    term.event_channel.set_channel_fd(fd);
+
+    match handle_enum {
+        TermHandleEnum::Libvterm(handle) => {
+            let term = handle.read();
+            term.event_channel.set_channel_fd(fd);
+        }
+        #[cfg(feature = "backend-ghostty")]
+        TermHandleEnum::Ghostty(handle) => {
+            let term = handle.read();
+            term.event_channel.set_channel_fd(fd);
+        }
+    }
 
     env.intern("nil")
 }
@@ -607,12 +822,9 @@ fn open_channel_raw(env: &Env, process: Value<'_>) -> Result<RawFd> {
             (raw_env as *const u8).add(open_channel_offset) as *const Option<OpenChannelFn>;
 
         if let Some(open_channel_fn) = *fn_ptr {
-            // Value<'e> struct layout: { env: &'e Env, raw: emacs_value } (Rust reordered fields)
-            // raw is at offset 8 (after the env pointer)
             let value_ptr = &process as *const Value<'_> as *const u8;
             let process_raw = *((value_ptr.add(8)) as *const emacs_value);
 
-            // Clear any pending non-local exit before calling
             let non_local_exit_clear_index = 5;
             let non_local_exit_clear_offset = ptr_size * non_local_exit_clear_index;
             type NonLocalExitClearFn = unsafe extern "C" fn(*mut c_void);
@@ -624,7 +836,6 @@ fn open_channel_raw(env: &Env, process: Value<'_>) -> Result<RawFd> {
 
             let fd = open_channel_fn(raw_env as *mut c_void, process_raw);
 
-            // Check for non-local exit after the call
             let non_local_exit_check_index = 4;
             let non_local_exit_check_offset = ptr_size * non_local_exit_check_index;
             type NonLocalExitCheckFn = unsafe extern "C" fn(*mut c_void) -> i32;
