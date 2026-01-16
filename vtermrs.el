@@ -313,56 +313,13 @@ ARGS is ignored (for compatibility)."
 
 (defun vtermrs--filter (process input)
   "Process filter for vtermrs."
-  (let ((inhibit-redisplay t)
-        (inhibit-eol-conversion t)
-        (inhibit-read-only t)
-        (buf (process-buffer process))
-        (i 0)
-        (str-length (length input))
-        decoded-substring
-        funny)
+  (when-let ((buf (process-buffer process)))
     (when (buffer-live-p buf)
       (with-current-buffer buf
-        (when vtermrs--undecoded-bytes
-          (setq input (concat vtermrs--undecoded-bytes input))
-          (setq vtermrs--undecoded-bytes nil)
-          (setq str-length (length input)))
-        (while (< i str-length)
-          (setq funny (string-match vtermrs-control-seq-regexp input i))
-          (let ((ctl-end (if funny (match-end 0)
-                           (setq funny (string-match vtermrs-control-seq-prefix-regexp input i))
-                           (if funny
-                               (setq vtermrs--undecoded-bytes
-                                     (substring input funny))
-                             (setq funny str-length))
-                           (1+ str-length))))
-            (when (> funny i)
-              (setq decoded-substring
-                    (decode-coding-string
-                     (substring input i funny)
-                     locale-coding-system t))
-              (when (= funny str-length)
-                (let ((partial 0)
-                      (count (length decoded-substring)))
-                  (while (and (< partial count)
-                              (eq (char-charset (aref decoded-substring
-                                                      (- count 1 partial)))
-                                  'eight-bit))
-                    (cl-incf partial))
-                  (when (> (1+ count) partial 0)
-                    (setq vtermrs--undecoded-bytes
-                          (substring decoded-substring (- partial)))
-                    (setq decoded-substring
-                          (substring decoded-substring 0 (- partial)))
-                    (cl-decf str-length partial)
-                    (cl-decf funny partial))))
-              (ignore-errors (vtermrs--write-input vtermrs--term decoded-substring))
-              (setq i funny))
-            (when (<= ctl-end str-length)
-              (ignore-errors (vtermrs--write-input vtermrs--term (substring input i ctl-end))))
-            (setq i ctl-end)))
-        (vtermrs--update vtermrs--term)
-        (vtermrs--schedule-render)))))
+        (when vtermrs--term
+          (vtermrs--write-input vtermrs--term input)
+          (vtermrs--update vtermrs--term)
+          (vtermrs--schedule-render))))))
 
 ;;; ============================================================
 ;;; Key Handling
