@@ -623,9 +623,9 @@ emacs-vtermrs/
 | Backend | 상태 | 설명 | 사용 방법 |
 |---------|------|------|-----------|
 | **libvterm** | ✅ 완료 | C 라이브러리 FFI 래핑, 안정적이고 완전한 VT100/ANSI 지원 | `(setq vtermrs-backend "libvterm")` (기본값) |
-| **ghostty** | 🔧 빌드 가능 | `libghostty-vt` 라이브러리 빌드 스크립트 제공. VT 파싱 API만 제공 (OSC, SGR, Key encoding) | `./build_ghostty.sh` 실행 후 사용 |
-| **alacritty** | 🚧 보류 | API 변경으로 인한 호환성 문제. `Term`, `Grid`, `SizeInfo` 등의 API 재조사 필요 | 향후 구현 예정 |
-| **termwiz** | 🚧 보류 | `Surface`는 렌더링용이며 VT 파싱 기능 없음. 별도 파서 통합 필요 | 향후 구현 예정 |
+| **ghostty** | ✅ 완료 | Zig 기반 VT 파서, 70x 최적화된 get_cell, 완전한 scrollback 지원 | `(setq vtermrs-backend "ghostty")` |
+| **wezterm** | 🚧 Stub | `tattoy-wezterm-term` API 조사 필요. Screen/Line 접근 방법 불명확 | 향후 구현 예정 |
+| **alacritty** | 🚧 Stub | API 변경으로 인한 호환성 문제. `Term`, `Grid`, `SizeInfo` 등의 API 재조사 필요 | 향후 구현 예정 |
 
 **Ghostty 빌드 방법:**
 ```bash
@@ -641,13 +641,15 @@ cargo build --features backend-ghostty
 ```elisp
 ;; vtermrs.el에서 설정
 (setq vtermrs-backend "libvterm")  ; 기본값
-(setq vtermrs-backend "ghostty")   ; 미구현 시 libvterm으로 폴백
-(setq vtermrs-backend "alacritty") ; 미구현 시 libvterm으로 폴백
+(setq vtermrs-backend "ghostty")   ; 70x 최적화된 get_cell
+(setq vtermrs-backend "wezterm")   ; 미구현 (stub)
+(setq vtermrs-backend "alacritty") ; 미구현 (stub)
 ```
 
 **현재 권장사항:**
-- **프로덕션 사용**: `libvterm` (유일한 완전 구현 백엔드)
-- **개발/테스트**: 다른 백엔드는 구현 완료 후 사용 가능
+- **프로덕션 사용**: `libvterm` (안정적, 완전 구현)
+- **성능 테스트**: `ghostty` (70x 최적화, scrollback 지원)
+- **개발 중**: `wezterm`, `alacritty` (stub 구현만 존재)
 
 **Ghostty 백엔드 참고사항:**
 - `libghostty-vt`는 저수준 파싱 API만 제공 (OSC, SGR, Key encoding)
@@ -669,9 +671,9 @@ Linux에서는 빌드 가능하지만 macOS에서 실행할 수 없습니다.
 |------|------|------|
 | VtBackend trait | `src/backend/mod.rs` | 추상화된 VT 백엔드 인터페이스 |
 | LibvtermBackend | `src/backend/libvterm.rs` | libvterm FFI 래핑 (완전 구현) |
-| GhosttyBackend | `src/backend/ghostty.rs` | 스텁 구현 (향후 작업) |
-| AlacrittyBackend | `src/backend/alacritty.rs` | 부분 구현 (API 호환성 문제) |
-| TermwizBackend | `src/backend/termwiz.rs` | 스텁 구현 (파서 통합 필요) |
+| GhosttyBackend | `src/backend/ghostty.rs` | 완전 구현 (70x 최적화, scrollback 지원) |
+| WeztermBackend | `src/backend/wezterm.rs` | 스텁 구현 (API 조사 필요) |
+| AlacrittyBackend | `src/backend/alacritty.rs` | 스텁 구현 (API 호환성 문제) |
 | Ring buffer scrollback | `src/scrollback.rs` | O(1) push/pop 스크롤백 |
 | Event channel | `src/event.rs` | crossbeam 기반 비동기 이벤트 |
 | Batch renderer | `src/renderer.rs` | 다양한 렌더링 전략 (normal, row-diff, char-diff) |
@@ -776,10 +778,14 @@ vtermrs.el에서 shell을 시작할 때 반드시 `stty sane` 설정이 필요�
    - **향후 조사 필요**: 원본 C vterm의 동작 방식 분석
 
 6. **Alternative Backend 구현 과제**:
-   - **Ghostty**: `ghostty-sys` 크레이트가 `GHOSTTY_LOCATION` 환경변수를 요구하며, Homebrew 설치에는 공유 라이브러리가 포함되지 않음. 소스에서 빌드하거나 정적 링크 방식 필요.
+   - **Ghostty**: ✅ 완료. 70x 최적화된 get_cell, 완전한 scrollback 지원
+   - **Wezterm**: `tattoy-wezterm-term` 크레이트의 API 조사 필요:
+     - `Terminal::perform_action()` 메서드 존재 여부 불명확
+     - `Screen::lines` 필드가 private - 공개 API로 셀 접근 방법 필요
+     - `KeyEvent::encode()` 메서드 없음 - 수동 이스케이프 시퀀스 인코딩 필요
+     - 현재 stub 구현만 존재, 향후 API 문서 확인 후 구현
    - **Alacritty**: `alacritty_terminal` 크레이트의 API가 크게 변경됨. `Term`, `Grid`, `SizeInfo` 등의 타입과 메서드 시그니처 재조사 필요.
-   - **Termwiz**: `Surface`는 렌더링 최적화용이며 VT 파싱 기능이 없음. 별도의 VT 파서(예: `vte` 크레이트) 통합 필요.
-   - **권장사항**: 현재 libvterm 백엔드가 안정적으로 작동하므로, 다른 백엔드는 특정 기능(예: 이미지 지원, 하이퍼링크)이 필요할 때 구현
+   - **권장사항**: libvterm (안정적) 또는 ghostty (고성능) 사용. 다른 백엔드는 특정 기능 필요 시 구현
 
 ### 8.9 테스트 실행 방법
 
