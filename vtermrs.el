@@ -107,7 +107,7 @@ Set to 0 to disable frame coalescing."
   :type 'integer
   :group 'vtermrs)
 
-(defcustom vtermrs-render-method 'normal
+(defcustom vtermrs-render-method 'char-diff
   "Rendering method to use.
 - `normal': Full redraw (most compatible)
 - `row-diff': Row-level diff (faster)
