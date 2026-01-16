@@ -327,6 +327,69 @@ impl Terminal {
             Err(Error::ScrollFailed(rc))
         }
     }
+
+    pub fn scrollback_len(&self) -> u32 {
+        unsafe { ghostty_vt_sys::ghostty_vt_terminal_scrollback_len(self.ptr.as_ptr()) }
+    }
+
+    pub fn dump_scrollback_row(&self, index: u32) -> Result<String, Error> {
+        let bytes = unsafe {
+            ghostty_vt_sys::ghostty_vt_terminal_dump_scrollback_row(self.ptr.as_ptr(), index)
+        };
+        if bytes.ptr.is_null() {
+            return Err(Error::DumpFailed);
+        }
+
+        let slice = unsafe { std::slice::from_raw_parts(bytes.ptr, bytes.len) };
+        let s = String::from_utf8_lossy(slice).into_owned();
+        unsafe { ghostty_vt_sys::ghostty_vt_bytes_free(bytes) };
+        Ok(s)
+    }
+
+    pub fn dump_scrollback_row_cell_styles(&self, index: u32) -> Result<Vec<CellStyle>, Error> {
+        let bytes = unsafe {
+            ghostty_vt_sys::ghostty_vt_terminal_dump_scrollback_row_cell_styles(
+                self.ptr.as_ptr(),
+                index,
+            )
+        };
+        if bytes.ptr.is_null() {
+            return Err(Error::DumpFailed);
+        }
+        if bytes.len == 0 {
+            unsafe { ghostty_vt_sys::ghostty_vt_bytes_free(bytes) };
+            return Ok(Vec::new());
+        }
+        if bytes.len % 8 != 0 {
+            unsafe { ghostty_vt_sys::ghostty_vt_bytes_free(bytes) };
+            return Err(Error::DumpFailed);
+        }
+
+        let slice = unsafe { std::slice::from_raw_parts(bytes.ptr, bytes.len) };
+        let mut out = Vec::with_capacity(bytes.len / 8);
+        for chunk in slice.chunks_exact(8) {
+            out.push(CellStyle {
+                fg: Rgb {
+                    r: chunk[0],
+                    g: chunk[1],
+                    b: chunk[2],
+                },
+                bg: Rgb {
+                    r: chunk[3],
+                    g: chunk[4],
+                    b: chunk[5],
+                },
+                flags: chunk[6],
+            });
+        }
+
+        unsafe { ghostty_vt_sys::ghostty_vt_bytes_free(bytes) };
+        Ok(out)
+    }
+
+    pub fn take_scrollback_delta(&mut self) -> i32 {
+        unsafe { ghostty_vt_sys::ghostty_vt_terminal_take_scrollback_delta(self.ptr.as_ptr()) }
+    }
 }
 
 impl Drop for Terminal {

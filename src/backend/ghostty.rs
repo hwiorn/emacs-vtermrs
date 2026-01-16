@@ -50,6 +50,21 @@ impl GhosttyBackend {
         self.is_invalidated = false;
     }
 
+    pub fn set_default_colors(&mut self, fg: (u8, u8, u8), bg: (u8, u8, u8)) {
+        self.terminal.set_default_colors(
+            ghostty_vt::Rgb {
+                r: fg.0,
+                g: fg.1,
+                b: fg.2,
+            },
+            ghostty_vt::Rgb {
+                r: bg.0,
+                g: bg.1,
+                b: bg.2,
+            },
+        );
+    }
+
     pub fn get_row_text(&self, row: u16) -> String {
         self.terminal.dump_viewport_row(row).unwrap_or_default()
     }
@@ -104,6 +119,15 @@ impl VtBackend for GhosttyBackend {
             .feed(data)
             .map_err(|e| anyhow::anyhow!("Failed to feed data to terminal: {}", e))?;
 
+        let scrollback_delta = self.terminal.take_scrollback_delta();
+        if scrollback_delta > 0 {
+            if let Some(ref tx) = self.event_tx {
+                for _ in 0..scrollback_delta {
+                    tx.send(crate::event::TermEvent::ScrollbackPush);
+                }
+            }
+        }
+
         if let Ok(dirty) = self.terminal.take_dirty_viewport_rows(self.rows) {
             if !dirty.is_empty() {
                 self.dirty_rows = dirty;
@@ -116,28 +140,44 @@ impl VtBackend for GhosttyBackend {
     }
 
     fn get_cell(&self, row: i32, col: u16) -> Cell {
-        if row < 0 || row >= self.rows as i32 {
-            return Cell {
-                char: ' ',
-                width: 1,
-                fg: Color::Default,
-                bg: Color::Default,
-                attrs: CellAttrs::empty(),
-            };
+        let empty_cell = Cell {
+            char: ' ',
+            width: 1,
+            fg: Color::Default,
+            bg: Color::Default,
+            attrs: CellAttrs::empty(),
+        };
+
+        if row >= self.rows as i32 {
+            return empty_cell;
         }
 
         let mut cache = self.row_cache.borrow_mut();
         let need_fetch = cache.as_ref().map_or(true, |c| c.row != row);
 
         if need_fetch {
-            let row_text = self
-                .terminal
-                .dump_viewport_row(row as u16)
-                .unwrap_or_default();
-            let styles = self
-                .terminal
-                .dump_viewport_row_cell_styles(row as u16)
-                .unwrap_or_default();
+            let (row_text, styles) = if row < 0 {
+                let sb_index = (-row - 1) as u32;
+                let text = self
+                    .terminal
+                    .dump_scrollback_row(sb_index)
+                    .unwrap_or_default();
+                let styles = self
+                    .terminal
+                    .dump_scrollback_row_cell_styles(sb_index)
+                    .unwrap_or_default();
+                (text, styles)
+            } else {
+                let text = self
+                    .terminal
+                    .dump_viewport_row(row as u16)
+                    .unwrap_or_default();
+                let styles = self
+                    .terminal
+                    .dump_viewport_row_cell_styles(row as u16)
+                    .unwrap_or_default();
+                (text, styles)
+            };
 
             *cache = Some(RowCache {
                 row,
@@ -345,6 +385,14 @@ impl VtBackend for GhosttyBackend {
 
     fn get_cols(&self) -> u16 {
         self.cols
+    }
+
+    fn supports_scrollback(&self) -> bool {
+        true
+    }
+
+    fn scrollback_len(&self) -> usize {
+        self.terminal.scrollback_len() as usize
     }
 }
 

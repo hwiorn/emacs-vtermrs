@@ -91,4 +91,19 @@ unsafe extern "C" {
     ) -> ghostty_vt_bytes_t;
 
     pub fn ghostty_vt_bytes_free(bytes: ghostty_vt_bytes_t);
+
+    // Scrollback API
+    pub fn ghostty_vt_terminal_scrollback_len(terminal: *mut core::ffi::c_void) -> u32;
+
+    pub fn ghostty_vt_terminal_dump_scrollback_row(
+        terminal: *mut core::ffi::c_void,
+        index: u32,
+    ) -> ghostty_vt_bytes_t;
+
+    pub fn ghostty_vt_terminal_dump_scrollback_row_cell_styles(
+        terminal: *mut core::ffi::c_void,
+        index: u32,
+    ) -> ghostty_vt_bytes_t;
+
+    pub fn ghostty_vt_terminal_take_scrollback_delta(terminal: *mut core::ffi::c_void) -> i32;
 }

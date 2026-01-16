@@ -797,6 +797,143 @@ export fn ghostty_vt_bytes_free(bytes: ghostty_vt_bytes_t) callconv(.C) void {
     std.heap.c_allocator.free(bytes.ptr.?[0..bytes.len]);
 }
 
+// ============================================================
+// Scrollback API
+// ============================================================
+
+/// Returns the number of scrollback lines available (lines above viewport)
+export fn ghostty_vt_terminal_scrollback_len(terminal_ptr: ?*anyopaque) callconv(.C) u32 {
+    if (terminal_ptr == null) return 0;
+    const handle: *TerminalHandle = @ptrCast(@alignCast(terminal_ptr.?));
+
+    const tl = handle.terminal.screen.pages.getTopLeft(.viewport);
+    return pinScreenRow(tl);
+}
+
+/// Dump a scrollback row (0 = most recent scrollback line, just above viewport)
+/// Returns empty if index >= scrollback_len
+export fn ghostty_vt_terminal_dump_scrollback_row(
+    terminal_ptr: ?*anyopaque,
+    index: u32,
+) callconv(.C) ghostty_vt_bytes_t {
+    if (terminal_ptr == null) return .{ .ptr = null, .len = 0 };
+    const handle: *TerminalHandle = @ptrCast(@alignCast(terminal_ptr.?));
+
+    const scrollback_len = ghostty_vt_terminal_scrollback_len(terminal_ptr);
+    if (index >= scrollback_len) return .{ .ptr = null, .len = 0 };
+
+    // scrollback row: index 0 = row just above viewport (scrollback_len - 1 in screen coords)
+    // screen row = scrollback_len - 1 - index
+    const screen_row: u32 = scrollback_len - 1 - index;
+
+    const pt: terminal.point.Point = .{ .screen = .{ .x = 0, .y = screen_row } };
+    const pin = handle.terminal.screen.pages.pin(pt) orelse return .{ .ptr = null, .len = 0 };
+
+    const alloc = std.heap.c_allocator;
+    var builder = std.ArrayList(u8).init(alloc);
+    errdefer builder.deinit();
+
+    handle.terminal.screen.pages.encodeUtf8(builder.writer(), .{
+        .tl = pin,
+        .br = pin,
+        .unwrap = false,
+    }) catch return .{ .ptr = null, .len = 0 };
+
+    const slice = builder.toOwnedSlice() catch return .{ .ptr = null, .len = 0 };
+    return .{ .ptr = slice.ptr, .len = slice.len };
+}
+
+/// Dump cell styles for a scrollback row
+export fn ghostty_vt_terminal_dump_scrollback_row_cell_styles(
+    terminal_ptr: ?*anyopaque,
+    index: u32,
+) callconv(.C) ghostty_vt_bytes_t {
+    if (terminal_ptr == null) return .{ .ptr = null, .len = 0 };
+    const handle: *TerminalHandle = @ptrCast(@alignCast(terminal_ptr.?));
+
+    const scrollback_len = ghostty_vt_terminal_scrollback_len(terminal_ptr);
+    if (index >= scrollback_len) return .{ .ptr = null, .len = 0 };
+
+    const screen_row: u32 = scrollback_len - 1 - index;
+
+    const pt: terminal.point.Point = .{ .screen = .{ .x = 0, .y = screen_row } };
+    const pin = handle.terminal.screen.pages.pin(pt) orelse return .{ .ptr = null, .len = 0 };
+    const cells = pin.cells(.all);
+
+    const default_fg: terminal.color.RGB = handle.default_fg;
+    const default_bg: terminal.color.RGB = handle.default_bg;
+    const palette: *const terminal.color.Palette = &handle.terminal.color_palette.colors;
+
+    const alloc = std.heap.c_allocator;
+    var out = std.ArrayList(u8).init(alloc);
+    errdefer out.deinit();
+
+    out.ensureTotalCapacity(cells.len * @sizeOf(CellStyle)) catch return .{ .ptr = null, .len = 0 };
+
+    for (cells) |*cell| {
+        const s = pin.style(cell);
+
+        var fg = s.fg(.{ .default = default_fg, .palette = palette, .bold = null });
+        var bg = s.bg(cell, palette) orelse default_bg;
+
+        var flags: u8 = 0;
+        if (s.flags.inverse) flags |= 0x01;
+        if (s.flags.bold) flags |= 0x02;
+        if (s.flags.italic) flags |= 0x04;
+        if (s.flags.underline != .none) flags |= 0x08;
+        if (s.flags.faint) flags |= 0x10;
+        if (s.flags.invisible) flags |= 0x20;
+        if (s.flags.strikethrough) flags |= 0x40;
+
+        if (s.flags.inverse) {
+            const tmp = fg;
+            fg = bg;
+            bg = tmp;
+        }
+        if (s.flags.invisible) {
+            fg = bg;
+        }
+
+        const rec = CellStyle{
+            .fg_r = fg.r,
+            .fg_g = fg.g,
+            .fg_b = fg.b,
+            .bg_r = bg.r,
+            .bg_g = bg.g,
+            .bg_b = bg.b,
+            .flags = flags,
+            .reserved = 0,
+        };
+        out.appendSlice(std.mem.asBytes(&rec)) catch return .{ .ptr = null, .len = 0 };
+    }
+
+    const slice = out.toOwnedSlice() catch return .{ .ptr = null, .len = 0 };
+    return .{ .ptr = slice.ptr, .len = slice.len };
+}
+
+/// Returns the scroll delta since last call (positive = scrolled down, lines pushed to scrollback)
+/// This can be used to detect when new lines are pushed to scrollback
+export fn ghostty_vt_terminal_take_scrollback_delta(terminal_ptr: ?*anyopaque) callconv(.C) i32 {
+    if (terminal_ptr == null) return 0;
+    const handle: *TerminalHandle = @ptrCast(@alignCast(terminal_ptr.?));
+
+    const current = ghostty_vt_terminal_scrollback_len(terminal_ptr);
+
+    if (!handle.has_viewport_top_y_screen) {
+        handle.viewport_top_y_screen = current;
+        handle.has_viewport_top_y_screen = true;
+        return 0;
+    }
+
+    const prev: u32 = handle.viewport_top_y_screen;
+    handle.viewport_top_y_screen = current;
+
+    const delta64: i64 = @as(i64, @intCast(current)) - @as(i64, @intCast(prev));
+    if (delta64 > std.math.maxInt(i32)) return std.math.maxInt(i32);
+    if (delta64 < std.math.minInt(i32)) return std.math.minInt(i32);
+    return @intCast(delta64);
+}
+
 // Ghostty's terminal stream uses this symbol as an optimization hook.
 // Provide a portable scalar implementation so we don't need C++ SIMD deps.
 export fn ghostty_simd_decode_utf8_until_control_seq(

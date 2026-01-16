@@ -205,10 +205,13 @@ fn new<'a>(
         .and_then(|v| v.into_rust().ok())
         .unwrap_or_else(|| "libvterm".to_string());
 
+    let (fg_color, bg_color) = get_emacs_default_colors(env);
+
     let handle_enum = match backend_name.as_str() {
         #[cfg(feature = "backend-ghostty")]
         "ghostty" => {
-            let backend = GhosttyBackend::new(rows, cols)?;
+            let mut backend = GhosttyBackend::new(rows, cols)?;
+            backend.set_default_colors(fg_color, bg_color);
             let term = Term::new(backend, rows, cols)?;
             TermHandleEnum::Ghostty(Arc::new(RwLock::new(term)))
         }
@@ -240,6 +243,40 @@ fn new<'a>(
             Box::into_raw(boxed_handle) as *mut c_void,
         )
     }
+}
+
+fn get_emacs_default_colors(env: &Env) -> ((u8, u8, u8), (u8, u8, u8)) {
+    let default_fg = (0xFF, 0xFF, 0xFF);
+    let default_bg = (0x00, 0x00, 0x00);
+
+    let parse_color = |color_str: &str| -> Option<(u8, u8, u8)> {
+        if color_str.starts_with('#') && color_str.len() == 7 {
+            let r = u8::from_str_radix(&color_str[1..3], 16).ok()?;
+            let g = u8::from_str_radix(&color_str[3..5], 16).ok()?;
+            let b = u8::from_str_radix(&color_str[5..7], 16).ok()?;
+            Some((r, g, b))
+        } else {
+            None
+        }
+    };
+
+    let fg = env
+        .intern("default")
+        .ok()
+        .and_then(|sym| env.call("face-foreground", [sym]).ok())
+        .and_then(|v| v.into_rust::<String>().ok())
+        .and_then(|s| parse_color(&s))
+        .unwrap_or(default_fg);
+
+    let bg = env
+        .intern("default")
+        .ok()
+        .and_then(|sym| env.call("face-background", [sym]).ok())
+        .and_then(|v| v.into_rust::<String>().ok())
+        .and_then(|s| parse_color(&s))
+        .unwrap_or(default_bg);
+
+    (fg, bg)
 }
 
 fn process_key(backend: &mut LibvtermBackend, key: &str, modifiers: Modifiers) {
