@@ -220,7 +220,7 @@ impl BatchRenderer {
         let lines_to_delete = (end_row - start_row) as i64;
         self.delete_lines(env, lines_to_delete)?;
 
-        self.refresh_lines(env, backend, start_row, end_row, cols)?;
+        self.refresh_lines_with_newlines(env, backend, start_row, end_row, cols, lines_to_delete)?;
 
         Ok(())
     }
@@ -336,12 +336,28 @@ impl BatchRenderer {
         cols: u16,
     ) -> Result<()> {
         let height = backend.get_rows() as i32;
-
         for row in start_row..end_row {
             self.render_line(env, backend, row, cols)?;
+            if row < height - 1 {
+                env.call("insert", ["\n".into_lisp(env)?])?;
+            }
+        }
+        Ok(())
+    }
 
-            let is_screen_last_row = row == height - 1;
-            if !is_screen_last_row {
+    fn refresh_lines_with_newlines(
+        &self,
+        env: &Env,
+        backend: &dyn VtBackend,
+        start_row: i32,
+        end_row: i32,
+        cols: u16,
+        newline_count: i64,
+    ) -> Result<()> {
+        let num_rows = end_row - start_row;
+        for (i, row) in (start_row..end_row).enumerate() {
+            self.render_line(env, backend, row, cols)?;
+            if (i as i64) < newline_count {
                 env.call("insert", ["\n".into_lisp(env)?])?;
             }
         }
