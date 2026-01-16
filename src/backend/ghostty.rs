@@ -411,6 +411,35 @@ impl VtBackend for GhosttyBackend {
     fn scrollback_len(&self) -> usize {
         self.terminal.scrollback_len() as usize
     }
+
+    fn get_rows_batch(&self, start_row: i32, end_row: i32) -> Vec<Vec<Cell>> {
+        if start_row < 0 || end_row < 0 {
+            return (start_row..end_row)
+                .map(|row| (0..self.cols).map(|col| self.get_cell(row, col)).collect())
+                .collect();
+        }
+
+        let rows_data = self
+            .terminal
+            .dump_viewport_rows_batch(start_row as u16, end_row as u16)
+            .unwrap_or_default();
+
+        rows_data
+            .iter()
+            .map(|row_data| {
+                let styles = &row_data.styles;
+                row_data
+                    .text
+                    .chars()
+                    .enumerate()
+                    .map(|(col, c)| {
+                        let style = styles.get(col);
+                        self.make_cell_from_style(c, style)
+                    })
+                    .collect()
+            })
+            .collect()
+    }
 }
 
 #[cfg(not(feature = "backend-ghostty"))]

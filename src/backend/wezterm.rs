@@ -453,6 +453,61 @@ impl VtBackend for WeztermBackend {
     fn scrollback_len(&self) -> usize {
         self.prev_scrollback_len
     }
+
+    fn get_rows_batch(&self, start_row: i32, end_row: i32) -> Vec<Vec<Cell>> {
+        let mut terminal = self.terminal.write();
+        let screen = terminal.screen_mut();
+        let cols = self.cols;
+
+        (start_row..end_row)
+            .map(|row| {
+                let visible_row_index: i64 = if row < 0 {
+                    let sb_index = (-row - 1) as usize;
+                    if sb_index >= self.prev_scrollback_len {
+                        return vec![
+                            Cell {
+                                char: ' ',
+                                width: 1,
+                                fg: Color::Default,
+                                bg: Color::Default,
+                                attrs: CellAttrs::empty(),
+                            };
+                            cols as usize
+                        ];
+                    }
+                    -((sb_index + 1) as i64)
+                } else {
+                    row as i64
+                };
+
+                (0..cols)
+                    .map(|col| {
+                        let cell = screen.get_cell(col as usize, visible_row_index);
+                        match cell {
+                            Some(c) => {
+                                let ch = c.str().chars().next().unwrap_or(' ');
+                                let attrs = c.attrs();
+                                Cell {
+                                    char: ch,
+                                    width: c.width() as u8,
+                                    fg: Self::convert_color(attrs.foreground()),
+                                    bg: Self::convert_color(attrs.background()),
+                                    attrs: Self::convert_attrs(attrs),
+                                }
+                            }
+                            None => Cell {
+                                char: ' ',
+                                width: 1,
+                                fg: Color::Default,
+                                bg: Color::Default,
+                                attrs: CellAttrs::empty(),
+                            },
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    }
 }
 
 #[cfg(not(feature = "backend-wezterm"))]

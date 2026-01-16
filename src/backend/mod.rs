@@ -38,6 +38,15 @@ pub trait VtBackend: Send + Sync {
     fn get_rows(&self) -> u16;
     fn get_cols(&self) -> u16;
 
+    /// Batch get cells for multiple rows. Default implementation uses get_cell().
+    /// Backends can override this for better performance (e.g., single lock acquisition).
+    fn get_rows_batch(&self, start_row: i32, end_row: i32) -> Vec<Vec<Cell>> {
+        let cols = self.get_cols();
+        (start_row..end_row)
+            .map(|row| (0..cols).map(|col| self.get_cell(row, col)).collect())
+            .collect()
+    }
+
     /// Returns true if this backend supports scrollback via negative row indices in get_cell().
     /// Backends without native scrollback support should return false.
     /// When false, Emacs buffer mode should be used for scrollback management.

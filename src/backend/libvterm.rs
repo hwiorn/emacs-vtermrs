@@ -8,9 +8,7 @@ use super::vterm_ffi as vterm;
 
 use crate::event::{EventSender, TermEvent};
 #[cfg(feature = "backend-libvterm")]
-use crate::scrollback::{
-    convert_vterm_attrs, convert_vterm_color_with_state, RingScrollback, ScrollbackLine,
-};
+use crate::scrollback::{convert_vterm_attrs, RingScrollback, ScrollbackLine};
 
 #[cfg(feature = "backend-libvterm")]
 struct CallbackContext {
@@ -39,6 +37,7 @@ pub struct LibvtermBackend {
     rows: u16,
     cols: u16,
     _callbacks: Box<vterm::VTermScreenCallbacks>,
+    palette: [(u8, u8, u8); 256],
 }
 
 #[cfg(not(feature = "backend-libvterm"))]
@@ -61,6 +60,30 @@ impl LibvtermBackend {
     fn convert_color_to_rgb(&self, col: &mut vterm::VTermColor) {
         unsafe {
             vterm::vterm_state_convert_color_to_rgb(self.vterm_state, col);
+        }
+    }
+
+    fn convert_color_with_palette(&self, c: &vterm::VTermColor) -> Color {
+        const VTERM_COLOR_IS_INDEXED: u8 = 0x01;
+        const VTERM_COLOR_IS_DEFAULT_FG: u8 = 0x02;
+        const VTERM_COLOR_IS_DEFAULT_BG: u8 = 0x04;
+
+        unsafe {
+            let type_ = c.type_;
+
+            if (type_ & VTERM_COLOR_IS_DEFAULT_FG) != 0 || (type_ & VTERM_COLOR_IS_DEFAULT_BG) != 0
+            {
+                return Color::Default;
+            }
+
+            if (type_ & VTERM_COLOR_IS_INDEXED) != 0 {
+                let idx = c.indexed.idx as usize;
+                let (r, g, b) = self.palette[idx];
+                return Color::Rgb(r, g, b);
+            }
+
+            let rgb = c.rgb;
+            Color::Rgb(rgb.red, rgb.green, rgb.blue)
         }
     }
 }
@@ -337,6 +360,18 @@ impl VtBackend for LibvtermBackend {
             vterm::vterm_screen_enable_altscreen(screen, 1);
             vterm::vterm_screen_reset(screen, 1);
 
+            let mut palette = [(0u8, 0u8, 0u8); 256];
+            for i in 0..256 {
+                let mut color = vterm::VTermColor {
+                    indexed: vterm::VTermColorIndexed {
+                        type_: 0x01,
+                        idx: i as u8,
+                    },
+                };
+                vterm::vterm_state_convert_color_to_rgb(vterm_state, &mut color);
+                palette[i] = (color.rgb.red, color.rgb.green, color.rgb.blue);
+            }
+
             Ok(Self {
                 vt,
                 screen,
@@ -345,6 +380,7 @@ impl VtBackend for LibvtermBackend {
                 rows,
                 cols,
                 _callbacks: callbacks,
+                palette,
             })
         }
         #[cfg(not(feature = "backend-libvterm"))]
@@ -405,8 +441,8 @@ impl VtBackend for LibvtermBackend {
                 i += 1;
             }
 
-            let fg = convert_vterm_color_with_state(&cell.fg, self.vterm_state);
-            let bg = convert_vterm_color_with_state(&cell.bg, self.vterm_state);
+            let fg = self.convert_color_with_palette(&cell.fg);
+            let bg = self.convert_color_with_palette(&cell.bg);
             let attrs = convert_vterm_attrs(&cell.attrs);
 
             Cell {
@@ -600,6 +636,70 @@ impl VtBackend for LibvtermBackend {
     #[cfg(not(feature = "backend-libvterm"))]
     fn scrollback_len(&self) -> usize {
         0
+    }
+
+    #[cfg(feature = "backend-libvterm")]
+    fn get_rows_batch(&self, start_row: i32, end_row: i32) -> Vec<Vec<Cell>> {
+        unsafe {
+            let cols = self.cols;
+            (start_row..end_row)
+                .map(|row| {
+                    if row < 0 {
+                        let guard = self.ctx().state.read();
+                        let index = (-row - 1) as usize;
+                        if let Some(line) = guard.scrollback.get(index) {
+                            line.cells.clone()
+                        } else {
+                            vec![
+                                Cell {
+                                    char: ' ',
+                                    width: 1,
+                                    fg: Color::Default,
+                                    bg: Color::Default,
+                                    attrs: CellAttrs::empty(),
+                                };
+                                cols as usize
+                            ]
+                        }
+                    } else {
+                        (0..cols)
+                            .map(|col| {
+                                let mut cell = std::mem::zeroed::<vterm::VTermScreenCell>();
+                                vterm::vterm_screen_get_cell(
+                                    self.screen,
+                                    vterm::VTermPos {
+                                        row: row as c_int,
+                                        col: col as c_int,
+                                    },
+                                    &mut cell,
+                                );
+
+                                let mut chars = ['\0'; 6];
+                                let mut i = 0;
+                                while i < 6 && cell.chars[i] != 0 {
+                                    if let Some(c) = std::char::from_u32(cell.chars[i]) {
+                                        chars[i] = c;
+                                    }
+                                    i += 1;
+                                }
+
+                                let fg = self.convert_color_with_palette(&cell.fg);
+                                let bg = self.convert_color_with_palette(&cell.bg);
+                                let attrs = convert_vterm_attrs(&cell.attrs);
+
+                                Cell {
+                                    char: chars[0],
+                                    width: cell.width as u8,
+                                    fg,
+                                    bg,
+                                    attrs,
+                                }
+                            })
+                            .collect()
+                    }
+                })
+                .collect()
+        }
     }
 }
 
