@@ -419,6 +419,47 @@ macro_rules! with_term_read {
     }};
 }
 
+#[defun(name = "vtermrs--get-color")]
+fn get_color<'a>(env: &'a Env, idx: i64, _args: Value<'a>) -> Result<Value<'a>> {
+    const COLORS: [&str; 16] = [
+        "#000000", "#E00000", "#00E000", "#E0E000", "#0000E0", "#E000E0", "#00E0E0", "#E0E0E0",
+        "#808080", "#FF0000", "#00FF00", "#FFFF00", "#0000FF", "#FF00FF", "#00FFFF", "#FFFFFF",
+    ];
+    let i = ((idx % 16) + 16) % 16;
+    COLORS[i as usize].into_lisp(env)
+}
+
+#[defun(name = "vtermrs--goto-line")]
+fn goto_line(env: &Env, line: i64) -> Result<Value<'_>> {
+    let l = if line < 1 { 1 } else { line };
+    env.call("goto-line", [l.into_lisp(env)?])?;
+    Ok(env.intern("nil")?)
+}
+
+#[defun(name = "vtermrs--delete-lines")]
+fn delete_lines(env: &Env, line: i64, count: i64) -> Result<Value<'_>> {
+    let l = if line < 1 { 1 } else { line };
+    let c = if count < 0 { 0 } else { count };
+    env.call("goto-line", [l.into_lisp(env)?])?;
+    let start = env.call("line-beginning-position", [])?;
+    env.call("forward-line", [c.into_lisp(env)?])?;
+    let end = env.call("line-beginning-position", [])?;
+    env.call("delete-region", [start, end])?;
+    Ok(env.intern("nil")?)
+}
+
+#[defun(name = "vtermrs--insert")]
+fn insert_strings<'a>(env: &'a Env, objects: Value<'a>) -> Result<Value<'a>> {
+    let len = env.call("length", [objects])?.into_rust::<i64>()?;
+    for i in 0..len {
+        let obj = env.call("nth", [i.into_lisp(env)?, objects])?;
+        if let Ok(s) = obj.into_rust::<String>() {
+            env.call("insert", [s.into_lisp(env)?])?;
+        }
+    }
+    Ok(env.intern("nil")?)
+}
+
 #[defun]
 fn send_string<'a>(env: &'a Env, term_handle: Value<'a>, input: String) -> Result<Value<'a>> {
     let ptr = term_handle.get_user_ptr()?;

@@ -19,20 +19,30 @@
 (defvar vterm-bench-dir (file-name-directory (or load-file-name buffer-file-name)))
 (add-to-list 'load-path (expand-file-name ".." vterm-bench-dir))
 
-(require 'vterm-module)
+;; Prefer original C vterm; fallback to vtermrs-compat when unavailable.
+(if (not (require 'vterm-module nil 'noerror))
+    (require 'vtermrs-compat))
 
-;; Stub functions for standalone testing
+;; Stub functions for standalone testing (minimal no-op implementations)
 (unless (fboundp 'vterm--flush-output)
   (defun vterm--flush-output (_output) nil))
 (unless (fboundp 'vterm--invalidate)
   (defun vterm--invalidate () nil))
 (unless (fboundp 'vterm--get-color)
-  (defun vterm--get-color (idx _args)
-    (nth (mod idx 16)
-         '("#000000" "#E00000" "#00E000" "#E0E000"
-           "#0000E0" "#E000E0" "#00E0E0" "#E0E0E0"
-           "#808080" "#FF0000" "#00FF00" "#FFFF00"
-           "#0000FF" "#FF00FF" "#00FFFF" "#FFFFFF"))))
+  ;; Accept any arg list; first arg is idx like C vterm.
+  (defun vterm--get-color (&rest args)
+    (let ((idx (or (car args) 0)))
+      (nth (mod idx 16)
+           '("#000000" "#E00000" "#00E000" "#E0E000"
+             "#0000E0" "#E000E0" "#00E0E0" "#E0E0E0"
+             "#808080" "#FF0000" "#00FF00" "#FFFF00"
+             "#0000FF" "#FF00FF" "#00FFFF" "#FFFFFF")))))
+(unless (fboundp 'vterm--insert)
+  (defun vterm--insert (&rest _args) nil))
+(unless (fboundp 'vterm--goto-line)
+  (defun vterm--goto-line (&rest _args) nil))
+(unless (fboundp 'vterm--delete-lines)
+  (defun vterm--delete-lines (&rest _args) nil))
 
 ;;; ============================================================
 ;;; Report Data Storage

@@ -39,7 +39,9 @@ echo -e "${GREEN}[INFO] Using $BUILD_TYPE build${NC}"
 echo ""
 
 LIBVTERM_PATH=""
-if [ -d "$HOME/.emacs.d/straight/build/vterm" ]; then
+if [ -d "$HOME/.config/emacs/.local/straight/build-30.2/vterm" ]; then
+	LIBVTERM_PATH="$HOME/.config/emacs/.local/straight/build-30.2/vterm"
+elif [ -d "$HOME/.emacs.d/straight/build/vterm" ]; then
 	LIBVTERM_PATH="$HOME/.emacs.d/straight/build/vterm"
 elif ls -d "$HOME/.emacs.d/elpa/vterm-"* >/dev/null 2>&1; then
 	LIBVTERM_PATH=$(ls -d "$HOME/.emacs.d/elpa/vterm-"* 2>/dev/null | head -1)
@@ -48,7 +50,8 @@ fi
 if [ -n "$LIBVTERM_PATH" ] && [ -f "$LIBVTERM_PATH/vterm-module.so" ]; then
 	echo -e "${GREEN}[INFO] Found emacs-libvterm at: $LIBVTERM_PATH${NC}"
 else
-	echo -e "${YELLOW}[INFO] emacs-libvterm not found. Proceeding with vtermrs-only benchmarks.${NC}"
+	echo -e "${RED}[ERROR] emacs-libvterm (vterm-module.so) not found. Install original vterm or set LIBVTERM_PATH.${NC}"
+	exit 1
 fi
 
 echo ""
@@ -60,6 +63,7 @@ echo ""
 emacs -Q \
 	-L "$PROJECT_ROOT" \
 	-L "$PROJECT_ROOT/benchmark" \
+	-L "$LIBVTERM_PATH" \
 	--batch \
 	-l ert \
 	-l vterm-bench.el \
