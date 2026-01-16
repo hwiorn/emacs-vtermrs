@@ -317,9 +317,10 @@ ARGS is ignored (for compatibility)."
     (when (buffer-live-p buf)
       (with-current-buffer buf
         (when vtermrs--term
-          (vtermrs--write-input vtermrs--term input)
-          (vtermrs--update vtermrs--term)
-          (vtermrs--schedule-render))))))
+          (let ((inhibit-read-only t))
+            (vtermrs--write-input vtermrs--term input)
+            (vtermrs--update vtermrs--term)
+            (vtermrs--schedule-render)))))))
 
 ;;; ============================================================
 ;;; Key Handling
