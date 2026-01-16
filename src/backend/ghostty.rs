@@ -233,6 +233,7 @@ impl VtBackend for GhosttyBackend {
         self.cols = cols;
         self.full_redraw = true;
         self.is_invalidated = true;
+        *self.row_cache.borrow_mut() = None;
         Ok(())
     }
 
