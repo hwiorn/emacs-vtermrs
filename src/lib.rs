@@ -12,6 +12,8 @@ mod io;
 mod renderer;
 mod scrollback;
 mod term;
+#[cfg(test)]
+mod tests;
 mod utils;
 
 use crate::backend::libvterm::LibvtermBackend;

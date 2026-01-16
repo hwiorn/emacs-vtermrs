@@ -168,6 +168,30 @@ impl BatchRenderer {
         height: i64,
         cols: u16,
     ) -> Result<()> {
+        // Synchronize with backend scrollback state
+        let backend_sb_len = backend.scrollback_len() as i64;
+
+        // If backend scrollback differs from our tracking, we need to resync
+        if backend_sb_len != self.sb_current {
+            eprintln!(
+                "[vtermrs] Scrollback desync detected: backend={}, renderer={}, pending={}",
+                backend_sb_len, self.sb_current, self.sb_pending
+            );
+
+            // Adjust sb_pending to match the actual difference
+            let actual_new_lines = backend_sb_len - self.sb_current;
+            if actual_new_lines > 0 {
+                self.sb_pending = actual_new_lines;
+            } else {
+                // Backend scrollback shrank (e.g., clear or popline)
+                // This shouldn't happen in normal operation, but handle it
+                eprintln!("[vtermrs] Backend scrollback shrank, forcing full redraw");
+                self.sb_current = backend_sb_len;
+                self.sb_pending = 0;
+                return Ok(());
+            }
+        }
+
         if self.sb_pending > 0 {
             let insert_linenr = self.sb_current + 1;
             self.goto_line(env, insert_linenr)?;
