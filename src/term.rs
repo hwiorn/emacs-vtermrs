@@ -4,9 +4,9 @@ use anyhow::Result;
 use parking_lot::{Mutex, RwLock};
 use std::sync::Arc;
 
-use crate::backend::VtBackend;
 use crate::backend::libvterm::LibvtermBackend;
-use crate::event::{SharedEventChannel, TermEvent, create_event_channel};
+use crate::backend::VtBackend;
+use crate::event::{create_event_channel, SharedEventChannel, TermEvent};
 use crate::renderer::BatchRenderer;
 
 pub struct Term {

@@ -1,11 +1,11 @@
 #![allow(dead_code)]
 
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{unbounded, Receiver, Sender};
 use std::fs::File;
 use std::io::Write;
 use std::os::unix::io::{FromRawFd, RawFd};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub enum TermEvent {

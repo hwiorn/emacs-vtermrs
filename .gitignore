@@ -14,6 +14,9 @@ emacs-vtermrs.so
 emacs-vtermrs.dylib
 
 # Added
-/vendor
 /reference
 .DS_Store
+
+# Zig build artifacts
+.zig-cache/
+zig-out/

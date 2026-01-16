@@ -1,7 +1,11 @@
+[workspace]
+members = [".", "crates/ghostty_vt_sys", "crates/ghostty_vt"]
+resolver = "2"
+
 [package]
 name = "emacs-vtermrs"
 version = "0.1.0"
-edition = "2024"
+edition = "2021"
 authors = ["Tim Lee <hwiorn@gmail.com>"]
 description = "Emacs Vterm(e)rs: High-performance terminal emulator module for Emacs in Rust"
 
@@ -38,15 +42,17 @@ libc = "0.2"  # For SIGUSR1 signaling
 similar = "2.4"  # Text diff algorithm
 
 # Backend Options (Optional features)
-termwiz = { version = "0.22", optional = true }
-# libvterm is built from source (vendor/libvterm) or linked from system
-# ghostty = { git = "https://github.com/ghostty-org/ghostty", optional = true }
+termwiz = { version = "0.23", optional = true }
+vtparse = { version = "0.6", optional = true }
+alacritty_terminal = { version = "0.25", optional = true }
+ghostty_vt = { path = "crates/ghostty_vt", optional = true }
 
 [features]
 default = ["backend-libvterm"]
 backend-libvterm = []
-backend-ghostty = []
-backend-termwiz = ["dep:termwiz"]
+backend-ghostty = ["dep:ghostty_vt"]
+backend-termwiz = ["dep:termwiz", "dep:vtparse"]
+backend-alacritty = ["dep:alacritty_terminal"]
 
 [build-dependencies]
 cc = "1.0"

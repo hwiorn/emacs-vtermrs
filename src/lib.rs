@@ -1,6 +1,6 @@
 use emacs::func::Manage;
 use emacs::raw::emacs_value;
-use emacs::{Env, IntoLisp, Result, Value, defun};
+use emacs::{defun, Env, IntoLisp, Result, Value};
 use parking_lot::RwLock;
 use std::ffi::c_void;
 use std::os::unix::io::RawFd;

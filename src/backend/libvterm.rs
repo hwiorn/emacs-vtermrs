@@ -9,7 +9,7 @@ use super::vterm_ffi as vterm;
 use crate::event::{EventSender, TermEvent};
 #[cfg(feature = "backend-libvterm")]
 use crate::scrollback::{
-    RingScrollback, ScrollbackLine, convert_vterm_attrs, convert_vterm_color_with_state,
+    convert_vterm_attrs, convert_vterm_color_with_state, RingScrollback, ScrollbackLine,
 };
 
 #[cfg(feature = "backend-libvterm")]

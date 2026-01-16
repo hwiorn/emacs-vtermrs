@@ -618,12 +618,60 @@ emacs-vtermrs/
    Key press → vterm--update → libvterm keyboard → output_read() → vterm--flush-output → Shell stdin
    ```
 
-### 8.2 구현 완료 항목
+### 8.2 VT Backend 구현 상태
+
+| Backend | 상태 | 설명 | 사용 방법 |
+|---------|------|------|-----------|
+| **libvterm** | ✅ 완료 | C 라이브러리 FFI 래핑, 안정적이고 완전한 VT100/ANSI 지원 | `(setq vtermrs-backend "libvterm")` (기본값) |
+| **ghostty** | 🔧 빌드 가능 | `libghostty-vt` 라이브러리 빌드 스크립트 제공. VT 파싱 API만 제공 (OSC, SGR, Key encoding) | `./build_ghostty.sh` 실행 후 사용 |
+| **alacritty** | 🚧 보류 | API 변경으로 인한 호환성 문제. `Term`, `Grid`, `SizeInfo` 등의 API 재조사 필요 | 향후 구현 예정 |
+| **termwiz** | 🚧 보류 | `Surface`는 렌더링용이며 VT 파싱 기능 없음. 별도 파서 통합 필요 | 향후 구현 예정 |
+
+**Ghostty 빌드 방법:**
+```bash
+# ghostty 라이브러리 빌드 (Zig 0.15.2 필요, mise로 자동 설치)
+./build_ghostty.sh
+
+# cargo build 시 환경변수 설정
+export GHOSTTY_LOCATION=$(pwd)/ghostty-lib/lib
+cargo build --features backend-ghostty
+```
+
+**Backend 선택 메커니즘:**
+```elisp
+;; vtermrs.el에서 설정
+(setq vtermrs-backend "libvterm")  ; 기본값
+(setq vtermrs-backend "ghostty")   ; 미구현 시 libvterm으로 폴백
+(setq vtermrs-backend "alacritty") ; 미구현 시 libvterm으로 폴백
+```
+
+**현재 권장사항:**
+- **프로덕션 사용**: `libvterm` (유일한 완전 구현 백엔드)
+- **개발/테스트**: 다른 백엔드는 구현 완료 후 사용 가능
+
+**Ghostty 백엔드 참고사항:**
+- `libghostty-vt`는 저수준 파싱 API만 제공 (OSC, SGR, Key encoding)
+- 터미널 상태 관리 (screen grid, cursor, scrollback)는 C API로 노출되지 않음
+- 완전한 VT 백엔드로 사용하려면 추가 구현 필요
+
+**Ghostty 라이브러리 구조:**
+| 라이브러리 | 기능 | macOS 빌드 | 비고 |
+|-----------|------|------------|------|
+| `libghostty-vt` | VT 파싱만 (OSC, SGR, Key) | ✅ 가능 | 터미널 상태 관리 없음 |
+| `libghostty` | 전체 터미널 (상태 관리 포함) | ❌ 불가 | Metal/GUI 의존성 필수 |
+
+`libghostty` (전체 라이브러리)는 Metal 렌더링과 강하게 결합되어 있어 macOS에서 headless 빌드가 불가능합니다.
+Linux에서는 빌드 가능하지만 macOS에서 실행할 수 없습니다.
+
+### 8.3 구현 완료 항목
 
 | 항목 | 파일 | 설명 |
 |------|------|------|
 | VtBackend trait | `src/backend/mod.rs` | 추상화된 VT 백엔드 인터페이스 |
-| LibvtermBackend | `src/backend/libvterm.rs` | libvterm FFI 래핑 |
+| LibvtermBackend | `src/backend/libvterm.rs` | libvterm FFI 래핑 (완전 구현) |
+| GhosttyBackend | `src/backend/ghostty.rs` | 스텁 구현 (향후 작업) |
+| AlacrittyBackend | `src/backend/alacritty.rs` | 부분 구현 (API 호환성 문제) |
+| TermwizBackend | `src/backend/termwiz.rs` | 스텁 구현 (파서 통합 필요) |
 | Ring buffer scrollback | `src/scrollback.rs` | O(1) push/pop 스크롤백 |
 | Event channel | `src/event.rs` | crossbeam 기반 비동기 이벤트 |
 | Batch renderer | `src/renderer.rs` | 다양한 렌더링 전략 (normal, row-diff, char-diff) |
@@ -632,7 +680,7 @@ emacs-vtermrs/
 | vtermrs-compat.el | `vtermrs-compat.el` | vterm.el 호환 레이어 |
 | ERT 테스트 | `test/vterm-test.el` | 105개 테스트 케이스 |
 
-### 8.3 libvterm 콜백 구현 상태
+### 8.4 libvterm 콜백 구현 상태
 
 | 콜백 | 상태 | 이벤트 |
 |------|------|--------|
@@ -646,7 +694,7 @@ emacs-vtermrs/
 | sb_popline | ✅ | 스크롤백 복원 |
 | sb_clear | ✅ | 스크롤백 초기화 |
 
-### 8.4 Thread-Safety 설계
+### 8.5 Thread-Safety 설계
 
 | 컴포넌트 | Thread-Safe | 구현 방식 |
 |----------|-------------|-----------|
@@ -665,7 +713,7 @@ let snapshot = backend.snapshot_screen();  // 단일 스레드에서 수집
     .collect()
 ```
 
-### 8.5 vterm.el 수정 사항
+### 8.6 vterm.el 수정 사항
 
 `vterm-send-key` 함수에서 `vterm--update` 반환값을 process에 전송하도록 수정:
 
@@ -678,7 +726,7 @@ let snapshot = backend.snapshot_screen();  // 단일 스레드에서 수집
     ...))
 ```
 
-### 8.6 vterm.el 추가 수정 사항
+**추가 수정 사항:**
 
 `vterm--filter` 함수에서 `vterm--invalidate` 호출 추가:
 
@@ -711,7 +759,7 @@ vtermrs.el에서 shell을 시작할 때 반드시 `stty sane` 설정이 필요�
 - 터미널에서 `\n`은 커서를 아래로만 이동시키고, column 0으로 리셋하지 않음
 - 결과적으로 출력이 계단식으로 표시되는 버그 발생
 
-### 8.8 알려진 이슈
+### 8.8 알려진 이슈 및 향후 작업
 
 1. ~~**Shell이 시작되지 않는 문제**~~: 해결됨. `vterm-send-key`에서 키보드 출력을 process에 전송하고, `vterm--filter`에서 `vterm--invalidate` 호출.
 
@@ -726,6 +774,12 @@ vtermrs.el에서 shell을 시작할 때 반드시 `stty sane` 설정이 필요�
    - **현재 상태**: `accept-process-output`으로 키 입력 후 즉시 shell 응답을 처리하도록 개선했으나, `redisplay`가 키 반복 중에는 실행되지 않음
    - **근본 원인**: Emacs의 `redisplay`는 pending input이 있으면 화면 갱신을 건너뜀
    - **향후 조사 필요**: 원본 C vterm의 동작 방식 분석
+
+6. **Alternative Backend 구현 과제**:
+   - **Ghostty**: `ghostty-sys` 크레이트가 `GHOSTTY_LOCATION` 환경변수를 요구하며, Homebrew 설치에는 공유 라이브러리가 포함되지 않음. 소스에서 빌드하거나 정적 링크 방식 필요.
+   - **Alacritty**: `alacritty_terminal` 크레이트의 API가 크게 변경됨. `Term`, `Grid`, `SizeInfo` 등의 타입과 메서드 시그니처 재조사 필요.
+   - **Termwiz**: `Surface`는 렌더링 최적화용이며 VT 파싱 기능이 없음. 별도의 VT 파서(예: `vte` 크레이트) 통합 필요.
+   - **권장사항**: 현재 libvterm 백엔드가 안정적으로 작동하므로, 다른 백엔드는 특정 기능(예: 이미지 지원, 하이퍼링크)이 필요할 때 구현
 
 ### 8.9 테스트 실행 방법
 
