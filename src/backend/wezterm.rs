@@ -37,6 +37,7 @@ pub struct WeztermBackend {
     event_tx: Option<EventSender>,
     prev_scrollback_len: usize,
     damage: DamageRegion,
+    last_render_seqno: usize,
 }
 
 #[cfg(not(feature = "backend-wezterm"))]
@@ -106,12 +107,47 @@ impl WeztermBackend {
         cell_attrs
     }
 
-    fn mark_screen_dirty(&mut self) {
-        self.damage = DamageRegion {
-            start_row: 0,
-            end_row: self.rows,
-            is_full_redraw: true,
-        };
+    fn compute_damage(&mut self) {
+        let terminal = self.terminal.read();
+        let current_seqno = terminal.current_seqno();
+
+        if self.last_render_seqno == current_seqno {
+            self.damage = DamageRegion {
+                start_row: self.rows,
+                end_row: 0,
+                is_full_redraw: false,
+            };
+            return;
+        }
+
+        let screen = terminal.screen();
+        let visible_range = 0..(self.rows as isize);
+        let changed_rows = screen.get_changed_stable_rows(visible_range, self.last_render_seqno);
+
+        drop(terminal);
+        self.last_render_seqno = current_seqno;
+
+        if changed_rows.is_empty() {
+            self.damage = DamageRegion {
+                start_row: self.rows,
+                end_row: 0,
+                is_full_redraw: false,
+            };
+        } else if changed_rows.len() as u16 >= self.rows / 2 {
+            self.damage = DamageRegion {
+                start_row: 0,
+                end_row: self.rows,
+                is_full_redraw: true,
+            };
+        } else {
+            let min_row = *changed_rows.iter().min().unwrap_or(&0) as u16;
+            let max_row = (*changed_rows.iter().max().unwrap_or(&0) + 1) as u16;
+            self.damage = DamageRegion {
+                start_row: min_row,
+                end_row: max_row.min(self.rows),
+                is_full_redraw: false,
+            };
+        }
     }
 }
 
@@ -156,6 +192,7 @@ impl VtBackend for WeztermBackend {
                 end_row: rows,
                 is_full_redraw: true,
             },
+            last_render_seqno: 0,
         })
     }
 
@@ -185,7 +222,7 @@ impl VtBackend for WeztermBackend {
             }
         }
 
-        self.mark_screen_dirty();
+        self.compute_damage();
         self.is_invalidated = true;
         Ok(())
     }
@@ -252,6 +289,7 @@ impl VtBackend for WeztermBackend {
 
         self.rows = rows;
         self.cols = cols;
+        self.last_render_seqno = 0;
         self.damage = DamageRegion {
             start_row: 0,
             end_row: rows,

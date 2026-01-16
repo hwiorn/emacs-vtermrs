@@ -206,7 +206,13 @@ impl BatchRenderer {
         let is_full =
             damage.is_full_redraw || (damage.start_row == 0 && damage.end_row >= height as u16);
 
-        if is_full {
+        if self.alt_screen {
+            if is_full {
+                self.refresh_screen_text_property(env, backend, height as i32, cols)?;
+            } else {
+                self.refresh_damaged_rows_text_property(env, backend, damage, cols)?;
+            }
+        } else if is_full {
             env.call("erase-buffer", [])?;
             env.call("remove-overlays", [])?;
 
@@ -339,6 +345,118 @@ impl BatchRenderer {
         }
 
         Ok(())
+    }
+
+    fn refresh_damaged_rows_text_property(
+        &self,
+        env: &Env,
+        backend: &dyn VtBackend,
+        damage: &DamageRegion,
+        cols: u16,
+    ) -> Result<()> {
+        let start_row = damage.start_row as i32;
+        let end_row = damage.end_row as i32;
+
+        if end_row <= start_row {
+            return Ok(());
+        }
+
+        for row in start_row..end_row {
+            let linenr = self.row_to_linenr(row);
+            self.goto_line(env, linenr)?;
+
+            let line_start: i64 = env.call("point", [])?.into_rust()?;
+            let line_end: i64 = env.call("line-end-position", [])?.into_rust()?;
+
+            env.call(
+                "remove-text-properties",
+                [
+                    line_start.into_lisp(env)?,
+                    line_end.into_lisp(env)?,
+                    env.call("list", [env.intern("face")?, env.intern("nil")?])?,
+                ],
+            )?;
+            env.call(
+                "delete-region",
+                [line_start.into_lisp(env)?, line_end.into_lisp(env)?],
+            )?;
+
+            let (text, spans) = self.render_row_text_property(backend, row, cols);
+            env.call("insert", [text.as_str().into_lisp(env)?])?;
+
+            let row_start = line_start as usize;
+            for (start, end, fg, bg, attrs) in spans {
+                let face = self.build_face(env, &fg, &bg, &attrs)?;
+                if face.is_not_nil() {
+                    let start_pos = (row_start + start) as i64;
+                    let end_pos = (row_start + end) as i64;
+                    env.call(
+                        "put-text-property",
+                        [
+                            start_pos.into_lisp(env)?,
+                            end_pos.into_lisp(env)?,
+                            env.intern("face")?,
+                            face,
+                        ],
+                    )?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn render_row_text_property(
+        &self,
+        backend: &dyn VtBackend,
+        row: i32,
+        cols: u16,
+    ) -> (String, Vec<(usize, usize, Color, Color, CellAttrs)>) {
+        let mut text = String::with_capacity(cols as usize);
+        let mut spans: Vec<(usize, usize, Color, Color, CellAttrs)> = Vec::new();
+
+        let mut col = 0u16;
+        let mut pos = 0usize;
+        let mut span_start = 0usize;
+        let mut last_fg = Color::Default;
+        let mut last_bg = Color::Default;
+        let mut last_attrs = CellAttrs::empty();
+        let mut first_cell = true;
+
+        while col < cols {
+            let cell = backend.get_cell(row, col);
+
+            if !first_cell && (cell.fg != last_fg || cell.bg != last_bg || cell.attrs != last_attrs)
+            {
+                if pos > span_start {
+                    spans.push((
+                        span_start,
+                        pos,
+                        last_fg.clone(),
+                        last_bg.clone(),
+                        last_attrs,
+                    ));
+                }
+                span_start = pos;
+            }
+
+            last_fg = cell.fg.clone();
+            last_bg = cell.bg.clone();
+            last_attrs = cell.attrs;
+            first_cell = false;
+
+            let ch = if cell.char == '\0' { ' ' } else { cell.char };
+            text.push(ch);
+            pos += ch.len_utf8();
+
+            col += cell.width.max(1) as u16;
+        }
+
+        if pos > span_start {
+            spans.push((span_start, pos, last_fg, last_bg, last_attrs));
+        }
+
+        (text, spans)
     }
 
     fn delete_overlays_in_region(&self, env: &Env, start_row: i32, end_row: i32) -> Result<()> {
