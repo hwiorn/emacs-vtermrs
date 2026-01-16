@@ -452,9 +452,7 @@ With prefix ARG, prompt for shell command."
          (buf (get-buffer-create buf-name)))
     (with-current-buffer buf
       (vtermrs-mode)
-      (let* ((width (max (or (window-body-width) 80) 1))
-             (height (max (or (window-body-height) 24) 1))
-             (term (vtermrs--new height width vtermrs-max-scrollback nil nil nil nil nil)))
+      (let* ((term (vtermrs--new 24 80 vtermrs-max-scrollback nil nil nil nil nil)))
         (setq vtermrs--term term)
         (let ((proc (make-process
                      :name "vtermrs"
@@ -464,23 +462,28 @@ With prefix ARG, prompt for shell command."
                      :sentinel #'vtermrs--sentinel
                      :connection-type 'pty)))
           (setq vtermrs--process proc)
-          (set-process-query-on-exit-flag proc nil)
-          (set-process-window-size proc height width))))
+          (set-process-query-on-exit-flag proc nil))))
     (switch-to-buffer buf)
+    (vtermrs--resize-to-window)
     buf))
+
+(defun vtermrs--resize-to-window ()
+  "Resize terminal to current window size."
+  (when (and vtermrs--term vtermrs--process (process-live-p vtermrs--process))
+    (let ((height (max (window-body-height) 1))
+          (width (max (window-body-width) 1)))
+      (set-process-window-size vtermrs--process height width)
+      (vtermrs--set-size vtermrs--term height width))))
 
 (defun vtermrs--window-size-change (frame)
   "Handle window size changes in FRAME."
   (dolist (win (window-list frame))
-    (let ((buf (window-buffer win)))
-      (when (buffer-live-p buf)
-        (with-current-buffer buf
-          (when (and vtermrs--term vtermrs--process
-                     (process-live-p vtermrs--process))
-            (let ((height (max (window-body-height win) 1))
-                  (width (max (window-body-width win) 1)))
-              (set-process-window-size vtermrs--process height width)
-              (vtermrs--set-size vtermrs--term height width))))))))
+    (with-selected-window win
+      (let ((buf (window-buffer win)))
+        (when (buffer-live-p buf)
+          (with-current-buffer buf
+            (when (derived-mode-p 'vtermrs-mode)
+              (vtermrs--resize-to-window))))))))
 
 (add-hook 'window-size-change-functions #'vtermrs--window-size-change)
 
