@@ -11,6 +11,13 @@ use anyhow::Result;
 use crate::event::EventSender;
 
 #[cfg(feature = "backend-ghostty")]
+struct RowCache {
+    row: i32,
+    chars: Vec<char>,
+    styles: Vec<ghostty_vt::CellStyle>,
+}
+
+#[cfg(feature = "backend-ghostty")]
 pub struct GhosttyBackend {
     terminal: Terminal,
     rows: u16,
@@ -20,6 +27,7 @@ pub struct GhosttyBackend {
     full_redraw: bool,
     is_invalidated: bool,
     event_tx: Option<EventSender>,
+    row_cache: std::cell::RefCell<Option<RowCache>>,
 }
 
 #[cfg(not(feature = "backend-ghostty"))]
@@ -87,6 +95,7 @@ impl VtBackend for GhosttyBackend {
             full_redraw: true,
             is_invalidated: true,
             event_tx: None,
+            row_cache: std::cell::RefCell::new(None),
         })
     }
 
@@ -99,6 +108,7 @@ impl VtBackend for GhosttyBackend {
             if !dirty.is_empty() {
                 self.dirty_rows = dirty;
                 self.is_invalidated = true;
+                *self.row_cache.borrow_mut() = None;
             }
         }
 
@@ -116,26 +126,35 @@ impl VtBackend for GhosttyBackend {
             };
         }
 
-        let row_text = self
-            .terminal
-            .dump_viewport_row(row as u16)
-            .unwrap_or_default();
-        let styles = self
-            .terminal
-            .dump_viewport_row_cell_styles(row as u16)
-            .unwrap_or_default();
+        let mut cache = self.row_cache.borrow_mut();
+        let need_fetch = cache.as_ref().map_or(true, |c| c.row != row);
 
-        let chars: Vec<char> = row_text.chars().collect();
-        let c = chars.get(col as usize).copied().unwrap_or(' ');
+        if need_fetch {
+            let row_text = self
+                .terminal
+                .dump_viewport_row(row as u16)
+                .unwrap_or_default();
+            let styles = self
+                .terminal
+                .dump_viewport_row_cell_styles(row as u16)
+                .unwrap_or_default();
 
-        let style = styles.get(col as usize);
+            *cache = Some(RowCache {
+                row,
+                chars: row_text.chars().collect(),
+                styles,
+            });
+        }
+
+        let cached = cache.as_ref().unwrap();
+        let c = cached.chars.get(col as usize).copied().unwrap_or(' ');
+        let style = cached.styles.get(col as usize);
 
         let (fg, bg, attrs) = if let Some(s) = style {
             let fg = Color::Rgb(s.fg.r, s.fg.g, s.fg.b);
             let bg = Color::Rgb(s.bg.r, s.bg.g, s.bg.b);
 
             let mut attrs = CellAttrs::empty();
-            // flags bitmask: 0x01=inverse, 0x02=bold, 0x04=italic, 0x08=underline, 0x10=faint, 0x20=invisible, 0x40=strikethrough
             if s.flags & 0x02 != 0 {
                 attrs |= CellAttrs::BOLD;
             }
