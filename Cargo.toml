@@ -51,7 +51,7 @@ wezterm-term = { package = "tattoy-wezterm-term", version = "0.1.0-fork.5", opti
 termwiz = { package = "tattoy-termwiz", version = "0.24.0-fork.2", optional = true }
 
 [features]
-default = ["backend-libvterm"]
+default = ["backend-libvterm", "backend-ghostty", "backend-wezterm"]
 backend-libvterm = []
 backend-ghostty = ["dep:ghostty_vt"]
 backend-wezterm = ["dep:wezterm-term", "dep:termwiz"]

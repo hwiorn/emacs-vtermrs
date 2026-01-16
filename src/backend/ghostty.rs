@@ -17,6 +17,8 @@ pub struct GhosttyBackend {
     full_redraw: bool,
     is_invalidated: bool,
     event_tx: Option<EventSender>,
+    default_fg: (u8, u8, u8),
+    default_bg: (u8, u8, u8),
 }
 
 #[cfg(not(feature = "backend-ghostty"))]
@@ -40,6 +42,8 @@ impl GhosttyBackend {
     }
 
     pub fn set_default_colors(&mut self, fg: (u8, u8, u8), bg: (u8, u8, u8)) {
+        self.default_fg = fg;
+        self.default_bg = bg;
         self.terminal.set_default_colors(
             ghostty_vt::Rgb {
                 r: fg.0,
@@ -52,6 +56,19 @@ impl GhosttyBackend {
                 b: bg.2,
             },
         );
+    }
+
+    fn normalize_color(&self, r: u8, g: u8, b: u8, is_fg: bool) -> Color {
+        let default = if is_fg {
+            self.default_fg
+        } else {
+            self.default_bg
+        };
+        if (r, g, b) == default {
+            Color::Default
+        } else {
+            Color::Rgb(r, g, b)
+        }
     }
 
     pub fn get_row_text(&self, row: u16) -> String {
@@ -90,8 +107,8 @@ impl GhosttyBackend {
 
     fn make_cell_from_style(&self, c: char, style: Option<&ghostty_vt::CellStyle>) -> Cell {
         let (fg, bg, attrs) = if let Some(s) = style {
-            let fg = Color::Rgb(s.fg.r, s.fg.g, s.fg.b);
-            let bg = Color::Rgb(s.bg.r, s.bg.g, s.bg.b);
+            let fg = self.normalize_color(s.fg.r, s.fg.g, s.fg.b, true);
+            let bg = self.normalize_color(s.bg.r, s.bg.g, s.bg.b, false);
 
             let mut attrs = CellAttrs::empty();
             if s.flags & 0x02 != 0 {
@@ -149,6 +166,8 @@ impl VtBackend for GhosttyBackend {
             full_redraw: true,
             is_invalidated: true,
             event_tx: None,
+            default_fg: (255, 255, 255),
+            default_bg: (0, 0, 0),
         })
     }
 
@@ -209,8 +228,8 @@ impl VtBackend for GhosttyBackend {
 
         let cell_data = self.terminal.get_cell_at(row as u16, col);
 
-        let fg = Color::Rgb(cell_data.fg.r, cell_data.fg.g, cell_data.fg.b);
-        let bg = Color::Rgb(cell_data.bg.r, cell_data.bg.g, cell_data.bg.b);
+        let fg = self.normalize_color(cell_data.fg.r, cell_data.fg.g, cell_data.fg.b, true);
+        let bg = self.normalize_color(cell_data.bg.r, cell_data.bg.g, cell_data.bg.b, false);
 
         let mut attrs = CellAttrs::empty();
         if cell_data.flags & 0x02 != 0 {
@@ -413,28 +432,97 @@ impl VtBackend for GhosttyBackend {
     }
 
     fn get_rows_batch(&self, start_row: i32, end_row: i32) -> Vec<Vec<Cell>> {
-        if start_row < 0 || end_row < 0 {
+        let cols = self.cols;
+
+        if start_row < 0 {
             return (start_row..end_row)
-                .map(|row| (0..self.cols).map(|col| self.get_cell(row, col)).collect())
+                .map(|row| {
+                    let sb_index = (-row - 1) as u32;
+                    let text = self
+                        .terminal
+                        .dump_scrollback_row(sb_index)
+                        .unwrap_or_default();
+                    let styles = self
+                        .terminal
+                        .dump_scrollback_row_cell_styles(sb_index)
+                        .unwrap_or_default();
+                    let chars: Vec<char> = text.chars().collect();
+
+                    (0..cols as usize)
+                        .map(|col| {
+                            let c = chars.get(col).copied().unwrap_or(' ');
+                            let style = styles.get(col);
+                            self.make_cell_from_style(c, style)
+                        })
+                        .collect()
+                })
                 .collect();
         }
 
-        let rows_data = self
+        let cells_data = self
             .terminal
-            .dump_viewport_rows_batch(start_row as u16, end_row as u16)
-            .unwrap_or_default();
+            .get_cells_batch(start_row as u16, end_row as u16, cols);
 
-        rows_data
-            .iter()
-            .map(|row_data| {
-                let styles = &row_data.styles;
-                row_data
-                    .text
-                    .chars()
-                    .enumerate()
-                    .map(|(col, c)| {
-                        let style = styles.get(col);
-                        self.make_cell_from_style(c, style)
+        if cells_data.is_empty() {
+            return (start_row..end_row)
+                .map(|_| {
+                    vec![
+                        Cell {
+                            char: ' ',
+                            width: 1,
+                            fg: Color::Default,
+                            bg: Color::Default,
+                            attrs: CellAttrs::empty(),
+                        };
+                        cols as usize
+                    ]
+                })
+                .collect();
+        }
+
+        cells_data
+            .chunks(cols as usize)
+            .map(|row_cells| {
+                row_cells
+                    .iter()
+                    .map(|cell_data| {
+                        let fg = self.normalize_color(
+                            cell_data.fg.r,
+                            cell_data.fg.g,
+                            cell_data.fg.b,
+                            true,
+                        );
+                        let bg = self.normalize_color(
+                            cell_data.bg.r,
+                            cell_data.bg.g,
+                            cell_data.bg.b,
+                            false,
+                        );
+
+                        let mut attrs = CellAttrs::empty();
+                        if cell_data.flags & 0x02 != 0 {
+                            attrs |= CellAttrs::BOLD;
+                        }
+                        if cell_data.flags & 0x04 != 0 {
+                            attrs |= CellAttrs::ITALIC;
+                        }
+                        if cell_data.flags & 0x08 != 0 {
+                            attrs |= CellAttrs::UNDERLINE;
+                        }
+                        if cell_data.flags & 0x01 != 0 {
+                            attrs |= CellAttrs::REVERSE;
+                        }
+                        if cell_data.flags & 0x40 != 0 {
+                            attrs |= CellAttrs::STRIKE;
+                        }
+
+                        Cell {
+                            char: cell_data.char,
+                            width: cell_data.width,
+                            fg,
+                            bg,
+                            attrs,
+                        }
                     })
                     .collect()
             })

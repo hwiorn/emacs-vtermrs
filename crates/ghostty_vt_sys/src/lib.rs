@@ -142,6 +142,15 @@ unsafe extern "C" {
         col: u16,
     ) -> ghostty_vt_cell_data_t;
 
+    /// Get all cells in a row range as a flat CellData array
+    /// Returns (end_row - start_row) * cols cells
+    /// Much faster than calling get_cell_at for each cell
+    pub fn ghostty_vt_terminal_get_cells_batch(
+        terminal: *mut core::ffi::c_void,
+        start_row: u16,
+        end_row: u16,
+    ) -> ghostty_vt_bytes_t;
+
     /// Get row with text and styles combined in one call
     /// Format: [text_len: u32][text: u8...][padding][styles: CellStyle...]
     pub fn ghostty_vt_terminal_dump_viewport_row_combined(

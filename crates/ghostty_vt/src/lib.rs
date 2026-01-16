@@ -449,6 +449,66 @@ impl Terminal {
         }
     }
 
+    pub fn get_cells_batch(&self, start_row: u16, end_row: u16, cols: u16) -> Vec<CellData> {
+        let bytes = unsafe {
+            ghostty_vt_sys::ghostty_vt_terminal_get_cells_batch(
+                self.ptr.as_ptr(),
+                start_row,
+                end_row,
+            )
+        };
+
+        if bytes.ptr.is_null() || bytes.len == 0 {
+            return Vec::new();
+        }
+
+        let cell_size = std::mem::size_of::<ghostty_vt_sys::ghostty_vt_cell_data_t>();
+        let num_cells = bytes.len / cell_size;
+        let expected_cells = (end_row - start_row) as usize * cols as usize;
+
+        if num_cells != expected_cells {
+            unsafe { ghostty_vt_sys::ghostty_vt_bytes_free(bytes) };
+            return Vec::new();
+        }
+
+        let raw_cells = unsafe {
+            std::slice::from_raw_parts(
+                bytes.ptr as *const ghostty_vt_sys::ghostty_vt_cell_data_t,
+                num_cells,
+            )
+        };
+
+        let result: Vec<CellData> = raw_cells
+            .iter()
+            .map(|raw| {
+                let char_slice = &raw.char_bytes[..raw.char_len as usize];
+                let c = std::str::from_utf8(char_slice)
+                    .ok()
+                    .and_then(|s| s.chars().next())
+                    .unwrap_or(' ');
+
+                CellData {
+                    char: c,
+                    width: raw.width,
+                    fg: Rgb {
+                        r: raw.fg_r,
+                        g: raw.fg_g,
+                        b: raw.fg_b,
+                    },
+                    bg: Rgb {
+                        r: raw.bg_r,
+                        g: raw.bg_g,
+                        b: raw.bg_b,
+                    },
+                    flags: raw.flags,
+                }
+            })
+            .collect();
+
+        unsafe { ghostty_vt_sys::ghostty_vt_bytes_free(bytes) };
+        result
+    }
+
     pub fn dump_viewport_row_combined(&self, row: u16) -> Result<RowData, Error> {
         let bytes = unsafe {
             ghostty_vt_sys::ghostty_vt_terminal_dump_viewport_row_combined(self.ptr.as_ptr(), row)

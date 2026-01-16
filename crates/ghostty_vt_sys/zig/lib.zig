@@ -867,6 +867,132 @@ export fn ghostty_vt_terminal_get_cell_at(
     };
 }
 
+/// Returns a flat array of CellData for all cells in the specified row range.
+/// Format: [row0_col0, row0_col1, ..., row0_colN, row1_col0, ...]
+/// Total cells = (end_row - start_row) * cols
+/// Caller must free with ghostty_vt_free_bytes.
+export fn ghostty_vt_terminal_get_cells_batch(
+    terminal_ptr: ?*anyopaque,
+    start_row: u16,
+    end_row: u16,
+) callconv(.C) ghostty_vt_bytes_t {
+    if (terminal_ptr == null or start_row >= end_row) return .{ .ptr = null, .len = 0 };
+    const handle: *TerminalHandle = @ptrCast(@alignCast(terminal_ptr.?));
+
+    const cols = handle.terminal.screen.pages.cols;
+    const rows = end_row - start_row;
+    const total_cells = @as(usize, rows) * @as(usize, cols);
+
+    const alloc = std.heap.c_allocator;
+    const out = alloc.alloc(CellData, total_cells) catch return .{ .ptr = null, .len = 0 };
+    errdefer alloc.free(out);
+
+    const default_fg = handle.default_fg;
+    const default_bg = handle.default_bg;
+    const palette = &handle.terminal.color_palette.colors;
+
+    var idx: usize = 0;
+    var row: u16 = start_row;
+    while (row < end_row) : (row += 1) {
+        const row_pt: terminal.point.Point = .{ .viewport = .{ .x = 0, .y = row } };
+        const row_pin = handle.terminal.screen.pages.pin(row_pt);
+
+        if (row_pin) |pin| {
+            const cells = pin.cells(.all);
+            for (cells) |*cell| {
+                var char_bytes: [4]u8 = .{ ' ', 0, 0, 0 };
+                var char_len: u8 = 1;
+                var width: u8 = 1;
+
+                if (cell.hasText()) {
+                    const cp = cell.codepoint();
+                    if (cp != 0) {
+                        char_len = std.unicode.utf8Encode(cp, &char_bytes) catch 1;
+                    }
+                    width = if (cell.wide == .wide) 2 else 1;
+                }
+
+                // Use the row pin directly to get style - no need to re-pin for each cell
+                const s = pin.style(cell);
+                var fg = s.fg(.{ .default = default_fg, .palette = palette, .bold = null });
+                var bg = s.bg(cell, palette) orelse default_bg;
+
+                var flags: u8 = 0;
+                if (s.flags.inverse) flags |= 0x01;
+                if (s.flags.bold) flags |= 0x02;
+                if (s.flags.italic) flags |= 0x04;
+                if (s.flags.underline != .none) flags |= 0x08;
+                if (s.flags.faint) flags |= 0x10;
+                if (s.flags.invisible) flags |= 0x20;
+                if (s.flags.strikethrough) flags |= 0x40;
+
+                if (s.flags.inverse) {
+                    const tmp = fg;
+                    fg = bg;
+                    bg = tmp;
+                }
+                if (s.flags.invisible) {
+                    fg = bg;
+                }
+
+                out[idx] = .{
+                    .char_bytes = char_bytes,
+                    .char_len = char_len,
+                    .width = width,
+                    .fg_r = fg.r,
+                    .fg_g = fg.g,
+                    .fg_b = fg.b,
+                    .bg_r = bg.r,
+                    .bg_g = bg.g,
+                    .bg_b = bg.b,
+                    .flags = flags,
+                    .reserved = 0,
+                };
+                idx += 1;
+            }
+            // Fill remaining columns if row has fewer cells
+            while (idx < (@as(usize, row - start_row + 1) * @as(usize, cols))) : (idx += 1) {
+                out[idx] = .{
+                    .char_bytes = .{ ' ', 0, 0, 0 },
+                    .char_len = 1,
+                    .width = 1,
+                    .fg_r = default_fg.r,
+                    .fg_g = default_fg.g,
+                    .fg_b = default_fg.b,
+                    .bg_r = default_bg.r,
+                    .bg_g = default_bg.g,
+                    .bg_b = default_bg.b,
+                    .flags = 0,
+                    .reserved = 0,
+                };
+            }
+        } else {
+            // Empty row - fill with spaces
+            const row_end = @as(usize, row - start_row + 1) * @as(usize, cols);
+            while (idx < row_end) : (idx += 1) {
+                out[idx] = .{
+                    .char_bytes = .{ ' ', 0, 0, 0 },
+                    .char_len = 1,
+                    .width = 1,
+                    .fg_r = default_fg.r,
+                    .fg_g = default_fg.g,
+                    .fg_b = default_fg.b,
+                    .bg_r = default_bg.r,
+                    .bg_g = default_bg.g,
+                    .bg_b = default_bg.b,
+                    .flags = 0,
+                    .reserved = 0,
+                };
+            }
+        }
+    }
+
+    return .{
+        .ptr = @ptrCast(out.ptr),
+        .len = total_cells * @sizeOf(CellData),
+    };
+}
+
 export fn ghostty_vt_terminal_dump_viewport_row_combined(
     terminal_ptr: ?*anyopaque,
     row: u16,

@@ -88,6 +88,28 @@ fn bench_large_output<B: VtBackend>(name: &str) {
     );
 }
 
+fn bench_get_rows_batch<B: VtBackend>(name: &str) {
+    let mut backend = B::new(ROWS, COLS).expect("Failed to create backend");
+
+    backend
+        .process_input(b"Hello, World!\r\n\x1b[32mGreen text\x1b[0m\r\n")
+        .unwrap();
+
+    let start = Instant::now();
+    for _ in 0..ITERATIONS {
+        let _ = backend.get_rows_batch(0, ROWS as i32);
+    }
+    let elapsed = start.elapsed();
+
+    println!(
+        "{}: get_rows_batch {} iterations in {:?} ({:.2} ops/sec)",
+        name,
+        ITERATIONS,
+        elapsed,
+        ITERATIONS as f64 / elapsed.as_secs_f64()
+    );
+}
+
 fn bench_resize<B: VtBackend>(name: &str) {
     let mut backend = B::new(ROWS, COLS).expect("Failed to create backend");
 
@@ -191,9 +213,66 @@ fn test_keyboard<B: VtBackend>(name: &str) {
     );
 }
 
+fn compare_cells<B: VtBackend>(name: &str) {
+    let mut backend = B::new(ROWS, COLS).expect("Failed to create backend");
+
+    backend
+        .process_input(b"Hello\x1b[32mGreen\x1b[0m World\r\n")
+        .unwrap();
+
+    let rows = backend.get_rows_batch(0, 1);
+    if let Some(row) = rows.first() {
+        let mut style_changes = 0;
+        let mut last_fg = backend::Color::Default;
+        let mut last_bg = backend::Color::Default;
+
+        for (i, cell) in row.iter().enumerate().take(20) {
+            if cell.fg != last_fg || cell.bg != last_bg {
+                style_changes += 1;
+                last_fg = cell.fg.clone();
+                last_bg = cell.bg.clone();
+            }
+            print!("{}: {:?}/{:?} ", i, cell.fg, cell.bg);
+        }
+        println!();
+        println!(
+            "{}: {} style changes in first 20 cells",
+            name, style_changes
+        );
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let run_keyboard_test = args.iter().any(|a| a == "--keyboard" || a == "-k");
+    let run_cell_compare = args.iter().any(|a| a == "--cells" || a == "-c");
+
+    if run_cell_compare {
+        println!("=== Cell Comparison Test ===\n");
+
+        #[cfg(feature = "backend-libvterm")]
+        {
+            use backend::libvterm::LibvtermBackend;
+            compare_cells::<LibvtermBackend>("libvterm");
+            println!();
+        }
+
+        #[cfg(feature = "backend-ghostty")]
+        {
+            use backend::ghostty::GhosttyBackend;
+            compare_cells::<GhosttyBackend>("ghostty");
+            println!();
+        }
+
+        #[cfg(feature = "backend-wezterm")]
+        {
+            use backend::wezterm::WeztermBackend;
+            compare_cells::<WeztermBackend>("wezterm");
+            println!();
+        }
+
+        return;
+    }
 
     if run_keyboard_test {
         println!("=== Keyboard Encoding Test ===\n");
@@ -230,6 +309,7 @@ fn main() {
         println!("--- LibvtermBackend ---");
         bench_process_input::<LibvtermBackend>("libvterm");
         bench_get_cell::<LibvtermBackend>("libvterm");
+        bench_get_rows_batch::<LibvtermBackend>("libvterm");
         bench_large_output::<LibvtermBackend>("libvterm");
         bench_resize::<LibvtermBackend>("libvterm");
         println!();
@@ -241,6 +321,7 @@ fn main() {
         println!("--- GhosttyBackend ---");
         bench_process_input::<GhosttyBackend>("ghostty");
         bench_get_cell::<GhosttyBackend>("ghostty");
+        bench_get_rows_batch::<GhosttyBackend>("ghostty");
         bench_large_output::<GhosttyBackend>("ghostty");
         bench_resize::<GhosttyBackend>("ghostty");
         println!();
@@ -252,6 +333,7 @@ fn main() {
         println!("--- WeztermBackend ---");
         bench_process_input::<WeztermBackend>("wezterm");
         bench_get_cell::<WeztermBackend>("wezterm");
+        bench_get_rows_batch::<WeztermBackend>("wezterm");
         bench_large_output::<WeztermBackend>("wezterm");
         bench_resize::<WeztermBackend>("wezterm");
         println!();

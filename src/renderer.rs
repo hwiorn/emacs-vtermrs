@@ -216,9 +216,11 @@ impl BatchRenderer {
             env.call("erase-buffer", [])?;
             env.call("remove-overlays", [])?;
 
-            for row in 0..height as i32 {
-                self.render_line(env, backend, row, cols)?;
-                if row < height as i32 - 1 {
+            // Batch fetch all rows at once
+            let all_rows = backend.get_rows_batch(0, height as i32);
+            for (row_idx, row_cells) in all_rows.iter().enumerate() {
+                self.render_line_from_cells(env, row_cells, cols)?;
+                if row_idx < all_rows.len() - 1 {
                     env.call("insert", ["\n".into_lisp(env)?])?;
                 }
             }
@@ -243,7 +245,10 @@ impl BatchRenderer {
             return Ok(());
         }
 
-        for row in start_row..end_row {
+        let all_rows = backend.get_rows_batch(start_row, end_row);
+
+        for (idx, row_cells) in all_rows.iter().enumerate() {
+            let row = start_row + idx as i32;
             let linenr = self.row_to_linenr(row);
             self.goto_line(env, linenr)?;
 
@@ -253,7 +258,7 @@ impl BatchRenderer {
             env.call("remove-overlays", [line_start.into_lisp(env)?, line_end])?;
             env.call("delete-region", [line_start.into_lisp(env)?, line_end])?;
 
-            self.render_line(env, backend, row, cols)?;
+            self.render_line_from_cells(env, row_cells, cols)?;
         }
 
         Ok(())
@@ -568,6 +573,42 @@ impl BatchRenderer {
             None => return Ok(()),
         };
 
+        if row_cells.is_empty() {
+            return Ok(());
+        }
+
+        let mut col = 0usize;
+        let mut last_cell = row_cells[0].clone();
+        let mut span_start_pos: i64 = env.call("point", [])?.into_rust()?;
+        let mut buffer = String::with_capacity(cols as usize * 4);
+
+        while col < row_cells.len() && col < cols as usize {
+            let cell = &row_cells[col];
+
+            if !self.compare_cells(cell, &last_cell) && !buffer.is_empty() {
+                env.call("insert", [buffer.as_str().into_lisp(env)?])?;
+                let current_pos: i64 = env.call("point", [])?.into_rust()?;
+                self.create_overlay(env, span_start_pos, current_pos, &last_cell)?;
+                span_start_pos = current_pos;
+                buffer.clear();
+            }
+
+            last_cell = cell.clone();
+            let ch = if cell.char == '\0' { ' ' } else { cell.char };
+            buffer.push(ch);
+            col += cell.width.max(1) as usize;
+        }
+
+        if !buffer.is_empty() {
+            env.call("insert", [buffer.as_str().into_lisp(env)?])?;
+            let current_pos: i64 = env.call("point", [])?.into_rust()?;
+            self.create_overlay(env, span_start_pos, current_pos, &last_cell)?;
+        }
+
+        Ok(())
+    }
+
+    fn render_line_from_cells(&self, env: &Env, row_cells: &[Cell], cols: u16) -> Result<()> {
         if row_cells.is_empty() {
             return Ok(());
         }
