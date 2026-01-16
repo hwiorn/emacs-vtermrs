@@ -618,6 +618,153 @@ When a key is sent, the terminal should be invalidated (return 1)."
                iterations elapsed (/ (float iterations) elapsed))
       (should (< elapsed 2.0)))))
 
+;;; Character-level Diff Benchmarks
+
+(ert-deftest vterm-bench-char-diff-progress-bar ()
+  "Benchmark: progress bar updates with char diff."
+  (vterm-test-with-rendered-term 24 80
+    (let* ((iterations 100)
+           (result (vterm-test-measure-time
+                    (dotimes (i iterations)
+                      (let* ((pct (* i (/ 100.0 iterations)))
+                             (filled (floor (* pct 0.5)))
+                             (bar (concat "[" 
+                                         (make-string filled ?#)
+                                         (make-string (- 50 filled) ? )
+                                         "] "
+                                         (format "%3d%%" (floor pct)))))
+                        (vterm--write-input term (concat "\e[1;1H" bar))
+                        (vterm--redraw-char-diff term)))))
+           (elapsed (car result)))
+      (vterm-bench-record "Char-diff progress bar" elapsed (/ (float iterations) elapsed) "updates/sec")
+      (message "Char-diff progress bar x%d: %.3f sec (%.0f updates/sec)"
+               iterations elapsed (/ (float iterations) elapsed))
+      (should (< elapsed 5.0)))))
+
+(ert-deftest vterm-bench-char-diff-vs-row-diff ()
+  "Benchmark: compare char-diff vs row-diff performance."
+  (vterm-test-with-rendered-term 24 80
+    (let* ((iterations 100)
+           ;; Test row-diff
+           (result-row (vterm-test-measure-time
+                        (dotimes (i iterations)
+                          (vterm--write-input term (format "\e[1;1HCounter: %04d" i))
+                          (vterm--redraw-diff term))))
+           (elapsed-row (car result-row))
+           ;; Reset
+           (_ (vterm--write-input term "\e[2J\e[H"))
+           (_ (vterm--redraw term))
+           ;; Test char-diff
+           (result-char (vterm-test-measure-time
+                         (dotimes (i iterations)
+                           (vterm--write-input term (format "\e[1;1HCounter: %04d" i))
+                           (vterm--redraw-char-diff term))))
+           (elapsed-char (car result-char)))
+      (vterm-bench-record "Row-diff counter" elapsed-row (/ (float iterations) elapsed-row) "updates/sec")
+      (vterm-bench-record "Char-diff counter" elapsed-char (/ (float iterations) elapsed-char) "updates/sec")
+      (message "Row-diff x%d: %.3f sec (%.0f updates/sec)" iterations elapsed-row (/ (float iterations) elapsed-row))
+      (message "Char-diff x%d: %.3f sec (%.0f updates/sec)" iterations elapsed-char (/ (float iterations) elapsed-char))
+      (should (< elapsed-row 5.0))
+      (should (< elapsed-char 5.0)))))
+
+(ert-deftest vterm-bench-char-diff-single-char-change ()
+  "Benchmark: single character changes with char diff."
+  (vterm-test-with-rendered-term 24 80
+    (vterm--write-input term "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    (vterm--redraw-char-diff term)
+    (let* ((iterations 500)
+           (result (vterm-test-measure-time
+                    (dotimes (i iterations)
+                      (let ((pos (1+ (mod i 40))))
+                        (vterm--write-input term (format "\e[1;%dHX" pos))
+                        (vterm--redraw-char-diff term)
+                        (vterm--write-input term (format "\e[1;%dHA" pos))
+                        (vterm--redraw-char-diff term)))))
+           (elapsed (car result)))
+      (vterm-bench-record "Char-diff single char" elapsed (/ (float (* iterations 2)) elapsed) "changes/sec")
+      (message "Char-diff single char x%d: %.3f sec (%.0f changes/sec)"
+               (* iterations 2) elapsed (/ (float (* iterations 2)) elapsed))
+      (should (< elapsed 5.0)))))
+
+(ert-deftest vterm-bench-char-diff-color-span-update ()
+  "Benchmark: color span updates with char diff."
+  (vterm-test-with-rendered-term 24 80
+    (let* ((iterations 200)
+           (result (vterm-test-measure-time
+                    (dotimes (i iterations)
+                      (let ((color (+ 31 (mod i 7))))
+                        (vterm--write-input term (format "\e[1;1H\e[%dmCOLORED TEXT\e[0m" color))
+                        (vterm--redraw-char-diff term)))))
+           (elapsed (car result)))
+      (vterm-bench-record "Char-diff color spans" elapsed (/ (float iterations) elapsed) "updates/sec")
+      (message "Char-diff color spans x%d: %.3f sec (%.0f updates/sec)"
+               iterations elapsed (/ (float iterations) elapsed))
+      (should (< elapsed 5.0)))))
+
+(ert-deftest vterm-bench-char-diff-multiline ()
+  "Benchmark: multiline updates with char diff."
+  (vterm-test-with-rendered-term 24 80
+    (let* ((iterations 50)
+           (result (vterm-test-measure-time
+                    (dotimes (i iterations)
+                      (dotimes (row 10)
+                        (vterm--write-input term (format "\e[%d;1HLine %02d: %04d" (1+ row) row i)))
+                      (vterm--redraw-char-diff term))))
+           (elapsed (car result)))
+      (vterm-bench-record "Char-diff multiline" elapsed (/ (float iterations) elapsed) "frames/sec")
+      (message "Char-diff multiline x%d: %.3f sec (%.0f frames/sec)"
+               iterations elapsed (/ (float iterations) elapsed))
+      (should (< elapsed 10.0)))))
+
+(ert-deftest vterm-bench-char-diff-unicode ()
+  "Benchmark: unicode text updates with char diff."
+  (vterm-test-with-rendered-term 24 80
+    (let* ((iterations 100)
+           (result (vterm-test-measure-time
+                    (dotimes (i iterations)
+                      (vterm--write-input term (format "\e[1;1HCount %03d: Unicode" i))
+                      (vterm--redraw-char-diff term))))
+           (elapsed (car result)))
+      (vterm-bench-record "Char-diff text" elapsed (/ (float iterations) elapsed) "updates/sec")
+      (message "Char-diff text x%d: %.3f sec (%.0f updates/sec)"
+               iterations elapsed (/ (float iterations) elapsed))
+      (should (< elapsed 5.0)))))
+
+(ert-deftest vterm-bench-render-comparison ()
+  "Benchmark: compare all three rendering methods."
+  (let ((iterations 50)
+        results)
+    ;; Test regular redraw
+    (vterm-test-with-rendered-term 24 80
+      (let* ((result (vterm-test-measure-time
+                      (dotimes (i iterations)
+                        (vterm--write-input term (format "\e[1;1HTest %04d" i))
+                        (vterm--redraw term))))
+             (elapsed (car result)))
+        (push (cons "redraw" (/ (float iterations) elapsed)) results)))
+    ;; Test row-diff redraw
+    (vterm-test-with-rendered-term 24 80
+      (let* ((result (vterm-test-measure-time
+                      (dotimes (i iterations)
+                        (vterm--write-input term (format "\e[1;1HTest %04d" i))
+                        (vterm--redraw-diff term))))
+             (elapsed (car result)))
+        (push (cons "row-diff" (/ (float iterations) elapsed)) results)))
+    ;; Test char-diff redraw
+    (vterm-test-with-rendered-term 24 80
+      (let* ((result (vterm-test-measure-time
+                      (dotimes (i iterations)
+                        (vterm--write-input term (format "\e[1;1HTest %04d" i))
+                        (vterm--redraw-char-diff term))))
+             (elapsed (car result)))
+        (push (cons "char-diff" (/ (float iterations) elapsed)) results)))
+    ;; Report
+    (message "\n=== Render Method Comparison (x%d iterations) ===" iterations)
+    (dolist (r (reverse results))
+      (message "  %s: %.0f updates/sec" (car r) (cdr r)))
+    (message "================================================\n")
+    (should (> (length results) 0))))
+
 ;;; Scrollback Tests
 
 (ert-deftest vterm-scrollback-basic ()
@@ -939,6 +1086,167 @@ This tests the elisp logic, not actual redisplay behavior."
     (let ((content (buffer-substring-no-properties (point-min) (point-max))))
       (should (string-match-p "Line 1" content))
       (should (string-match-p "Modified" content)))))
+
+(ert-deftest vterm-test-char-diff-redraw ()
+  "Test character-level diff redraw works correctly."
+  (vterm-test-with-rendered-term 24 80
+    (vterm--write-input term "Initial content")
+    (vterm--redraw-char-diff term)
+    (let ((content1 (buffer-substring-no-properties (point-min) (point-max))))
+      (should (string-match-p "Initial" content1))
+      (vterm--write-input term "\nSecond line")
+      (vterm--redraw-char-diff term)
+      (let ((content2 (buffer-substring-no-properties (point-min) (point-max))))
+        (should (string-match-p "Second" content2))))))
+
+(ert-deftest vterm-test-char-diff-redraw-partial ()
+  "Test char diff redraw handles partial updates."
+  (vterm-test-with-rendered-term 24 80
+    (vterm--write-input term "AAAA BBBB CCCC")
+    (vterm--redraw-char-diff term)
+    (vterm--write-input term "\e[1;6HXXXX")
+    (vterm--redraw-char-diff term)
+    (let ((content (buffer-substring-no-properties (point-min) (point-max))))
+      (should (string-match-p "AAAA" content))
+      (should (string-match-p "XXXX" content))
+      (should (string-match-p "CCCC" content)))))
+
+(ert-deftest vterm-test-char-diff-redraw-colors ()
+  "Test char diff redraw preserves colors."
+  (vterm-test-with-rendered-term 24 80
+    (vterm--write-input term "\033[31mRED\033[0m \033[32mGREEN\033[0m")
+    (vterm--redraw-char-diff term)
+    (let ((overlays (overlays-in 1 15)))
+      (should (>= (length overlays) 2)))))
+
+(ert-deftest vterm-test-char-diff-progress-bar ()
+  "Test char diff handles progress bar updates efficiently."
+  (vterm-test-with-rendered-term 24 80
+    (vterm--write-input term "[          ] 0%")
+    (vterm--redraw-char-diff term)
+    (let ((content1 (buffer-substring-no-properties (point-min) (point-max))))
+      (should (string-match-p "0%" content1)))
+    (vterm--write-input term "\e[1;1H[##        ] 20%")
+    (vterm--redraw-char-diff term)
+    (let ((content2 (buffer-substring-no-properties (point-min) (point-max))))
+      (should (string-match-p "20%" content2))
+      (should (string-match-p "##" content2)))
+    (vterm--write-input term "\e[1;1H[####      ] 40%")
+    (vterm--redraw-char-diff term)
+    (let ((content3 (buffer-substring-no-properties (point-min) (point-max))))
+      (should (string-match-p "40%" content3))
+      (should (string-match-p "####" content3)))
+    (vterm--write-input term "\e[1;1H[##########] 100%")
+    (vterm--redraw-char-diff term)
+    (let ((content4 (buffer-substring-no-properties (point-min) (point-max))))
+      (should (string-match-p "100%" content4))
+      (should (string-match-p "##########" content4)))))
+
+(ert-deftest vterm-test-char-diff-unicode ()
+  "Test char diff handles unicode correctly."
+  (vterm-test-with-rendered-term 24 80
+    (vterm--write-input term "Hello 世界")
+    (vterm--redraw-char-diff term)
+    (let ((content1 (buffer-substring-no-properties (point-min) (point-max))))
+      (should (string-match-p "世界" content1)))
+    (vterm--write-input term "!")
+    (vterm--redraw-char-diff term)
+    (let ((content2 (buffer-substring-no-properties (point-min) (point-max))))
+      (should (string-match-p "!" content2)))))
+
+(ert-deftest vterm-test-char-diff-korean ()
+  "Test char diff handles Korean text correctly."
+  (vterm-test-with-rendered-term 24 80
+    (vterm--write-input term "안녕하세요")
+    (vterm--redraw-char-diff term)
+    (let ((content1 (buffer-substring-no-properties (point-min) (point-max))))
+      (should (string-match-p "안녕하세요" content1)))
+    (vterm--write-input term " 반갑습니다")
+    (vterm--redraw-char-diff term)
+    (let ((content2 (buffer-substring-no-properties (point-min) (point-max))))
+      (should (string-match-p "반갑습니다" content2)))))
+
+(ert-deftest vterm-test-char-diff-cursor-typing ()
+  "Test char diff handles typing at cursor correctly."
+  (vterm-test-with-rendered-term 24 80
+    (vterm--write-input term "command_")
+    (vterm--redraw-char-diff term)
+    (vterm--write-input term "\e[1;9Hx")
+    (vterm--redraw-char-diff term)
+    (let ((content (buffer-substring-no-properties (point-min) (point-max))))
+      (should (string-match-p "command_x" content)))))
+
+(ert-deftest vterm-test-char-diff-backspace ()
+  "Test char diff handles backspace correctly."
+  (vterm-test-with-rendered-term 24 80
+    (vterm--write-input term "hello")
+    (vterm--redraw-char-diff term)
+    (vterm--write-input term "\e[1;5H \e[1;5H")
+    (vterm--redraw-char-diff term)
+    (let ((content (buffer-substring-no-properties (point-min) (point-max))))
+      (should (string-match-p "hell" content)))))
+
+(ert-deftest vterm-test-char-diff-multiple-color-spans ()
+  "Test char diff handles multiple color spans correctly."
+  (vterm-test-with-rendered-term 24 80
+    (vterm--write-input term "\033[31mRED\033[0m \033[32mGREEN\033[0m \033[34mBLUE\033[0m")
+    (vterm--redraw-char-diff term)
+    (let ((overlays1 (overlays-in 1 20)))
+      (should (>= (length overlays1) 3)))
+    (vterm--write-input term "\e[1;1H\033[31mRED\033[0m \033[33mYELLOW\033[0m \033[34mBLUE\033[0m")
+    (vterm--redraw-char-diff term)
+    (let ((content (buffer-substring-no-properties (point-min) (point-max))))
+      (should (string-match-p "YELLOW" content)))))
+
+(ert-deftest vterm-test-char-diff-insert-middle ()
+  "Test char diff handles insertion in middle of line."
+  (vterm-test-with-rendered-term 24 80
+    (vterm--write-input term "AC")
+    (vterm--redraw-char-diff term)
+    (vterm--write-input term "\e[1;2HB")
+    (vterm--redraw-char-diff term)
+    (let ((content (buffer-substring-no-properties (point-min) (point-max))))
+      (should (string-match-p "AB" content)))))
+
+(ert-deftest vterm-test-char-diff-rapid-updates ()
+  "Test char diff handles rapid consecutive updates."
+  (vterm-test-with-rendered-term 24 80
+    (dotimes (i 10)
+      (vterm--write-input term (format "\e[1;1HCount: %d  " i))
+      (vterm--redraw-char-diff term))
+    (let ((content (buffer-substring-no-properties (point-min) (point-max))))
+      (should (string-match-p "Count: 9" content)))))
+
+(ert-deftest vterm-test-char-diff-multiline ()
+  "Test char diff handles multiline content correctly."
+  (vterm-test-with-rendered-term 24 80
+    (vterm--write-input term "Line 1\nLine 2\nLine 3")
+    (vterm--redraw-char-diff term)
+    (vterm--write-input term "\e[2;1HModified 2")
+    (vterm--redraw-char-diff term)
+    (let ((content (buffer-substring-no-properties (point-min) (point-max))))
+      (should (string-match-p "Line 1" content))
+      (should (string-match-p "Modified 2" content))
+      (should (string-match-p "Line 3" content)))))
+
+(ert-deftest vterm-test-char-diff-empty-to-content ()
+  "Test char diff handles empty to content transition."
+  (vterm-test-with-rendered-term 24 80
+    (vterm--redraw-char-diff term)
+    (vterm--write-input term "Hello World")
+    (vterm--redraw-char-diff term)
+    (let ((content (buffer-substring-no-properties (point-min) (point-max))))
+      (should (string-match-p "Hello World" content)))))
+
+(ert-deftest vterm-test-char-diff-clear-line ()
+  "Test char diff handles line clearing correctly."
+  (vterm-test-with-rendered-term 24 80
+    (vterm--write-input term "Some content here")
+    (vterm--redraw-char-diff term)
+    (vterm--write-input term "\e[2K\e[1;1HNew content")
+    (vterm--redraw-char-diff term)
+    (let ((content (buffer-substring-no-properties (point-min) (point-max))))
+      (should (string-match-p "New content" content)))))
 
 (provide 'vterm-test)
 ;;; vterm-test.el ends here

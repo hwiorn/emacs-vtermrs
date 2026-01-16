@@ -469,6 +469,55 @@ fn redraw_diff<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
     env.intern("nil")
 }
 
+#[defun]
+fn redraw_char_diff<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
+    let ptr = term_handle.get_user_ptr()?;
+    let handle = unsafe { &*(ptr as *mut TermHandle) };
+    let term = handle.read();
+
+    let events = term.drain_events();
+    let mut sb_count = 0i64;
+    let mut alt_screen_change: Option<bool> = None;
+
+    for event in events {
+        match event {
+            crate::event::TermEvent::ScrollbackPush => sb_count += 1,
+            crate::event::TermEvent::AltScreenChanged(active) => alt_screen_change = Some(active),
+            _ => {}
+        }
+    }
+
+    let mut backend = term.backend.write();
+    let height = backend.get_rows() as i64;
+    let needs_render = backend.is_invalidated();
+
+    if needs_render {
+        let damage = backend.get_damage();
+        let mut renderer = term.renderer.lock();
+
+        if let Some(active) = alt_screen_change {
+            if renderer.set_alt_screen(active, height) {
+                renderer.clear_row_cache();
+            }
+        }
+
+        if sb_count > 0 && !renderer.is_alt_screen() {
+            renderer.add_scrollback_pending(sb_count);
+        }
+
+        if renderer.is_alt_screen() && damage.is_full_redraw {
+            renderer.render_and_flush(env, &*backend, &damage)?;
+        } else {
+            renderer.render_char_diff_and_flush(env, &*backend, &damage)?;
+        }
+
+        backend.clear_damage();
+        backend.clear_invalidated();
+    }
+
+    env.intern("nil")
+}
+
 #[repr(C)]
 struct EmacsEnv28 {
     size: isize,

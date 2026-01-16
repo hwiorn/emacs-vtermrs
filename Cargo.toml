@@ -35,6 +35,7 @@ parking_lot = "0.12" # Better RwLock/Mutex
 bitflags = "2.4"
 crossbeam-channel = "0.5"  # Lock-free MPSC channel
 libc = "0.2"  # For SIGUSR1 signaling
+similar = "2.4"  # Text diff algorithm
 
 # Backend Options (Optional features)
 termwiz = { version = "0.22", optional = true }

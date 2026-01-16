@@ -1,5 +1,6 @@
-use crate::backend::{Cell, CellAttrs, Color, CursorPos, DamageRegion, VtBackend};
+use crate::backend::{CellAttrs, Color, CursorPos, DamageRegion, VtBackend};
 use emacs::{Env, IntoLisp, Result, Value};
+use similar::{ChangeTag, TextDiff};
 
 /// Pre-rendered frame data for efficient Elisp application
 #[derive(Debug, Clone)]
@@ -24,8 +25,52 @@ struct RowHash {
     hash: u64,
     /// Actual content for verification
     content: String,
-    /// Face spans for this row
+    /// Face spans for this row: (byte_start, byte_end, face_spec)
     spans: Vec<(usize, usize, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RowDiff {
+    /// Row content changed - need full row replacement
+    ContentChanged(RowHash),
+    /// Only spans changed - can update overlays only
+    SpansChanged {
+        removed: Vec<(usize, usize)>,
+        added: Vec<(usize, usize, String)>,
+    },
+    /// No change
+    Unchanged,
+}
+
+/// Text operation for character-level diff
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextOp {
+    /// Delete text at [start, end) byte positions
+    Delete { start: usize, end: usize },
+    /// Insert text at byte offset
+    Insert { offset: usize, text: String },
+}
+
+/// Overlay operation for character-level diff
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OverlayOp {
+    /// Remove overlay at [start, end) byte positions
+    Remove { start: usize, end: usize },
+    /// Add overlay at [start, end) with face spec
+    Add {
+        start: usize,
+        end: usize,
+        face: String,
+    },
+}
+
+/// Character-level diff result for a single row
+#[derive(Debug, Clone)]
+pub struct CharDiff {
+    /// Text operations to apply (delete first, then insert)
+    pub text_ops: Vec<TextOp>,
+    /// Overlay operations to apply (remove first, then add)
+    pub overlay_ops: Vec<OverlayOp>,
 }
 
 pub struct BatchRenderer {
@@ -771,5 +816,833 @@ impl BatchRenderer {
 
     pub fn clear_row_cache(&mut self) {
         self.prev_rows.clear();
+    }
+
+    fn compute_text_diff(old: &str, new: &str) -> Vec<TextOp> {
+        if old == new {
+            return Vec::new();
+        }
+
+        let diff = TextDiff::from_chars(old, new);
+        let mut ops = Vec::new();
+        let mut old_pos = 0usize;
+
+        for change in diff.iter_all_changes() {
+            match change.tag() {
+                ChangeTag::Equal => {
+                    old_pos += change.value().len();
+                }
+                ChangeTag::Delete => {
+                    let len = change.value().len();
+                    ops.push(TextOp::Delete {
+                        start: old_pos,
+                        end: old_pos + len,
+                    });
+                    old_pos += len;
+                }
+                ChangeTag::Insert => {
+                    ops.push(TextOp::Insert {
+                        offset: old_pos,
+                        text: change.value().to_string(),
+                    });
+                }
+            }
+        }
+
+        Self::merge_text_ops(ops)
+    }
+
+    fn merge_text_ops(ops: Vec<TextOp>) -> Vec<TextOp> {
+        if ops.is_empty() {
+            return ops;
+        }
+
+        let mut merged = Vec::with_capacity(ops.len());
+        let mut iter = ops.into_iter().peekable();
+
+        while let Some(op) = iter.next() {
+            match op {
+                TextOp::Delete { start, end } => {
+                    let mut current_end = end;
+                    while let Some(TextOp::Delete {
+                        start: next_start,
+                        end: next_end,
+                    }) = iter.peek()
+                    {
+                        if *next_start == current_end {
+                            current_end = *next_end;
+                            iter.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    merged.push(TextOp::Delete {
+                        start,
+                        end: current_end,
+                    });
+                }
+                TextOp::Insert { offset, text } => {
+                    let mut current_text = text;
+                    while let Some(TextOp::Insert {
+                        offset: next_offset,
+                        text: next_text,
+                    }) = iter.peek()
+                    {
+                        if *next_offset == offset {
+                            current_text.push_str(next_text);
+                            iter.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    merged.push(TextOp::Insert {
+                        offset,
+                        text: current_text,
+                    });
+                }
+            }
+        }
+
+        merged
+    }
+
+    fn adjust_position_after_text_ops(pos: usize, text_ops: &[TextOp]) -> usize {
+        let mut adjusted = pos as isize;
+
+        for op in text_ops {
+            match op {
+                TextOp::Delete { start, end } => {
+                    if pos >= *end {
+                        adjusted -= (*end - *start) as isize;
+                    } else if pos > *start {
+                        adjusted -= (pos - *start) as isize;
+                    }
+                }
+                TextOp::Insert { offset, text } => {
+                    if pos >= *offset {
+                        adjusted += text.len() as isize;
+                    }
+                }
+            }
+        }
+
+        adjusted.max(0) as usize
+    }
+
+    fn compute_span_diff(
+        old_spans: &[(usize, usize, String)],
+        new_spans: &[(usize, usize, String)],
+        text_ops: &[TextOp],
+    ) -> Vec<OverlayOp> {
+        let adjusted_old: Vec<(usize, usize, String)> = old_spans
+            .iter()
+            .map(|(start, end, face)| {
+                let new_start = Self::adjust_position_after_text_ops(*start, text_ops);
+                let new_end = Self::adjust_position_after_text_ops(*end, text_ops);
+                (new_start, new_end, face.clone())
+            })
+            .filter(|(start, end, _)| start < end)
+            .collect();
+
+        let mut ops = Vec::new();
+
+        for (start, end, face) in &adjusted_old {
+            let still_exists = new_spans
+                .iter()
+                .any(|(ns, ne, nf)| ns == start && ne == end && nf == face);
+            if !still_exists {
+                ops.push(OverlayOp::Remove {
+                    start: *start,
+                    end: *end,
+                });
+            }
+        }
+
+        for (start, end, face) in new_spans {
+            let already_exists = adjusted_old
+                .iter()
+                .any(|(os, oe, of)| os == start && oe == end && of == face);
+            if !already_exists {
+                ops.push(OverlayOp::Add {
+                    start: *start,
+                    end: *end,
+                    face: face.clone(),
+                });
+            }
+        }
+
+        ops
+    }
+
+    fn compute_char_diff(prev: &RowHash, curr: &RowHash) -> CharDiff {
+        let text_ops = Self::compute_text_diff(&prev.content, &curr.content);
+        let overlay_ops = Self::compute_span_diff(&prev.spans, &curr.spans, &text_ops);
+
+        CharDiff {
+            text_ops,
+            overlay_ops,
+        }
+    }
+
+    fn compute_row_diff(&self, prev: &RowHash, curr: &RowHash) -> RowDiff {
+        if prev.content != curr.content {
+            return RowDiff::ContentChanged(curr.clone());
+        }
+
+        if prev.spans == curr.spans {
+            return RowDiff::Unchanged;
+        }
+
+        let mut removed = Vec::new();
+        let mut added = Vec::new();
+
+        for old_span in &prev.spans {
+            if !curr
+                .spans
+                .iter()
+                .any(|s| s.0 == old_span.0 && s.1 == old_span.1 && s.2 == old_span.2)
+            {
+                removed.push((old_span.0, old_span.1));
+            }
+        }
+
+        for new_span in &curr.spans {
+            if !prev
+                .spans
+                .iter()
+                .any(|s| s.0 == new_span.0 && s.1 == new_span.1 && s.2 == new_span.2)
+            {
+                added.push(new_span.clone());
+            }
+        }
+
+        if removed.is_empty() && added.is_empty() {
+            RowDiff::Unchanged
+        } else {
+            RowDiff::SpansChanged { removed, added }
+        }
+    }
+
+    pub fn render_cell_diff_and_flush(
+        &mut self,
+        env: &Env,
+        backend: &dyn VtBackend,
+        damage: &DamageRegion,
+    ) -> Result<()> {
+        let height = backend.get_rows() as i64;
+        let cols = backend.get_cols();
+        let cursor = backend.get_cursor();
+
+        if !self.initialized {
+            self.linenum = height;
+            self.sb_current = 0;
+            env.call("erase-buffer", [])?;
+            env.call("remove-overlays", [])?;
+            self.refresh_lines(env, backend, 0, height as i32, cols)?;
+            self.initialized = true;
+        }
+
+        self.refresh_scrollback(env, backend, height, cols)?;
+
+        let rows = backend.get_rows();
+        let start_row = damage.start_row.min(rows) as i32;
+        let end_row = damage.end_row.min(rows) as i32;
+
+        if self.prev_rows.len() != rows as usize {
+            self.prev_rows.resize(rows as usize, None);
+        }
+
+        for row in start_row..end_row {
+            let new_hash = self.render_row_to_hash(backend, row, cols);
+
+            let diff = match &self.prev_rows[row as usize] {
+                Some(prev) => self.compute_row_diff(prev, &new_hash),
+                None => RowDiff::ContentChanged(new_hash.clone()),
+            };
+
+            match diff {
+                RowDiff::Unchanged => {}
+                RowDiff::ContentChanged(row_hash) => {
+                    let linenr = self.row_to_linenr(row);
+                    self.goto_line(env, linenr)?;
+
+                    let line_start: i64 = env.call("point", [])?.into_rust()?;
+                    let line_end = env.call("line-end-position", [])?;
+                    env.call("remove-overlays", [line_start.into_lisp(env)?, line_end])?;
+                    env.call("delete-region", [line_start.into_lisp(env)?, line_end])?;
+
+                    env.call("insert", [row_hash.content.as_str().into_lisp(env)?])?;
+
+                    for (start, end, face_str) in &row_hash.spans {
+                        if !face_str.is_empty() {
+                            let span_start = line_start + *start as i64;
+                            let span_end = line_start + *end as i64;
+                            let face = self.parse_face_string(env, face_str)?;
+                            if face.is_not_nil() {
+                                let overlay = env.call(
+                                    "make-overlay",
+                                    [span_start.into_lisp(env)?, span_end.into_lisp(env)?],
+                                )?;
+                                env.call("overlay-put", [overlay, env.intern("face")?, face])?;
+                            }
+                        }
+                    }
+                }
+                RowDiff::SpansChanged { removed, added } => {
+                    let linenr = self.row_to_linenr(row);
+                    self.goto_line(env, linenr)?;
+                    let line_start: i64 = env.call("point", [])?.into_rust()?;
+
+                    for (start, end) in &removed {
+                        let span_start = line_start + *start as i64;
+                        let span_end = line_start + *end as i64;
+                        env.call(
+                            "remove-overlays",
+                            [span_start.into_lisp(env)?, span_end.into_lisp(env)?],
+                        )?;
+                    }
+
+                    for (start, end, face_str) in &added {
+                        if !face_str.is_empty() {
+                            let span_start = line_start + *start as i64;
+                            let span_end = line_start + *end as i64;
+                            let face = self.parse_face_string(env, face_str)?;
+                            if face.is_not_nil() {
+                                let overlay = env.call(
+                                    "make-overlay",
+                                    [span_start.into_lisp(env)?, span_end.into_lisp(env)?],
+                                )?;
+                                env.call("overlay-put", [overlay, env.intern("face")?, face])?;
+                            }
+                        }
+                    }
+                }
+            }
+
+            self.prev_rows[row as usize] = Some(new_hash);
+        }
+
+        self.adjust_cursor(env, cursor)?;
+        self.last_cursor = cursor;
+
+        Ok(())
+    }
+
+    pub fn render_char_diff_and_flush(
+        &mut self,
+        env: &Env,
+        backend: &dyn VtBackend,
+        damage: &DamageRegion,
+    ) -> Result<()> {
+        let height = backend.get_rows() as i64;
+        let cols = backend.get_cols();
+        let cursor = backend.get_cursor();
+
+        if !self.initialized {
+            self.linenum = height;
+            self.sb_current = 0;
+            env.call("erase-buffer", [])?;
+            env.call("remove-overlays", [])?;
+            self.refresh_lines(env, backend, 0, height as i32, cols)?;
+            self.initialized = true;
+        }
+
+        self.refresh_scrollback(env, backend, height, cols)?;
+
+        let rows = backend.get_rows();
+        let start_row = damage.start_row.min(rows) as i32;
+        let end_row = damage.end_row.min(rows) as i32;
+
+        if self.prev_rows.len() != rows as usize {
+            self.prev_rows.resize(rows as usize, None);
+        }
+
+        for row in start_row..end_row {
+            let new_hash = self.render_row_to_hash(backend, row, cols);
+
+            let char_diff = match &self.prev_rows[row as usize] {
+                Some(prev) => Self::compute_char_diff(prev, &new_hash),
+                None => CharDiff {
+                    text_ops: vec![TextOp::Insert {
+                        offset: 0,
+                        text: new_hash.content.clone(),
+                    }],
+                    overlay_ops: new_hash
+                        .spans
+                        .iter()
+                        .map(|(s, e, f)| OverlayOp::Add {
+                            start: *s,
+                            end: *e,
+                            face: f.clone(),
+                        })
+                        .collect(),
+                },
+            };
+
+            if char_diff.text_ops.is_empty() && char_diff.overlay_ops.is_empty() {
+                self.prev_rows[row as usize] = Some(new_hash);
+                continue;
+            }
+
+            let linenr = self.row_to_linenr(row);
+            self.goto_line(env, linenr)?;
+            let line_start: i64 = env.call("point", [])?.into_rust()?;
+
+            let mut offset_adjustment: isize = 0;
+
+            for op in &char_diff.text_ops {
+                match op {
+                    TextOp::Delete { start, end } => {
+                        let adj_start = (*start as isize + offset_adjustment).max(0) as i64;
+                        let adj_end = (*end as isize + offset_adjustment).max(0) as i64;
+                        let del_start = line_start + adj_start;
+                        let del_end = line_start + adj_end;
+                        env.call(
+                            "delete-region",
+                            [del_start.into_lisp(env)?, del_end.into_lisp(env)?],
+                        )?;
+                        offset_adjustment -= (end - start) as isize;
+                    }
+                    TextOp::Insert { offset, text } => {
+                        let adj_offset = (*offset as isize + offset_adjustment).max(0) as i64;
+                        let insert_pos = line_start + adj_offset;
+                        env.call("goto-char", [insert_pos.into_lisp(env)?])?;
+                        env.call("insert", [text.as_str().into_lisp(env)?])?;
+                        offset_adjustment += text.len() as isize;
+                    }
+                }
+            }
+
+            for op in &char_diff.overlay_ops {
+                match op {
+                    OverlayOp::Remove { start, end } => {
+                        let span_start = line_start + *start as i64;
+                        let span_end = line_start + *end as i64;
+                        env.call(
+                            "remove-overlays",
+                            [span_start.into_lisp(env)?, span_end.into_lisp(env)?],
+                        )?;
+                    }
+                    OverlayOp::Add { start, end, face } => {
+                        if !face.is_empty() {
+                            let span_start = line_start + *start as i64;
+                            let span_end = line_start + *end as i64;
+                            let face_val = self.parse_face_string(env, face)?;
+                            if face_val.is_not_nil() {
+                                let overlay = env.call(
+                                    "make-overlay",
+                                    [span_start.into_lisp(env)?, span_end.into_lisp(env)?],
+                                )?;
+                                env.call("overlay-put", [overlay, env.intern("face")?, face_val])?;
+                            }
+                        }
+                    }
+                }
+            }
+
+            self.prev_rows[row as usize] = Some(new_hash);
+        }
+
+        self.adjust_cursor(env, cursor)?;
+        self.last_cursor = cursor;
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_compute_text_diff_identical() {
+        let ops = BatchRenderer::compute_text_diff("hello", "hello");
+        assert!(ops.is_empty());
+    }
+
+    #[test]
+    fn test_compute_text_diff_simple_insert() {
+        let ops = BatchRenderer::compute_text_diff("helo", "hello");
+        assert_eq!(ops.len(), 1);
+        assert!(matches!(&ops[0], TextOp::Insert { offset: 3, text } if text == "l"));
+    }
+
+    #[test]
+    fn test_compute_text_diff_simple_delete() {
+        let ops = BatchRenderer::compute_text_diff("hello", "helo");
+        assert_eq!(ops.len(), 1);
+        assert!(matches!(&ops[0], TextOp::Delete { start: 3, end: 4 }));
+    }
+
+    #[test]
+    fn test_compute_text_diff_replace_single_char() {
+        let ops = BatchRenderer::compute_text_diff("cat", "bat");
+        assert!(!ops.is_empty());
+        let has_delete = ops.iter().any(|op| matches!(op, TextOp::Delete { .. }));
+        let has_insert = ops
+            .iter()
+            .any(|op| matches!(op, TextOp::Insert { text, .. } if text == "b"));
+        assert!(has_delete);
+        assert!(has_insert);
+    }
+
+    #[test]
+    fn test_compute_text_diff_progress_bar() {
+        let old = "[====      ] 40%";
+        let new = "[=====     ] 50%";
+        let ops = BatchRenderer::compute_text_diff(old, new);
+        assert!(!ops.is_empty());
+        let has_insert = ops.iter().any(|op| matches!(op, TextOp::Insert { .. }));
+        let has_delete = ops.iter().any(|op| matches!(op, TextOp::Delete { .. }));
+        assert!(has_insert || has_delete);
+    }
+
+    #[test]
+    fn test_compute_text_diff_unicode() {
+        let old = "Hello 世界";
+        let new = "Hello 世界!";
+        let ops = BatchRenderer::compute_text_diff(old, new);
+        assert_eq!(ops.len(), 1);
+        assert!(matches!(&ops[0], TextOp::Insert { text, .. } if text == "!"));
+    }
+
+    #[test]
+    fn test_compute_text_diff_unicode_replace() {
+        let old = "안녕하세요";
+        let new = "안녕하세용";
+        let ops = BatchRenderer::compute_text_diff(old, new);
+        assert!(!ops.is_empty());
+    }
+
+    #[test]
+    fn test_compute_text_diff_empty_to_content() {
+        let ops = BatchRenderer::compute_text_diff("", "hello");
+        assert_eq!(ops.len(), 1);
+        assert!(matches!(&ops[0], TextOp::Insert { offset: 0, text } if text == "hello"));
+    }
+
+    #[test]
+    fn test_compute_text_diff_content_to_empty() {
+        let ops = BatchRenderer::compute_text_diff("hello", "");
+        assert_eq!(ops.len(), 1);
+        assert!(matches!(&ops[0], TextOp::Delete { start: 0, end: 5 }));
+    }
+
+    #[test]
+    fn test_compute_text_diff_middle_insert() {
+        let ops = BatchRenderer::compute_text_diff("ac", "abc");
+        assert_eq!(ops.len(), 1);
+        assert!(matches!(&ops[0], TextOp::Insert { offset: 1, text } if text == "b"));
+    }
+
+    #[test]
+    fn test_compute_text_diff_middle_delete() {
+        let ops = BatchRenderer::compute_text_diff("abc", "ac");
+        assert_eq!(ops.len(), 1);
+        assert!(matches!(&ops[0], TextOp::Delete { start: 1, end: 2 }));
+    }
+
+    #[test]
+    fn test_compute_text_diff_multiple_changes() {
+        let old = "AAAA BBBB CCCC";
+        let new = "AAAA XXXX CCCC";
+        let ops = BatchRenderer::compute_text_diff(old, new);
+        assert!(!ops.is_empty());
+    }
+
+    #[test]
+    fn test_compute_text_diff_prefix_suffix_same() {
+        let old = "prefix_middle_suffix";
+        let new = "prefix_CHANGED_suffix";
+        let ops = BatchRenderer::compute_text_diff(old, new);
+        assert!(!ops.is_empty());
+    }
+
+    #[test]
+    fn test_merge_text_ops_consecutive_deletes() {
+        let ops = vec![
+            TextOp::Delete { start: 0, end: 1 },
+            TextOp::Delete { start: 1, end: 2 },
+            TextOp::Delete { start: 2, end: 3 },
+        ];
+        let merged = BatchRenderer::merge_text_ops(ops);
+        assert_eq!(merged.len(), 1);
+        assert!(matches!(&merged[0], TextOp::Delete { start: 0, end: 3 }));
+    }
+
+    #[test]
+    fn test_merge_text_ops_consecutive_inserts() {
+        let ops = vec![
+            TextOp::Insert {
+                offset: 5,
+                text: "a".to_string(),
+            },
+            TextOp::Insert {
+                offset: 5,
+                text: "b".to_string(),
+            },
+            TextOp::Insert {
+                offset: 5,
+                text: "c".to_string(),
+            },
+        ];
+        let merged = BatchRenderer::merge_text_ops(ops);
+        assert_eq!(merged.len(), 1);
+        assert!(matches!(&merged[0], TextOp::Insert { offset: 5, text } if text == "abc"));
+    }
+
+    #[test]
+    fn test_merge_text_ops_non_consecutive() {
+        let ops = vec![
+            TextOp::Delete { start: 0, end: 1 },
+            TextOp::Delete { start: 5, end: 6 },
+        ];
+        let merged = BatchRenderer::merge_text_ops(ops);
+        assert_eq!(merged.len(), 2);
+    }
+
+    #[test]
+    fn test_adjust_position_no_ops() {
+        let pos = BatchRenderer::adjust_position_after_text_ops(10, &[]);
+        assert_eq!(pos, 10);
+    }
+
+    #[test]
+    fn test_adjust_position_after_delete_before() {
+        let ops = vec![TextOp::Delete { start: 0, end: 5 }];
+        let pos = BatchRenderer::adjust_position_after_text_ops(10, &ops);
+        assert_eq!(pos, 5);
+    }
+
+    #[test]
+    fn test_adjust_position_after_delete_after() {
+        let ops = vec![TextOp::Delete { start: 15, end: 20 }];
+        let pos = BatchRenderer::adjust_position_after_text_ops(10, &ops);
+        assert_eq!(pos, 10);
+    }
+
+    #[test]
+    fn test_adjust_position_after_insert_before() {
+        let ops = vec![TextOp::Insert {
+            offset: 0,
+            text: "hello".to_string(),
+        }];
+        let pos = BatchRenderer::adjust_position_after_text_ops(10, &ops);
+        assert_eq!(pos, 15);
+    }
+
+    #[test]
+    fn test_adjust_position_after_insert_after() {
+        let ops = vec![TextOp::Insert {
+            offset: 15,
+            text: "hello".to_string(),
+        }];
+        let pos = BatchRenderer::adjust_position_after_text_ops(10, &ops);
+        assert_eq!(pos, 10);
+    }
+
+    #[test]
+    fn test_adjust_position_complex() {
+        let ops = vec![
+            TextOp::Delete { start: 0, end: 3 },
+            TextOp::Insert {
+                offset: 0,
+                text: "XX".to_string(),
+            },
+        ];
+        let pos = BatchRenderer::adjust_position_after_text_ops(10, &ops);
+        assert_eq!(pos, 9);
+    }
+
+    #[test]
+    fn test_compute_span_diff_no_change() {
+        let old = vec![(0, 5, "bold".to_string())];
+        let new = vec![(0, 5, "bold".to_string())];
+        let ops = BatchRenderer::compute_span_diff(&old, &new, &[]);
+        assert!(ops.is_empty());
+    }
+
+    #[test]
+    fn test_compute_span_diff_add_span() {
+        let old: Vec<(usize, usize, String)> = vec![];
+        let new = vec![(0, 5, "bold".to_string())];
+        let ops = BatchRenderer::compute_span_diff(&old, &new, &[]);
+        assert_eq!(ops.len(), 1);
+        assert!(matches!(&ops[0], OverlayOp::Add { start: 0, end: 5, face } if face == "bold"));
+    }
+
+    #[test]
+    fn test_compute_span_diff_remove_span() {
+        let old = vec![(0, 5, "bold".to_string())];
+        let new: Vec<(usize, usize, String)> = vec![];
+        let ops = BatchRenderer::compute_span_diff(&old, &new, &[]);
+        assert_eq!(ops.len(), 1);
+        assert!(matches!(&ops[0], OverlayOp::Remove { start: 0, end: 5 }));
+    }
+
+    #[test]
+    fn test_compute_span_diff_change_face() {
+        let old = vec![(0, 5, "bold".to_string())];
+        let new = vec![(0, 5, "italic".to_string())];
+        let ops = BatchRenderer::compute_span_diff(&old, &new, &[]);
+        assert_eq!(ops.len(), 2);
+    }
+
+    #[test]
+    fn test_compute_span_diff_with_text_delete() {
+        let old = vec![(5, 10, "red".to_string())];
+        let new = vec![(2, 7, "red".to_string())];
+        let text_ops = vec![TextOp::Delete { start: 0, end: 3 }];
+        let ops = BatchRenderer::compute_span_diff(&old, &new, &text_ops);
+        assert!(ops.is_empty());
+    }
+
+    #[test]
+    fn test_compute_span_diff_with_text_insert() {
+        let old = vec![(0, 5, "blue".to_string())];
+        let new = vec![(3, 8, "blue".to_string())];
+        let text_ops = vec![TextOp::Insert {
+            offset: 0,
+            text: "XXX".to_string(),
+        }];
+        let ops = BatchRenderer::compute_span_diff(&old, &new, &text_ops);
+        assert!(ops.is_empty());
+    }
+
+    #[test]
+    fn test_compute_span_diff_span_deleted_by_text_change() {
+        let old = vec![(2, 5, "green".to_string())];
+        let new: Vec<(usize, usize, String)> = vec![];
+        let text_ops = vec![TextOp::Delete { start: 0, end: 10 }];
+        let ops = BatchRenderer::compute_span_diff(&old, &new, &text_ops);
+        assert!(ops.is_empty());
+    }
+
+    #[test]
+    fn test_compute_char_diff_text_only() {
+        let prev = RowHash {
+            hash: 0,
+            content: "hello".to_string(),
+            spans: vec![],
+        };
+        let curr = RowHash {
+            hash: 1,
+            content: "hello!".to_string(),
+            spans: vec![],
+        };
+        let diff = BatchRenderer::compute_char_diff(&prev, &curr);
+        assert!(!diff.text_ops.is_empty());
+        assert!(diff.overlay_ops.is_empty());
+    }
+
+    #[test]
+    fn test_compute_char_diff_spans_only() {
+        let prev = RowHash {
+            hash: 0,
+            content: "hello".to_string(),
+            spans: vec![],
+        };
+        let curr = RowHash {
+            hash: 0,
+            content: "hello".to_string(),
+            spans: vec![(0, 5, "bold".to_string())],
+        };
+        let diff = BatchRenderer::compute_char_diff(&prev, &curr);
+        assert!(diff.text_ops.is_empty());
+        assert!(!diff.overlay_ops.is_empty());
+    }
+
+    #[test]
+    fn test_compute_char_diff_both() {
+        let prev = RowHash {
+            hash: 0,
+            content: "hello".to_string(),
+            spans: vec![(0, 5, "red".to_string())],
+        };
+        let curr = RowHash {
+            hash: 1,
+            content: "hello world".to_string(),
+            spans: vec![(0, 5, "red".to_string()), (6, 11, "blue".to_string())],
+        };
+        let diff = BatchRenderer::compute_char_diff(&prev, &curr);
+        assert!(!diff.text_ops.is_empty());
+        assert!(!diff.overlay_ops.is_empty());
+    }
+
+    #[test]
+    fn test_compute_char_diff_progress_bar_scenario() {
+        let prev = RowHash {
+            hash: 0,
+            content: "[####      ] 40%".to_string(),
+            spans: vec![(1, 5, ":foreground \"green\"".to_string())],
+        };
+        let curr = RowHash {
+            hash: 1,
+            content: "[#####     ] 50%".to_string(),
+            spans: vec![(1, 6, ":foreground \"green\"".to_string())],
+        };
+        let diff = BatchRenderer::compute_char_diff(&prev, &curr);
+        assert!(!diff.text_ops.is_empty() || !diff.overlay_ops.is_empty());
+    }
+
+    #[test]
+    fn test_compute_char_diff_cursor_movement() {
+        let prev = RowHash {
+            hash: 0,
+            content: "command_".to_string(),
+            spans: vec![],
+        };
+        let curr = RowHash {
+            hash: 1,
+            content: "command_x".to_string(),
+            spans: vec![],
+        };
+        let diff = BatchRenderer::compute_char_diff(&prev, &curr);
+        assert_eq!(diff.text_ops.len(), 1);
+        assert!(matches!(&diff.text_ops[0], TextOp::Insert { offset: 8, text } if text == "x"));
+    }
+
+    #[test]
+    fn test_compute_char_diff_backspace() {
+        let prev = RowHash {
+            hash: 0,
+            content: "hello".to_string(),
+            spans: vec![],
+        };
+        let curr = RowHash {
+            hash: 1,
+            content: "hell".to_string(),
+            spans: vec![],
+        };
+        let diff = BatchRenderer::compute_char_diff(&prev, &curr);
+        assert_eq!(diff.text_ops.len(), 1);
+        assert!(matches!(
+            &diff.text_ops[0],
+            TextOp::Delete { start: 4, end: 5 }
+        ));
+    }
+
+    #[test]
+    fn test_compute_char_diff_multiple_spans_shift() {
+        let prev = RowHash {
+            hash: 0,
+            content: "RED GREEN BLUE".to_string(),
+            spans: vec![
+                (0, 3, "red".to_string()),
+                (4, 9, "green".to_string()),
+                (10, 14, "blue".to_string()),
+            ],
+        };
+        let curr = RowHash {
+            hash: 1,
+            content: "XRED GREEN BLUE".to_string(),
+            spans: vec![
+                (1, 4, "red".to_string()),
+                (5, 10, "green".to_string()),
+                (11, 15, "blue".to_string()),
+            ],
+        };
+        let diff = BatchRenderer::compute_char_diff(&prev, &curr);
+        assert!(!diff.text_ops.is_empty());
     }
 }
