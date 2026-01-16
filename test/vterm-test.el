@@ -1,27 +1,34 @@
-;;; vterm-test.el --- ERT tests for vterm-module -*- lexical-binding: t; -*-
+;;; vterm-test.el --- ERT tests for vtermrs -*- lexical-binding: t; -*-
 
 (require 'ert)
 
 (defvar vterm-test-dir (file-name-directory (or load-file-name buffer-file-name)))
 (add-to-list 'load-path (expand-file-name ".." vterm-test-dir))
 
-(require 'vterm-module)
+(require 'vtermrs)
 
-;; Override these functions unconditionally for testing
-;; (tests run without a real process)
+;; Aliases for test compatibility (tests use vterm--* names)
+(defalias 'vterm--new 'vtermrs--new)
+(defalias 'vterm--write-input 'vtermrs--write-input)
+(defalias 'vterm--update 'vtermrs--update)
+(defalias 'vterm--redraw 'vtermrs--redraw)
+(defalias 'vterm--redraw-diff 'vtermrs--redraw-diff)
+(defalias 'vterm--redraw-char-diff 'vtermrs--redraw-char-diff)
+(defalias 'vterm--set-size 'vtermrs--set-size)
+(defalias 'vterm--get-prerendered-frame 'vtermrs--get-prerendered-frame)
+
+;; Stubs for testing (no real process)
 (defun vterm--flush-output (_output) nil)
 (defun vterm--invalidate () nil)
-(unless (fboundp 'vterm--goto-line)
-  (defun vterm--goto-line (n)
-    (goto-char (point-min))
-    (forward-line (1- n))))
-(unless (fboundp 'vterm--get-color)
-  (defun vterm--get-color (idx _args)
-    (cond
-     ((= idx -1) "#F0F0F0")
-     ((>= idx 0)
-      (nth idx '("#000000" "#E00000" "#00E000" "#E0E000" "#0000E0" "#E000E0" "#00E0E0" "#E0E0E0"
-                 "#808080" "#FF0000" "#00FF00" "#FFFF00" "#0000FF" "#FF00FF" "#00FFFF" "#FFFFFF"))))))
+(defun vterm--goto-line (n)
+  (goto-char (point-min))
+  (forward-line (1- n)))
+(defun vterm--get-color (idx _args)
+  (cond
+   ((= idx -1) "#F0F0F0")
+   ((>= idx 0)
+    (nth idx '("#000000" "#E00000" "#00E000" "#E0E000" "#0000E0" "#E000E0" "#00E0E0" "#E0E0E0"
+               "#808080" "#FF0000" "#00FF00" "#FFFF00" "#0000FF" "#FF00FF" "#00FFFF" "#FFFFFF")))))
 
 ;;; Test Helpers
 
