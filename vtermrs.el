@@ -72,6 +72,7 @@ Returns the path to the module or nil if not found."
 
 (declare-function vtermrs--new "vtermrs-module")
 (declare-function vtermrs--write-input "vtermrs-module")
+(declare-function vtermrs--send-string "vtermrs-module")
 (declare-function vtermrs--update "vtermrs-module")
 (declare-function vtermrs--redraw "vtermrs-module")
 (declare-function vtermrs--redraw-diff "vtermrs-module")
@@ -518,8 +519,9 @@ These keys will not be sent to the terminal."
   (let ((text (current-kill 0)))
     (when text
       (vtermrs-send-key "<start_paste>")
-      (dolist (char (string-to-list text))
-        (vtermrs-send-key (char-to-string char)))
+      (let ((output (vtermrs--send-string vtermrs--term text)))
+        (when (and output (stringp output) vtermrs--process)
+          (process-send-string vtermrs--process output)))
       (vtermrs-send-key "<end_paste>"))))
 
 (define-derived-mode vtermrs-mode fundamental-mode "VTermRS"

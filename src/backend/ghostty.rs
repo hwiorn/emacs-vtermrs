@@ -372,6 +372,10 @@ impl VtBackend for GhosttyBackend {
         self.output_buffer.extend_from_slice(b"\x1b[201~");
     }
 
+    fn keyboard_string(&mut self, s: &str) {
+        self.output_buffer.extend_from_slice(s.as_bytes());
+    }
+
     fn output_read(&mut self, buf: &mut [u8]) -> usize {
         let len = self.output_buffer.len().min(buf.len());
         buf[..len].copy_from_slice(&self.output_buffer[..len]);

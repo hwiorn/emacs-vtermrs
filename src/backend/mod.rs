@@ -27,6 +27,11 @@ pub trait VtBackend: Send + Sync {
     fn keyboard_key(&mut self, key: TermKey, modifiers: Modifiers);
     fn keyboard_start_paste(&mut self);
     fn keyboard_end_paste(&mut self);
+    fn keyboard_string(&mut self, s: &str) {
+        for c in s.chars() {
+            self.keyboard_unichar(c, Modifiers::empty());
+        }
+    }
 
     fn output_read(&mut self, buf: &mut [u8]) -> usize;
 

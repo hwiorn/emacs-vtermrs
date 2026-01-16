@@ -421,6 +421,79 @@ macro_rules! with_term_read {
 }
 
 #[defun]
+fn send_string<'a>(env: &'a Env, term_handle: Value<'a>, input: String) -> Result<Value<'a>> {
+    let ptr = term_handle.get_user_ptr()?;
+    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+
+    match handle_enum {
+        TermHandleEnum::Libvterm(handle) => {
+            let term = handle.read();
+            let mut backend = term.backend.write();
+            backend.keyboard_string(&input);
+        }
+        #[cfg(feature = "backend-ghostty")]
+        TermHandleEnum::Ghostty(handle) => {
+            let term = handle.read();
+            let mut backend = term.backend.write();
+            backend.keyboard_string(&input);
+        }
+        #[cfg(feature = "backend-wezterm")]
+        TermHandleEnum::Wezterm(handle) => {
+            let term = handle.read();
+            let mut backend = term.backend.write();
+            backend.keyboard_string(&input);
+        }
+    }
+
+    let mut buf = [0u8; 4096];
+    let mut output = Vec::new();
+
+    match handle_enum {
+        TermHandleEnum::Libvterm(handle) => {
+            let term = handle.read();
+            loop {
+                let n = term.read_output(&mut buf);
+                if n == 0 {
+                    break;
+                }
+                output.extend_from_slice(&buf[..n]);
+            }
+        }
+        #[cfg(feature = "backend-ghostty")]
+        TermHandleEnum::Ghostty(handle) => {
+            let term = handle.read();
+            loop {
+                let n = term.read_output(&mut buf);
+                if n == 0 {
+                    break;
+                }
+                output.extend_from_slice(&buf[..n]);
+            }
+        }
+        #[cfg(feature = "backend-wezterm")]
+        TermHandleEnum::Wezterm(handle) => {
+            let term = handle.read();
+            loop {
+                let n = term.read_output(&mut buf);
+                if n == 0 {
+                    break;
+                }
+                output.extend_from_slice(&buf[..n]);
+            }
+        }
+    }
+
+    if output.is_empty() {
+        return env.intern("nil");
+    }
+
+    let output_str = String::from_utf8_lossy(&output)
+        .into_owned()
+        .into_lisp(env)?;
+    Ok(output_str)
+}
+
+#[defun]
 fn write_input<'a>(env: &'a Env, term_handle: Value<'a>, input: String) -> Result<Value<'a>> {
     let ptr = term_handle.get_user_ptr()?;
     let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
