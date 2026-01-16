@@ -248,10 +248,9 @@ fn new<'a>(
         }
         #[cfg(not(feature = "backend-ghostty"))]
         "ghostty" => {
-            env.message("vtermrs: ghostty backend not compiled, using libvterm")?;
-            let backend = LibvtermBackend::new(rows, cols)?;
-            let term = Term::new(backend, rows, cols)?;
-            TermHandleEnum::Libvterm(Arc::new(RwLock::new(term)))
+            return Err(anyhow::anyhow!(
+                "vtermrs: ghostty backend not compiled (enable feature backend-ghostty)"
+            ))
         }
         #[cfg(feature = "backend-wezterm")]
         "wezterm" => {

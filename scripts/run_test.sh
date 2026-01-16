@@ -1,0 +1,78 @@
+#!/bin/bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+pushd "$PROJECT_ROOT" >/dev/null
+
+if [ "$(uname)" == "Darwin" ]; then
+	EXT="dylib"
+else
+	EXT="so"
+fi
+
+ARTIFACT="$PROJECT_ROOT/target/debug/libemacs_vtermrs.$EXT"
+if [ ! -f "$ARTIFACT" ]; then
+	echo "Error: $ARTIFACT not found. Please run 'cargo build' first."
+	popd >/dev/null
+	exit 1
+fi
+
+echo "=== Test 1: vtermrs standalone ==="
+emacs -Q -L "$PROJECT_ROOT" --batch \
+	--eval "(condition-case err
+                (progn
+                  (require 'vtermrs)
+                  (message \"[OK] vtermrs loaded\")
+                  (unless (fboundp 'vtermrs--new) (error \"vtermrs--new not bound\"))
+                  (unless (fboundp 'vtermrs) (error \"vtermrs command not bound\"))
+                  (message \"[OK] All vtermrs bindings verified\"))
+              (error (message \"[FAIL] %s\" err) (kill-emacs 1)))"
+
+echo ""
+echo "=== Test 2: vtermrs-compat provides vterm command ==="
+emacs -Q -L "$PROJECT_ROOT" --batch \
+	--eval "(condition-case err
+                (progn
+                  (require 'vtermrs-compat)
+                  (message \"[OK] vtermrs-compat loaded\")
+                  (unless (fboundp 'vterm) (error \"vterm command not bound\"))
+                  (unless (fboundp 'vterm-mode) (error \"vterm-mode not bound\"))
+                  (message \"[OK] vterm command available via vtermrs-compat\"))
+              (error (message \"[FAIL] %s\" err) (kill-emacs 1)))"
+
+echo ""
+echo "=== Test 3: Coexistence - C vterm + vtermrs-compat ==="
+emacs -Q -L "$PROJECT_ROOT" --batch \
+	--eval "(condition-case err
+                (progn
+                  ;; Simulate C vterm-module already loaded
+                  (defun vterm--new-c (&rest args) :c-term)
+                  (defalias 'vterm--new 'vterm--new-c)
+                  (provide 'vterm-module)
+                  (message \"[OK] Simulated C vterm-module loaded\")
+                  ;; Load vtermrs-compat
+                  (require 'vtermrs-compat)
+                  (message \"[OK] vtermrs-compat loaded alongside C module\")
+                  ;; vterm command should now use vtermrs
+                  (unless (eq (symbol-function 'vterm-mode) 'vtermrs-mode)
+                    (error \"vterm-mode should alias vtermrs-mode\"))
+                  ;; C vterm--new should remain untouched
+                  (unless (eq (symbol-function 'vterm--new) 'vterm--new-c)
+                    (error \"C vterm--new was overwritten!\"))
+                  (message \"[OK] C vterm--new preserved, vterm command uses vtermrs\"))
+              (error (message \"[FAIL] %s\" err) (kill-emacs 1)))"
+
+echo ""
+echo "=== Test 4: ERT tests ==="
+emacs -Q -L "$PROJECT_ROOT" -L "$PROJECT_ROOT/test" --batch \
+	-l vtermrs \
+	-l ert \
+	-l vterm-test.el \
+	-f ert-run-tests-batch-and-exit
+
+echo ""
+echo "All tests completed."
+
+popd >/dev/null
