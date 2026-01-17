@@ -35,11 +35,12 @@ serde_json = "1.0"
 
 # Utilities
 lazy_static = "1.4"
-parking_lot = "0.12" # Better RwLock/Mutex
+parking_lot = "0.12"
 bitflags = "2.4"
-crossbeam-channel = "0.5"  # Lock-free MPSC channel
-libc = "0.2"  # For SIGUSR1 signaling
-similar = "2.4"  # Text diff algorithm
+crossbeam-channel = "0.5"
+libc = "0.2"
+similar = "2.4"
+base64 = "0.22"
 
 # Backend Options (Optional features)
 vtparse = { version = "0.6", optional = true }

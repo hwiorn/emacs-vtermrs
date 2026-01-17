@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use crate::backend::VtBackend;
 use crate::event::{create_event_channel, SharedEventChannel, TermEvent};
+use crate::osc_interceptor::OscInterceptor;
 use crate::renderer::BatchRenderer;
 use crate::scrollback::{RingScrollback, ScrollbackLine};
 
@@ -20,6 +21,7 @@ pub struct Term<B: BackendExt + Send + Sync + 'static> {
     pub scrollback: Arc<RwLock<RingScrollback>>,
     pub event_channel: SharedEventChannel,
     pub renderer: Mutex<BatchRenderer>,
+    pub interceptor: Mutex<OscInterceptor>,
     pub width: u16,
     pub height: u16,
 }
@@ -29,6 +31,9 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
         let event_channel = create_event_channel();
         backend.set_event_sender(event_channel.sender());
 
+        let mut interceptor = OscInterceptor::new();
+        interceptor.set_event_sender(event_channel.sender());
+
         let backend = Arc::new(RwLock::new(backend));
         let scrollback = Arc::new(RwLock::new(RingScrollback::new(10000)));
 
@@ -37,6 +42,7 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
             scrollback,
             event_channel,
             renderer: Mutex::new(BatchRenderer::new()),
+            interceptor: Mutex::new(interceptor),
             width: cols,
             height: rows,
         })
@@ -50,7 +56,10 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
     }
 
     pub fn write_input(&self, data: &[u8]) -> Result<()> {
-        self.backend.write().process_input(data)?;
+        let filtered = self.interceptor.lock().process(data);
+        if !filtered.is_empty() {
+            self.backend.write().process_input(&filtered)?;
+        }
         Ok(())
     }
 
@@ -89,6 +98,22 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
 
     pub fn pop_scrollback(&self) -> Option<ScrollbackLine> {
         self.scrollback.write().pop()
+    }
+
+    pub fn mouse_mode(&self) -> crate::osc_interceptor::MouseMode {
+        self.interceptor.lock().mouse_mode().clone()
+    }
+
+    pub fn kitty_keyboard_flags(&self) -> crate::osc_interceptor::KittyKeyboardFlags {
+        self.interceptor.lock().kitty_keyboard_flags().clone()
+    }
+
+    pub fn encode_mouse_event(&self, event: &crate::osc_interceptor::MouseEvent) -> Vec<u8> {
+        self.interceptor.lock().encode_mouse_event(event)
+    }
+
+    pub fn set_mouse_mode(&self, mode: u16, enabled: bool) {
+        self.interceptor.lock().set_mouse_mode(mode, enabled);
     }
 }
 

@@ -85,6 +85,10 @@ Returns the path to the module or nil if not found."
 (declare-function vtermrs--get-scrollback-slice "vtermrs-module")
 (declare-function vtermrs--get-scrollback-len "vtermrs-module")
 (declare-function vtermrs--poll-events "vtermrs-module")
+(declare-function vtermrs--encode-mouse-event "vtermrs-module")
+(declare-function vtermrs--get-mouse-mode "vtermrs-module")
+(declare-function vtermrs--set-mouse-mode "vtermrs-module")
+(declare-function vtermrs--encode-clipboard-response "vtermrs-module")
 
 ;;; ============================================================
 ;;; Customization
@@ -788,6 +792,209 @@ METHOD should be one of: `normal', `row-diff', `char-diff'."
   "Return vtermrs version string."
   (interactive)
   (message "vtermrs 0.1.0 (Rust-based terminal emulator)"))
+
+;;; ============================================================
+;;; Event Handlers (OSC/CSI intercepted events)
+;;; ============================================================
+
+(defvar vtermrs-enable-osc52-clipboard t
+  "When non-nil, allow terminal applications to access the clipboard via OSC 52.")
+
+(defvar vtermrs-osc52-clipboard-selection 'clipboard
+  "Which selection to use for OSC 52 clipboard operations.
+Can be `clipboard', `primary', or `both'.")
+
+(defvar vtermrs-hyperlink-handler #'browse-url
+  "Function to call when a hyperlink is activated.
+The function receives the URL as its argument.")
+
+(defvar-local vtermrs--current-hyperlink nil
+  "Current hyperlink being rendered (id . uri).")
+
+(defvar-local vtermrs--hyperlink-overlays nil
+  "List of hyperlink overlays in the buffer.")
+
+(defun vtermrs--handle-events (events)
+  "Handle EVENTS returned from `vtermrs--poll-events'."
+  (when (and events (listp events))
+    (dolist (event events)
+      (when (listp event)
+        (pcase (car event)
+          ('clipboard-set
+           (vtermrs--handle-clipboard-set (nth 1 event) (nth 2 event)))
+          ('clipboard-query
+           (vtermrs--handle-clipboard-query (nth 1 event)))
+          ('hyperlink-start
+           (vtermrs--handle-hyperlink-start (nth 1 event) (nth 2 event)))
+          ('hyperlink-end
+           (vtermrs--handle-hyperlink-end))
+          ('mouse-mode-changed
+           (vtermrs--handle-mouse-mode-changed (nth 1 event) (nth 2 event)))
+          ('notification
+           (vtermrs--handle-notification (nth 1 event) (nth 2 event)))
+          ('directory-changed
+           (vtermrs--handle-directory-changed (nth 1 event)))
+          ('title-changed
+           (vtermrs--handle-title-changed (nth 1 event)))
+          ('badge-changed
+           (vtermrs--handle-badge-changed (nth 1 event)))
+          ('user-var-changed
+           (vtermrs--handle-user-var-changed (nth 1 event) (nth 2 event)))
+          ('attention-request
+           (vtermrs--handle-attention-request (nth 1 event))))))))
+
+(defun vtermrs--handle-clipboard-set (selection data)
+  "Handle clipboard set event for SELECTION with DATA."
+  (when vtermrs-enable-osc52-clipboard
+    (pcase selection
+      ('clipboard (gui-set-selection 'CLIPBOARD data))
+      ('primary (gui-set-selection 'PRIMARY data))
+      ('both
+       (gui-set-selection 'CLIPBOARD data)
+       (gui-set-selection 'PRIMARY data)))
+    (kill-new data)))
+
+(defun vtermrs--handle-clipboard-query (selection)
+  "Handle clipboard query event for SELECTION.
+Sends the clipboard content back to the terminal."
+  (when (and vtermrs-enable-osc52-clipboard vtermrs--term vtermrs--process)
+    (let* ((data (pcase selection
+                   ('clipboard (gui-get-selection 'CLIPBOARD 'UTF8_STRING))
+                   ('primary (gui-get-selection 'PRIMARY 'UTF8_STRING))
+                   (_ (car kill-ring))))
+           (response (when data
+                       (vtermrs--encode-clipboard-response
+                        vtermrs--term
+                        (symbol-name selection)
+                        (if (stringp data) data (format "%s" data))))))
+      (when response
+        (process-send-string vtermrs--process response)))))
+
+(defun vtermrs--handle-hyperlink-start (id uri)
+  "Handle hyperlink start with ID and URI."
+  (setq vtermrs--current-hyperlink (cons id uri)))
+
+(defun vtermrs--handle-hyperlink-end ()
+  "Handle hyperlink end."
+  (setq vtermrs--current-hyperlink nil))
+
+(defun vtermrs--handle-mouse-mode-changed (mode enabled)
+  "Handle mouse mode change: MODE is the DEC mode number, ENABLED is t or nil."
+  (message "vtermrs: Mouse mode %d %s" mode (if enabled "enabled" "disabled")))
+
+(defun vtermrs--handle-notification (title body)
+  "Handle desktop notification with TITLE and BODY."
+  (if (fboundp 'notifications-notify)
+      (notifications-notify :title (or title "vtermrs")
+                            :body body
+                            :urgency 'normal)
+    (message "vtermrs notification: %s - %s" (or title "") body)))
+
+(defun vtermrs--handle-directory-changed (dir)
+  "Handle directory change to DIR."
+  (when (and dir (file-directory-p dir))
+    (setq default-directory dir)))
+
+(defun vtermrs--handle-title-changed (title)
+  "Handle title change to TITLE."
+  (when title
+    (rename-buffer (format "*vtermrs: %s*" title) t)))
+
+(defun vtermrs--handle-badge-changed (badge)
+  "Handle badge change to BADGE."
+  (when badge
+    (setq mode-line-process (format " [%s]" badge))))
+
+(defun vtermrs--handle-user-var-changed (name value)
+  "Handle user variable change: NAME = VALUE."
+  (run-hook-with-args 'vtermrs-user-var-hook name value))
+
+(defun vtermrs--handle-attention-request (urgent)
+  "Handle attention request. URGENT is t for urgent requests."
+  (when urgent
+    (ding)))
+
+(defvar vtermrs-user-var-hook nil
+  "Hook called when a user variable is set via OSC 1337.
+Each function receives NAME and VALUE as arguments.")
+
+;;; ============================================================
+;;; Mouse Support
+;;; ============================================================
+
+(defvar-local vtermrs--mouse-mode nil
+  "Current mouse mode flags as a list of symbols.")
+
+(defun vtermrs-mouse-enabled-p ()
+  "Return non-nil if mouse tracking is enabled."
+  (and vtermrs--term
+       (let ((mode (vtermrs--get-mouse-mode vtermrs--term)))
+         (and mode (not (null mode))))))
+
+(defun vtermrs--mouse-event-to-terminal (event)
+  "Convert Emacs mouse EVENT to terminal escape sequence and send it."
+  (interactive "e")
+  (when (and vtermrs--term vtermrs--process (vtermrs-mouse-enabled-p))
+    (let* ((pos (event-start event))
+           (window (posn-window pos))
+           (area (posn-area pos))
+           (col-row (posn-col-row pos))
+           (col (car col-row))
+           (row (cdr col-row))
+           (button (event-basic-type event))
+           (modifiers (event-modifiers event))
+           (button-num (pcase button
+                         ('mouse-1 1)
+                         ('mouse-2 2)
+                         ('mouse-3 3)
+                         ('wheel-up 4)
+                         ('wheel-down 5)
+                         ('wheel-left 6)
+                         ('wheel-right 7)
+                         (_ 1)))
+           (event-type (cond
+                        ((memq 'click modifiers) 0)
+                        ((memq 'drag modifiers) 2)
+                        ((memq 'down modifiers) 0)
+                        (t 1)))
+           (shift (if (memq 'shift modifiers) t nil))
+           (meta (if (memq 'meta modifiers) t nil))
+           (ctrl (if (memq 'control modifiers) t nil))
+           (encoded (vtermrs--encode-mouse-event
+                     vtermrs--term
+                     button-num event-type row col
+                     shift meta ctrl)))
+      (when encoded
+        (process-send-string vtermrs--process encoded)))))
+
+(defun vtermrs-mouse-down (event)
+  "Handle mouse down EVENT."
+  (interactive "e")
+  (vtermrs--mouse-event-to-terminal event))
+
+(defun vtermrs-mouse-drag (event)
+  "Handle mouse drag EVENT."
+  (interactive "e")
+  (vtermrs--mouse-event-to-terminal event))
+
+(defun vtermrs-mouse-up (event)
+  "Handle mouse up EVENT."
+  (interactive "e")
+  (vtermrs--mouse-event-to-terminal event))
+
+(defun vtermrs-wheel-up (event)
+  "Handle wheel up EVENT."
+  (interactive "e")
+  (if (vtermrs-mouse-enabled-p)
+      (vtermrs--mouse-event-to-terminal event)
+    (scroll-down 3)))
+
+(defun vtermrs-wheel-down (event)
+  "Handle wheel down EVENT."
+  (interactive "e")
+  (if (vtermrs-mouse-enabled-p)
+      (vtermrs--mouse-event-to-terminal event)
+    (scroll-up 3)))
 
 (provide 'vtermrs)
 ;;; vtermrs.el ends here

@@ -92,7 +92,7 @@ mod backend_scrollback_tests {
             let first_line: String = scrollback_pushes[0]
                 .cells
                 .iter()
-                .map(|c| c.char)
+                .map(|c| c.char())
                 .collect::<String>()
                 .trim()
                 .to_string();
@@ -105,7 +105,7 @@ mod backend_scrollback_tests {
             let line_49: String = scrollback_pushes[49]
                 .cells
                 .iter()
-                .map(|c| c.char)
+                .map(|c| c.char())
                 .collect::<String>()
                 .trim()
                 .to_string();
@@ -152,7 +152,7 @@ mod backend_scrollback_tests {
                 .iter()
                 .filter_map(|e| match e {
                     TermEvent::ScrollbackPush(line) => {
-                        Some(line.cells.iter().map(|c| c.char).collect::<String>())
+                        Some(line.cells.iter().map(|c| c.char()).collect::<String>())
                     }
                     _ => None,
                 })
@@ -227,7 +227,7 @@ mod backend_scrollback_tests {
             let scrollback_lines = extract_scrollback_lines(&events);
             let lines: Vec<String> = scrollback_lines
                 .iter()
-                .map(|line| line.cells.iter().map(|c| c.char).collect::<String>())
+                .map(|line| line.cells.iter().map(|c| c.char()).collect::<String>())
                 .collect();
 
             for (i, line) in lines.iter().take(100).enumerate() {
@@ -341,7 +341,7 @@ mod backend_scrollback_tests {
 
             let sb_len = term.scrollback_len();
             if let Some(oldest) = term.get_scrollback_line(sb_len - 1) {
-                let text: String = oldest.cells.iter().map(|c| c.char).collect();
+                let text: String = oldest.cells.iter().map(|c| c.char()).collect();
                 assert!(
                     text.trim().starts_with("LINE-0000"),
                     "Oldest line (index {}) should be LINE-0000, got '{}'",
@@ -351,7 +351,7 @@ mod backend_scrollback_tests {
             }
 
             if let Some(newest) = term.get_scrollback_line(0) {
-                let text: String = newest.cells.iter().map(|c| c.char).collect();
+                let text: String = newest.cells.iter().map(|c| c.char()).collect();
                 assert!(
                     text.trim().starts_with("LINE-009") || text.trim().starts_with("LINE-010"),
                     "Newest line should be LINE-009x or LINE-010x, got '{}'",

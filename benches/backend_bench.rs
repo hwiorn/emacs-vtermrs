@@ -6,6 +6,9 @@ mod backend;
 #[path = "../src/scrollback.rs"]
 mod scrollback;
 
+#[path = "../src/osc_interceptor.rs"]
+mod osc_interceptor;
+
 #[path = "../src/event.rs"]
 mod event;
 

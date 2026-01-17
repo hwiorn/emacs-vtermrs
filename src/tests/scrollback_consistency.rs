@@ -24,16 +24,12 @@ mod scrollback_tests {
             let screen = (0..rows)
                 .map(|r| {
                     (0..cols)
-                        .map(|c| Cell {
-                            char: if r == 0 && c < 10 {
-                                ('A' as u8 + c as u8) as char
-                            } else {
-                                ' '
-                            },
-                            width: 1,
-                            fg: Color::Default,
-                            bg: Color::Default,
-                            attrs: CellAttrs::empty(),
+                        .map(|c| {
+                            let mut cell = Cell::new(' ');
+                            if r == 0 && c < 10 {
+                                cell.chars[0] = ('A' as u8 + c as u8) as char;
+                            }
+                            cell
                         })
                         .collect()
                 })
@@ -61,13 +57,7 @@ mod scrollback_tests {
             if (row as usize) < self.screen.len() && (col as usize) < self.cols as usize {
                 self.screen[row as usize][col as usize].clone()
             } else {
-                Cell {
-                    char: ' ',
-                    width: 1,
-                    fg: Color::Default,
-                    bg: Color::Default,
-                    attrs: CellAttrs::empty(),
-                }
+                Cell::new(' ')
             }
         }
 
@@ -118,25 +108,10 @@ mod scrollback_tests {
     }
 
     fn create_scrollback_line(text: &str, cols: u16) -> ScrollbackLine {
-        let mut cells: Vec<Cell> = text
-            .chars()
-            .map(|c| Cell {
-                char: c,
-                width: 1,
-                fg: Color::Default,
-                bg: Color::Default,
-                attrs: CellAttrs::empty(),
-            })
-            .collect();
+        let mut cells: Vec<Cell> = text.chars().map(Cell::new).collect();
 
         while cells.len() < cols as usize {
-            cells.push(Cell {
-                char: ' ',
-                width: 1,
-                fg: Color::Default,
-                bg: Color::Default,
-                attrs: CellAttrs::empty(),
-            });
+            cells.push(Cell::new(' '));
         }
 
         ScrollbackLine {
@@ -149,10 +124,11 @@ mod scrollback_tests {
         (0..COLS)
             .map(|col| {
                 let cell = state.get_cell(row, col);
-                if cell.char == '\0' {
+                let ch = cell.char();
+                if ch == '\0' {
                     ' '
                 } else {
-                    cell.char
+                    ch
                 }
             })
             .collect::<String>()
@@ -206,7 +182,7 @@ mod scrollback_tests {
         for (i, row) in batch.iter().enumerate() {
             let text: String = row
                 .iter()
-                .map(|c| c.char)
+                .map(|c| c.char())
                 .collect::<String>()
                 .trim_end()
                 .to_string();
@@ -237,7 +213,7 @@ mod scrollback_tests {
         for i in 0..5 {
             let text: String = batch[i]
                 .iter()
-                .map(|c| c.char)
+                .map(|c| c.char())
                 .collect::<String>()
                 .trim_end()
                 .to_string();
@@ -251,7 +227,7 @@ mod scrollback_tests {
 
         let screen_row_0: String = batch[5]
             .iter()
-            .map(|c| c.char)
+            .map(|c| c.char())
             .collect::<String>()
             .trim_end()
             .to_string();
@@ -337,7 +313,8 @@ mod scrollback_tests {
 
         let cell = state.get_cell(-1, 0);
         assert_eq!(
-            cell.char, ' ',
+            cell.char(),
+            ' ',
             "After clear, negative rows should return empty cells"
         );
     }
@@ -356,14 +333,16 @@ mod scrollback_tests {
 
         let popped = state.pop_scrollback().unwrap();
         assert_eq!(
-            popped.cells[0].char, '4',
+            popped.cells[0].char(),
+            '4',
             "Pop should return most recent (4)"
         );
         assert_eq!(state.scrollback_len(), 4);
 
         let popped = state.pop_scrollback().unwrap();
         assert_eq!(
-            popped.cells[0].char, '3',
+            popped.cells[0].char(),
+            '3',
             "Pop should return next most recent (3)"
         );
         assert_eq!(state.scrollback_len(), 3);

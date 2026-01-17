@@ -9,6 +9,7 @@ use std::sync::Arc;
 mod backend;
 mod event;
 mod io;
+mod osc_interceptor;
 mod renderer;
 mod scrollback;
 mod term;
@@ -783,6 +784,8 @@ fn redraw_force<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
 
 #[defun]
 fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
+    use crate::event::TermEvent;
+
     let ptr = term_handle.get_user_ptr()?;
     let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
 
@@ -799,17 +802,129 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
     }
 
     let mut has_damage = false;
+    let mut result_events: Vec<Value<'a>> = Vec::new();
+
     for event in &events {
         match event {
-            crate::event::TermEvent::Damage { .. } => has_damage = true,
-            crate::event::TermEvent::Bell => {
+            TermEvent::Damage { .. } => has_damage = true,
+            TermEvent::Bell => {
                 env.call("ding", [])?;
             }
-            crate::event::TermEvent::ProcessExited(code) => {
+            TermEvent::ProcessExited(code) => {
                 env.call("run-hooks", [env.intern("vtermrs-exit-functions")?])?;
                 if *code != 0 {
                     env.message(format!("Process exited with code {}", code))?;
                 }
+            }
+            TermEvent::ClipboardSet { selection, data } => {
+                let sel_sym = match selection {
+                    crate::event::ClipboardSelection::Primary => "primary",
+                    crate::event::ClipboardSelection::Clipboard => "clipboard",
+                    crate::event::ClipboardSelection::Both => "both",
+                    crate::event::ClipboardSelection::Custom(_) => "custom",
+                };
+                result_events.push(env.call(
+                    "list",
+                    [
+                        env.intern("clipboard-set")?,
+                        env.intern(sel_sym)?,
+                        data.clone().into_lisp(env)?,
+                    ],
+                )?);
+            }
+            TermEvent::ClipboardQuery(selection) => {
+                let sel_sym = match selection {
+                    crate::event::ClipboardSelection::Primary => "primary",
+                    crate::event::ClipboardSelection::Clipboard => "clipboard",
+                    crate::event::ClipboardSelection::Both => "both",
+                    crate::event::ClipboardSelection::Custom(_) => "custom",
+                };
+                result_events.push(env.call(
+                    "list",
+                    [env.intern("clipboard-query")?, env.intern(sel_sym)?],
+                )?);
+            }
+            TermEvent::HyperlinkStart(link) => {
+                let id = link.id.clone().unwrap_or_default();
+                result_events.push(env.call(
+                    "list",
+                    [
+                        env.intern("hyperlink-start")?,
+                        id.into_lisp(env)?,
+                        link.uri.clone().into_lisp(env)?,
+                    ],
+                )?);
+            }
+            TermEvent::HyperlinkEnd => {
+                result_events.push(env.call("list", [env.intern("hyperlink-end")?])?);
+            }
+            TermEvent::MouseModeChanged { mode, enabled } => {
+                result_events.push(env.call(
+                    "list",
+                    [
+                        env.intern("mouse-mode-changed")?,
+                        (*mode as i64).into_lisp(env)?,
+                        if *enabled {
+                            env.intern("t")?
+                        } else {
+                            env.intern("nil")?
+                        },
+                    ],
+                )?);
+            }
+            TermEvent::Notification(notif) => {
+                result_events.push(env.call(
+                    "list",
+                    [
+                        env.intern("notification")?,
+                        notif.title.clone().unwrap_or_default().into_lisp(env)?,
+                        notif.body.clone().into_lisp(env)?,
+                    ],
+                )?);
+            }
+            TermEvent::DirectoryChanged(dir) => {
+                result_events.push(env.call(
+                    "list",
+                    [
+                        env.intern("directory-changed")?,
+                        dir.clone().into_lisp(env)?,
+                    ],
+                )?);
+            }
+            TermEvent::TitleChanged(title) => {
+                result_events.push(env.call(
+                    "list",
+                    [env.intern("title-changed")?, title.clone().into_lisp(env)?],
+                )?);
+            }
+            TermEvent::BadgeChanged(badge) => {
+                result_events.push(env.call(
+                    "list",
+                    [env.intern("badge-changed")?, badge.clone().into_lisp(env)?],
+                )?);
+            }
+            TermEvent::UserVarChanged { name, value } => {
+                result_events.push(env.call(
+                    "list",
+                    [
+                        env.intern("user-var-changed")?,
+                        name.clone().into_lisp(env)?,
+                        value.clone().into_lisp(env)?,
+                    ],
+                )?);
+            }
+            TermEvent::AttentionRequest(urgent) => {
+                result_events.push(env.call(
+                    "list",
+                    [
+                        env.intern("attention-request")?,
+                        if *urgent {
+                            env.intern("t")?
+                        } else {
+                            env.intern("nil")?
+                        },
+                    ],
+                )?);
             }
             _ => {}
         }
@@ -870,7 +985,11 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
         }
     }
 
-    env.intern("t")
+    if result_events.is_empty() {
+        env.intern("t")
+    } else {
+        env.call("list", &result_events)
+    }
 }
 
 #[defun]
@@ -1296,4 +1415,200 @@ fn open_channel_raw(env: &Env, process: Value<'_>) -> Result<RawFd> {
             )))
         }
     }
+}
+
+#[defun]
+fn encode_mouse_event<'a>(
+    env: &'a Env,
+    term_handle: Value<'a>,
+    button: i64,
+    event_type: i64,
+    row: i64,
+    col: i64,
+    shift: Value<'a>,
+    meta: Value<'a>,
+    ctrl: Value<'a>,
+) -> Result<Value<'a>> {
+    use crate::osc_interceptor::{MouseButton, MouseEvent, MouseEventType};
+
+    let ptr = term_handle.get_user_ptr()?;
+    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+
+    let button = match button {
+        1 => MouseButton::Left,
+        2 => MouseButton::Middle,
+        3 => MouseButton::Right,
+        4 => MouseButton::WheelUp,
+        5 => MouseButton::WheelDown,
+        6 => MouseButton::WheelLeft,
+        7 => MouseButton::WheelRight,
+        _ => MouseButton::Left,
+    };
+
+    let event_type = match event_type {
+        0 => MouseEventType::Press,
+        1 => MouseEventType::Release,
+        2 => MouseEventType::Drag,
+        3 => MouseEventType::Move,
+        _ => MouseEventType::Press,
+    };
+
+    let event = MouseEvent {
+        button,
+        event_type,
+        row: row.max(0) as u16,
+        col: col.max(0) as u16,
+        shift: shift.is_not_nil(),
+        meta: meta.is_not_nil(),
+        ctrl: ctrl.is_not_nil(),
+    };
+
+    let encoded = match handle_enum {
+        TermHandleEnum::Libvterm(handle) => {
+            let term = handle.read();
+            term.encode_mouse_event(&event)
+        }
+        #[cfg(feature = "backend-ghostty")]
+        TermHandleEnum::Ghostty(handle) => {
+            let term = handle.read();
+            term.encode_mouse_event(&event)
+        }
+        #[cfg(feature = "backend-wezterm")]
+        TermHandleEnum::Wezterm(handle) => {
+            let term = handle.read();
+            term.encode_mouse_event(&event)
+        }
+    };
+
+    if encoded.is_empty() {
+        return env.intern("nil");
+    }
+
+    String::from_utf8_lossy(&encoded)
+        .into_owned()
+        .into_lisp(env)
+}
+
+#[defun]
+fn get_mouse_mode<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
+    let ptr = term_handle.get_user_ptr()?;
+    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+
+    let mode = match handle_enum {
+        TermHandleEnum::Libvterm(handle) => {
+            let term = handle.read();
+            term.mouse_mode()
+        }
+        #[cfg(feature = "backend-ghostty")]
+        TermHandleEnum::Ghostty(handle) => {
+            let term = handle.read();
+            term.mouse_mode()
+        }
+        #[cfg(feature = "backend-wezterm")]
+        TermHandleEnum::Wezterm(handle) => {
+            let term = handle.read();
+            term.mouse_mode()
+        }
+    };
+
+    let mut flags = Vec::new();
+    if mode.basic {
+        flags.push(env.intern("basic")?);
+    }
+    if mode.button_event {
+        flags.push(env.intern("button-event")?);
+    }
+    if mode.any_event {
+        flags.push(env.intern("any-event")?);
+    }
+    if mode.sgr {
+        flags.push(env.intern("sgr")?);
+    }
+    if mode.urxvt {
+        flags.push(env.intern("urxvt")?);
+    }
+    if mode.utf8 {
+        flags.push(env.intern("utf8")?);
+    }
+    if mode.pixel {
+        flags.push(env.intern("pixel")?);
+    }
+
+    env.call("list", &flags)
+}
+
+#[defun]
+fn set_mouse_mode<'a>(
+    env: &'a Env,
+    term_handle: Value<'a>,
+    mode: i64,
+    enabled: Value<'a>,
+) -> Result<Value<'a>> {
+    let ptr = term_handle.get_user_ptr()?;
+    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+    let enabled = enabled.is_not_nil();
+
+    match handle_enum {
+        TermHandleEnum::Libvterm(handle) => {
+            let term = handle.read();
+            term.set_mouse_mode(mode as u16, enabled);
+        }
+        #[cfg(feature = "backend-ghostty")]
+        TermHandleEnum::Ghostty(handle) => {
+            let term = handle.read();
+            term.set_mouse_mode(mode as u16, enabled);
+        }
+        #[cfg(feature = "backend-wezterm")]
+        TermHandleEnum::Wezterm(handle) => {
+            let term = handle.read();
+            term.set_mouse_mode(mode as u16, enabled);
+        }
+    }
+
+    env.intern("t")
+}
+
+#[defun]
+fn encode_clipboard_response<'a>(
+    env: &'a Env,
+    term_handle: Value<'a>,
+    selection: Value<'a>,
+    data: String,
+) -> Result<Value<'a>> {
+    use crate::osc_interceptor::ClipboardSelection;
+
+    let ptr = term_handle.get_user_ptr()?;
+    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+
+    let selection_sym = selection.into_rust::<String>()?;
+    let sel = match selection_sym.as_str() {
+        "clipboard" | "c" => ClipboardSelection::Clipboard,
+        "primary" | "p" => ClipboardSelection::Primary,
+        "both" | "pc" | "cp" | "s" => ClipboardSelection::Both,
+        other => ClipboardSelection::Custom(other.to_string()),
+    };
+
+    let response = match handle_enum {
+        TermHandleEnum::Libvterm(handle) => {
+            let term = handle.read();
+            let interceptor = term.interceptor.lock();
+            interceptor.encode_clipboard_response(&sel, &data)
+        }
+        #[cfg(feature = "backend-ghostty")]
+        TermHandleEnum::Ghostty(handle) => {
+            let term = handle.read();
+            let interceptor = term.interceptor.lock();
+            interceptor.encode_clipboard_response(&sel, &data)
+        }
+        #[cfg(feature = "backend-wezterm")]
+        TermHandleEnum::Wezterm(handle) => {
+            let term = handle.read();
+            let interceptor = term.interceptor.lock();
+            interceptor.encode_clipboard_response(&sel, &data)
+        }
+    };
+
+    String::from_utf8_lossy(&response)
+        .into_owned()
+        .into_lisp(env)
 }

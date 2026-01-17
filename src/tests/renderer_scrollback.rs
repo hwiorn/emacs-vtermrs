@@ -23,17 +23,7 @@ mod renderer_scrollback_tests {
     impl MockBackend {
         fn new_mock(rows: u16, cols: u16) -> Self {
             let screen = (0..rows)
-                .map(|_| {
-                    (0..cols)
-                        .map(|_| Cell {
-                            char: ' ',
-                            width: 1,
-                            fg: Color::Default,
-                            bg: Color::Default,
-                            attrs: CellAttrs::empty(),
-                        })
-                        .collect()
-                })
+                .map(|_| (0..cols).map(|_| Cell::new(' ')).collect())
                 .collect();
 
             Self {
@@ -47,7 +37,7 @@ mod renderer_scrollback_tests {
         fn set_line(&mut self, row: u16, text: &str) {
             for (col, ch) in text.chars().enumerate() {
                 if col < self.cols as usize && (row as usize) < self.screen.len() {
-                    self.screen[row as usize][col].char = ch;
+                    self.screen[row as usize][col].chars[0] = ch;
                 }
             }
         }
@@ -66,13 +56,7 @@ mod renderer_scrollback_tests {
             if (row as usize) < self.screen.len() && (col as usize) < self.cols as usize {
                 self.screen[row as usize][col as usize].clone()
             } else {
-                Cell {
-                    char: ' ',
-                    width: 1,
-                    fg: Color::Default,
-                    bg: Color::Default,
-                    attrs: CellAttrs::empty(),
-                }
+                Cell::new(' ')
             }
         }
 
@@ -123,25 +107,10 @@ mod renderer_scrollback_tests {
     }
 
     fn create_scrollback_line(text: &str, cols: u16) -> ScrollbackLine {
-        let mut cells: Vec<Cell> = text
-            .chars()
-            .map(|c| Cell {
-                char: c,
-                width: 1,
-                fg: Color::Default,
-                bg: Color::Default,
-                attrs: CellAttrs::empty(),
-            })
-            .collect();
+        let mut cells: Vec<Cell> = text.chars().map(Cell::new).collect();
 
         while cells.len() < cols as usize {
-            cells.push(Cell {
-                char: ' ',
-                width: 1,
-                fg: Color::Default,
-                bg: Color::Default,
-                attrs: CellAttrs::empty(),
-            });
+            cells.push(Cell::new(' '));
         }
 
         ScrollbackLine {
@@ -267,18 +236,20 @@ mod renderer_scrollback_tests {
 
         let cell = state.get_cell(-1, 0);
         assert_eq!(
-            cell.char, 'l',
+            cell.char(),
+            'l',
             "Most recent scrollback line should start with 'l'"
         );
 
         let cell = state.get_cell(-10, 0);
         assert_eq!(
-            cell.char, 'l',
+            cell.char(),
+            'l',
             "Oldest scrollback line should start with 'l'"
         );
 
         let cell = state.get_cell(0, 0);
-        assert_eq!(cell.char, ' ', "Screen row 0 should be empty");
+        assert_eq!(cell.char(), ' ', "Screen row 0 should be empty");
     }
 
     #[test]
@@ -292,15 +263,15 @@ mod renderer_scrollback_tests {
         }
 
         assert_eq!(
-            state.get_cell(-1, 0).char,
+            state.get_cell(-1, 0).char(),
             '4',
             "row -1 should be most recent (4)"
         );
-        assert_eq!(state.get_cell(-2, 0).char, '3', "row -2 should be 3");
-        assert_eq!(state.get_cell(-3, 0).char, '2', "row -3 should be 2");
-        assert_eq!(state.get_cell(-4, 0).char, '1', "row -4 should be 1");
+        assert_eq!(state.get_cell(-2, 0).char(), '3', "row -2 should be 3");
+        assert_eq!(state.get_cell(-3, 0).char(), '2', "row -3 should be 2");
+        assert_eq!(state.get_cell(-4, 0).char(), '1', "row -4 should be 1");
         assert_eq!(
-            state.get_cell(-5, 0).char,
+            state.get_cell(-5, 0).char(),
             '0',
             "row -5 should be oldest (0)"
         );
@@ -319,10 +290,10 @@ mod renderer_scrollback_tests {
         let batch = state.get_rows_batch(-3, 2);
         assert_eq!(batch.len(), 5, "Should get 5 rows (-3 to 1)");
 
-        assert_eq!(batch[0][0].char, 's', "row -3 should start with 's'");
-        assert_eq!(batch[1][0].char, 's', "row -2 should start with 's'");
-        assert_eq!(batch[2][0].char, 's', "row -1 should start with 's'");
-        assert_eq!(batch[3][0].char, ' ', "row 0 should be empty");
-        assert_eq!(batch[4][0].char, ' ', "row 1 should be empty");
+        assert_eq!(batch[0][0].char(), 's', "row -3 should start with 's'");
+        assert_eq!(batch[1][0].char(), 's', "row -2 should start with 's'");
+        assert_eq!(batch[2][0].char(), 's', "row -1 should start with 's'");
+        assert_eq!(batch[3][0].char(), ' ', "row 0 should be empty");
+        assert_eq!(batch[4][0].char(), ' ', "row 1 should be empty");
     }
 }

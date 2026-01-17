@@ -9,10 +9,23 @@ use std::sync::Arc;
 
 use crate::scrollback::ScrollbackLine;
 
+pub use crate::osc_interceptor::{
+    AudioData, ClipboardSelection, DesktopNotification, FileTransfer, Hyperlink, ImageDimension,
+    InlineImage, KittyCompression, KittyImage, KittyImageAction, KittyImageFormat,
+    KittyKeyboardFlags, KittyTransmission, MouseButton, MouseEvent, MouseEventType, MouseMode,
+    NotificationUrgency,
+};
+
 #[derive(Debug, Clone)]
 pub enum TermEvent {
-    Damage { start_row: u16, end_row: u16 },
-    CursorMoved { row: u16, col: u16 },
+    Damage {
+        start_row: u16,
+        end_row: u16,
+    },
+    CursorMoved {
+        row: u16,
+        col: u16,
+    },
     TitleChanged(String),
     DirectoryChanged(String),
     Bell,
@@ -24,6 +37,31 @@ pub enum TermEvent {
     CursorVisibilityChanged(bool),
     AltScreenChanged(bool),
     ReverseVideoChanged(bool),
+    ClipboardSet {
+        selection: ClipboardSelection,
+        data: String,
+    },
+    ClipboardQuery(ClipboardSelection),
+    HyperlinkStart(Hyperlink),
+    HyperlinkEnd,
+    MouseModeChanged {
+        mode: u16,
+        enabled: bool,
+    },
+    Notification(DesktopNotification),
+    InlineImage(InlineImage),
+    FileTransfer(FileTransfer),
+    AudioData(AudioData),
+    KittyImage(KittyImage),
+    KittyKeyboardQuery,
+    KittyKeyboardPush(KittyKeyboardFlags),
+    KittyKeyboardPop(KittyKeyboardFlags),
+    BadgeChanged(String),
+    UserVarChanged {
+        name: String,
+        value: String,
+    },
+    AttentionRequest(bool),
 }
 
 pub struct EventChannel {
@@ -105,6 +143,20 @@ impl Clone for EventSender {
             sender: self.sender.clone(),
             signal_pending: self.signal_pending,
             channel_fd: self.channel_fd,
+        }
+    }
+}
+
+impl EventSender {
+    #[cfg(test)]
+    pub fn new_for_test(sender: Sender<TermEvent>) -> Self {
+        use std::sync::atomic::AtomicBool;
+        static TEST_PENDING: AtomicBool = AtomicBool::new(false);
+        static TEST_FD: AtomicI32 = AtomicI32::new(-1);
+        Self {
+            sender,
+            signal_pending: &TEST_PENDING as *const AtomicBool,
+            channel_fd: &TEST_FD as *const AtomicI32,
         }
     }
 }
