@@ -934,11 +934,13 @@ for row in damage_region {
 - 전체 화면을 한 번에 문자열로 생성 후 insert
 - span 단위로 face 속성 적용
 
-**전략**:
-| 화면 모드 | 렌더링 방식 | 이유 |
-|-----------|-------------|------|
-| Normal screen (부분 업데이트) | Text-property | 부분 업데이트 4x 빠름 |
-| Alt screen (전체 갱신) | Overlay | 전체 화면 갱신 2x 빠름 |
+**전략** (벤치마크 기반):
+| 화면 모드 | 업데이트 타입 | 렌더링 방식 | 이유 |
+|-----------|--------------|-------------|------|
+| Normal screen | 전체 갱신 | Overlay | 전체 화면 갱신 2x 빠름 |
+| Normal screen | 부분 업데이트 | Text-property | 부분 업데이트 4x 빠름 |
+| Alt screen | 전체 갱신 | Overlay | 전체 화면 갱신 2x 빠름 |
+| Alt screen | 부분 업데이트 | Text-property | 부분 업데이트 4x 빠름 |
 
 ### 9.4 Phase 4: Pre-rendering in Rust ✅
 

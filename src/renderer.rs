@@ -231,12 +231,14 @@ impl BatchRenderer {
             damage.is_full_redraw || (damage.start_row == 0 && damage.end_row >= height as u16);
 
         if self.alt_screen {
+            // Alt screen: overlay for full redraw (2x faster), text-property for partial
             if is_full {
-                self.refresh_screen_text_property(env, backend, height as i32, cols)?;
+                self.refresh_screen_overlay(env, backend, height as i32, cols)?;
             } else {
                 self.refresh_damaged_rows_text_property(env, backend, damage, cols)?;
             }
         } else if is_full {
+            // Normal screen full redraw: use overlay (includes scrollback)
             let sb_len = scrollback.len();
 
             env.call("erase-buffer", [])?;
@@ -270,7 +272,8 @@ impl BatchRenderer {
                 env.call("set-window-start", [win, screen_start_pos])?;
             }
         } else {
-            self.refresh_damaged_rows(env, backend, damage, cols)?;
+            // Normal screen partial update: use text-property (4x faster)
+            self.refresh_damaged_rows_text_property(env, backend, damage, cols)?;
         }
 
         Ok(())
@@ -430,6 +433,27 @@ impl BatchRenderer {
             env.call("delete-region", [line_start.into_lisp(env)?, line_end])?;
 
             self.render_line_from_cells(env, row_cells, cols)?;
+        }
+
+        Ok(())
+    }
+
+    fn refresh_screen_overlay(
+        &self,
+        env: &Env,
+        backend: &dyn VtBackend,
+        rows: i32,
+        cols: u16,
+    ) -> Result<()> {
+        env.call("erase-buffer", [])?;
+        env.call("remove-overlays", [])?;
+
+        let all_rows = backend.get_screen_rows_batch(0, rows as u16);
+        for (row_idx, row_cells) in all_rows.iter().enumerate() {
+            self.render_line_from_cells(env, row_cells, cols)?;
+            if row_idx < rows as usize - 1 {
+                env.call("insert", ["\n".into_lisp(env)?])?;
+            }
         }
 
         Ok(())
@@ -762,39 +786,7 @@ impl BatchRenderer {
             None => return Ok(()),
         };
 
-        if row_cells.is_empty() {
-            return Ok(());
-        }
-
-        let mut col = 0usize;
-        let mut last_cell = row_cells[0].clone();
-        let mut span_start_pos: i64 = env.call("point", [])?.into_rust()?;
-        let mut buffer = String::with_capacity(cols as usize * 4);
-
-        while col < row_cells.len() && col < cols as usize {
-            let cell = &row_cells[col];
-
-            if !self.compare_cells(cell, &last_cell) && !buffer.is_empty() {
-                env.call("insert", [buffer.as_str().into_lisp(env)?])?;
-                let current_pos: i64 = env.call("point", [])?.into_rust()?;
-                self.create_overlay(env, span_start_pos, current_pos, &last_cell)?;
-                span_start_pos = current_pos;
-                buffer.clear();
-            }
-
-            last_cell = cell.clone();
-            let ch = if cell.char == '\0' { ' ' } else { cell.char };
-            buffer.push(ch);
-            col += cell.width.max(1) as usize;
-        }
-
-        if !buffer.is_empty() {
-            env.call("insert", [buffer.as_str().into_lisp(env)?])?;
-            let current_pos: i64 = env.call("point", [])?.into_rust()?;
-            self.create_overlay(env, span_start_pos, current_pos, &last_cell)?;
-        }
-
-        Ok(())
+        self.render_line_from_cells(env, &row_cells, cols)
     }
 
     fn render_line_from_cells(&self, env: &Env, row_cells: &[Cell], cols: u16) -> Result<()> {
@@ -802,32 +794,66 @@ impl BatchRenderer {
             return Ok(());
         }
 
+        // Phase 1: Build text and collect spans in Rust (no funcalls)
+        let mut text = String::with_capacity(cols as usize * 4);
+        let mut spans: Vec<(usize, usize, Color, Color, CellAttrs)> = Vec::new();
+
         let mut col = 0usize;
-        let mut last_cell = row_cells[0].clone();
-        let mut span_start_pos: i64 = env.call("point", [])?.into_rust()?;
-        let mut buffer = String::with_capacity(cols as usize * 4);
+        let mut byte_pos = 0usize;
+        let mut span_start = 0usize;
+        let mut last_fg = row_cells[0].fg.clone();
+        let mut last_bg = row_cells[0].bg.clone();
+        let mut last_attrs = row_cells[0].attrs;
+        let mut first_cell = true;
 
         while col < row_cells.len() && col < cols as usize {
             let cell = &row_cells[col];
 
-            if !self.compare_cells(cell, &last_cell) && !buffer.is_empty() {
-                env.call("insert", [buffer.as_str().into_lisp(env)?])?;
-                let current_pos: i64 = env.call("point", [])?.into_rust()?;
-                self.create_overlay(env, span_start_pos, current_pos, &last_cell)?;
-                span_start_pos = current_pos;
-                buffer.clear();
+            if !first_cell && (cell.fg != last_fg || cell.bg != last_bg || cell.attrs != last_attrs)
+            {
+                if byte_pos > span_start {
+                    spans.push((
+                        span_start,
+                        byte_pos,
+                        last_fg.clone(),
+                        last_bg.clone(),
+                        last_attrs,
+                    ));
+                }
+                span_start = byte_pos;
             }
 
-            last_cell = cell.clone();
+            last_fg = cell.fg.clone();
+            last_bg = cell.bg.clone();
+            last_attrs = cell.attrs;
+            first_cell = false;
+
             let ch = if cell.char == '\0' { ' ' } else { cell.char };
-            buffer.push(ch);
+            text.push(ch);
+            byte_pos += ch.len_utf8();
             col += cell.width.max(1) as usize;
         }
 
-        if !buffer.is_empty() {
-            env.call("insert", [buffer.as_str().into_lisp(env)?])?;
-            let current_pos: i64 = env.call("point", [])?.into_rust()?;
-            self.create_overlay(env, span_start_pos, current_pos, &last_cell)?;
+        if byte_pos > span_start {
+            spans.push((span_start, byte_pos, last_fg, last_bg, last_attrs));
+        }
+
+        // Phase 2: Single insert for entire line text
+        let start_pos: i64 = env.call("point", [])?.into_rust()?;
+        env.call("insert", [text.as_str().into_lisp(env)?])?;
+
+        // Phase 3: Create overlays for non-default spans
+        for (span_start, span_end, fg, bg, attrs) in spans {
+            let face = self.build_face(env, &fg, &bg, &attrs)?;
+            if face.is_not_nil() {
+                let overlay_start = start_pos + span_start as i64;
+                let overlay_end = start_pos + span_end as i64;
+                let overlay = env.call(
+                    "make-overlay",
+                    [overlay_start.into_lisp(env)?, overlay_end.into_lisp(env)?],
+                )?;
+                env.call("overlay-put", [overlay, env.intern("face")?, face])?;
+            }
         }
 
         Ok(())
