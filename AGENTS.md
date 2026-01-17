@@ -352,12 +352,17 @@ tokio::spawn(async move {
 ;; • Overlay 객체 생성/관리 오버헤드
 ```
 
-**Overlay vs Text-property 비교:**
+**Overlay vs Text-property 벤치마크 결과:**
 
-| 방식 | 장점 | 단점 |
-|------|------|------|
-| **Overlay** (현재) | 텍스트와 독립적, 동적 업데이트 용이 | 객체 생성 비용, 많아지면 느려짐 |
-| **Text-property** | 텍스트에 내장, 오버헤드 적음 | 텍스트 변경 시 속성도 영향받음 |
+| 시나리오 | Overlay | Text-property | 승자 |
+|---------|---------|---------------|------|
+| Full screen 24x80 | **116 fps** | 55 fps | Overlay 2x |
+| Partial update | 299K ops/s | **1.19M ops/s** | Text-property 4x |
+| Progress bar | 17.8K ops/s | **291K ops/s** | Text-property 16x |
+
+**결론:**
+- **전체 화면 갱신** (Alt screen, TUI 앱): Overlay가 효율적
+- **부분 업데이트** (Normal screen, 스크롤백): Text-property가 효율적
 
 **개선 방안:**
 
@@ -367,7 +372,6 @@ tokio::spawn(async move {
 | Overlay 병합 | 연속된 동일 속성을 하나의 overlay로 | overlay 객체 수 감소 |
 | 지연 렌더링 | 화면에 보이는 부분만 렌더링 | 불필요한 렌더링 제거 |
 | Pre-rendering | Rust에서 완전한 텍스트+속성 준비 | Elisp 처리 최소화 |
-| Alt screen: text-property | TUI 앱은 매 프레임 전체 교체 → text-property가 효율적 | 이미 구현됨 (Phase 3) |
 
 #### 현재 구현 상태
 
@@ -933,8 +937,8 @@ for row in damage_region {
 **전략**:
 | 화면 모드 | 렌더링 방식 | 이유 |
 |-----------|-------------|------|
-| Normal screen | Overlay | scrollback과 호환 |
-| Alt screen | Text-property | 매 프레임 전체 교체 |
+| Normal screen (부분 업데이트) | Text-property | 부분 업데이트 4x 빠름 |
+| Alt screen (전체 갱신) | Overlay | 전체 화면 갱신 2x 빠름 |
 
 ### 9.4 Phase 4: Pre-rendering in Rust ✅
 
