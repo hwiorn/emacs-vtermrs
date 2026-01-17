@@ -12,13 +12,13 @@
 
 | 메트릭 | libvterm | ghostty | wezterm | 최고 성능 |
 |--------|----------|---------|---------|-----------|
-| **process_input** | 188K ops/s | 349K ops/s | 368K ops/s | wezterm (2x) |
-| **get_cell** | 148M cells/s | 114M cells/s | 187M cells/s | wezterm (1.3x) |
-| **get_rows_batch** | 65K ops/s | 50K ops/s | 76K ops/s | wezterm (1.2x) |
-| **large_output** | 25.4 MB/s | 37.3 MB/s | 4.7 MB/s* | ghostty (1.5x) |
-| **resize** | 78K ops/s | 23K ops/s | 447K ops/s | wezterm (5.7x) |
+| **process_input** | 238K ops/s | 305K ops/s | 327K ops/s | wezterm (1.4x) |
+| **get_cell** | 182M cells/s | 115M cells/s | 178M cells/s | libvterm (1.6x) |
+| **get_rows_batch** | 73K ops/s | 47K ops/s | 69K ops/s | libvterm (1.1x) |
+| **large_output** | 24.8 MB/s | 35.1 MB/s | 18.9 MB/s | ghostty (1.4x) |
+| **resize** | 74K ops/s | 20K ops/s | 406K ops/s | wezterm (5.5x) |
 
-> *wezterm large_output이 느린 이유: scrollback 이벤트 전송 오버헤드 (매 줄마다 이벤트 발생)
+> ghostty large_output이 빠른 이유: `dump_scrollback_row()` API가 문자열을 한 번에 반환
 
 ### 1.3 권장 백엔드
 
@@ -124,7 +124,8 @@ pub struct Term {
 
 | 항목 | 난이도 | 예상 효과 | 설명 |
 |------|--------|----------|------|
-| Wezterm scrollback batch | 낮음 | large_output 10x | 이벤트를 배치로 전송 |
+| ~~Wezterm scrollback batch~~ | ✅ 완료 | large_output 4x | 이벤트를 배치로 전송 |
+| ~~Wezterm cells_mut() 최적화~~ | ✅ 완료 | large_output 4x | get_cell() → cells_mut() 슬라이스 |
 | Read lock 최적화 | 낮음 | get_cell 1.5x | write → read lock 변경 |
 
 ### 3.2 중간 우선순위
