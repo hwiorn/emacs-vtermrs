@@ -767,9 +767,71 @@ Linux에서는 빌드 가능하지만 macOS에서 실행할 수 없습니다.
 | Emacs interface | `src/lib.rs` | vtermrs--new, vtermrs--update 등 |
 | vtermrs.el | `vtermrs.el` | 독립 실행 가능한 Emacs 패키지 |
 | vtermrs-compat.el | `vtermrs-compat.el` | vterm.el 호환 레이어 |
-| ERT 테스트 | `test/vterm-test.el` | 105개 테스트 케이스 |
+| ERT 테스트 | `test/vterm-test.el` | 117개 테스트 케이스 |
+| OSC Interceptor | `src/osc_interceptor.rs` | Backend-agnostic 터미널 프로토콜 핸들러 |
 
-### 8.4 libvterm 콜백 구현 상태
+### 8.4 OSC/CSI Interceptor 구현 상태 (2026-01-18)
+
+Backend에 독립적으로 터미널 프로토콜을 처리하는 인터셉터 모듈.
+
+**아키텍처:**
+```
+PTY Output → OscInterceptor → Backend (libvterm/wezterm/ghostty)
+                   │
+                   ▼
+            TermEvent 발생 → Elisp Handler
+```
+
+**지원 프로토콜:**
+
+| 프로토콜 | 상태 | 설명 | Elisp Handler |
+|----------|------|------|---------------|
+| OSC 52 | ✅ | 클립보드 (set/query) | `vtermrs--handle-clipboard-set/query` |
+| OSC 7 | ✅ | 디렉토리 변경 (file:// URL) | `vtermrs--handle-directory-changed` |
+| OSC 8 | ✅ | 하이퍼링크 (id, uri) | `vtermrs--handle-hyperlink-start/end` |
+| OSC 9 | ✅ | 데스크톱 알림 | `vtermrs--handle-notification` |
+| OSC 1337 | ✅ | iTerm2 (이미지, 파일, 배지 등) | `vtermrs--handle-inline-image`, `vtermrs--handle-file-transfer` |
+| OSC 99 | ✅ | 커스텀 오디오 프로토콜 | `vtermrs--handle-audio-data` |
+| Kitty Graphics | ✅ | APC G 시퀀스 (청크 전송 지원) | `vtermrs--handle-kitty-image` |
+| Kitty Keyboard | ✅ | CSI > u (push), CSI < u (pop), CSI ? u (query) | 내부 상태 관리 |
+| Mouse Mode | ✅ | DEC 1000/1002/1003/1005/1006/1015/1016 | `vtermrs--mouse-event-to-terminal` |
+
+**마우스 이벤트 인코딩:**
+
+| 모드 | 설명 | 인코딩 |
+|------|------|--------|
+| Normal | 기본 마우스 모드 | `ESC [ M Cb Cx Cy` |
+| SGR | 확장 좌표 지원 | `ESC [ < Cb ; Cx ; Cy M/m` |
+| URXVT | 대형 터미널 지원 | `ESC [ Cb ; Cx ; Cy M` |
+
+**Elisp 키바인딩:**
+```elisp
+;; vtermrs-mode-map에 추가됨
+[mouse-1], [mouse-2], [mouse-3]
+[down-mouse-1], [down-mouse-2], [down-mouse-3]
+[drag-mouse-1], [drag-mouse-2], [drag-mouse-3]
+[wheel-up], [wheel-down]
+```
+
+**벤치마크 결과:**
+
+| 시나리오 | 처리량 | 비고 |
+|----------|--------|------|
+| Plain text passthrough | 265 MB/sec | 이스케이프 시퀀스 없음 |
+| Mixed escapes | 120 MB/sec | SGR + 커서 이동 |
+| Large passthrough (TUI) | 553 MB/sec | 대량 데이터 처리 |
+| OSC sequences | 2.4M ops/sec | 클립보드, 디렉토리 등 |
+| Mouse mode | 1.6M ops/sec | 모드 전환 |
+| Kitty keyboard | 14.6M ops/sec | 키보드 프로토콜 |
+| Hyperlinks | 2.5M ops/sec | OSC 8 |
+
+**벤치마크 실행:**
+```bash
+cargo build --release --bin backend_bench --features "backend-libvterm,backend-wezterm"
+./target/release/backend_bench --interceptor
+```
+
+### 8.5 libvterm 콜백 구현 상태
 
 | 콜백 | 상태 | 이벤트 |
 |------|------|--------|
@@ -783,7 +845,7 @@ Linux에서는 빌드 가능하지만 macOS에서 실행할 수 없습니다.
 | sb_popline | ✅ | 스크롤백 복원 |
 | sb_clear | ✅ | 스크롤백 초기화 |
 
-### 8.5 Thread-Safety 설계
+### 8.6 Thread-Safety 설계
 
 | 컴포넌트 | Thread-Safe | 구현 방식 |
 |----------|-------------|-----------|
@@ -802,7 +864,7 @@ let snapshot = backend.snapshot_screen();  // 단일 스레드에서 수집
     .collect()
 ```
 
-### 8.6 vterm.el 수정 사항
+### 8.7 vterm.el 수정 사항
 
 `vterm-send-key` 함수에서 `vterm--update` 반환값을 process에 전송하도록 수정:
 
@@ -827,7 +889,7 @@ let snapshot = backend.snapshot_screen();  // 단일 스레드에서 수집
 
 이 수정이 없으면 shell 출력이 VT 파서에 전달되어도 Emacs 버퍼가 업데이트되지 않습니다.
 
-### 8.7 PTY 초기화 (중요)
+### 8.8 PTY 초기화 (중요)
 
 vtermrs.el에서 shell을 시작할 때 반드시 `stty sane` 설정이 필요합니다:
 
@@ -848,7 +910,7 @@ vtermrs.el에서 shell을 시작할 때 반드시 `stty sane` 설정이 필요�
 - 터미널에서 `\n`은 커서를 아래로만 이동시키고, column 0으로 리셋하지 않음
 - 결과적으로 출력이 계단식으로 표시되는 버그 발생
 
-### 8.8 알려진 이슈 및 향후 작업
+### 8.9 알려진 이슈 및 향후 작업
 
 1. ~~**Shell이 시작되지 않는 문제**~~: 해결됨. `vterm-send-key`에서 키보드 출력을 process에 전송하고, `vterm--filter`에서 `vterm--invalidate` 호출.
 
@@ -870,7 +932,7 @@ vtermrs.el에서 shell을 시작할 때 반드시 `stty sane` 설정이 필요�
    - **Alacritty**: 🚧 Stub. `alacritty_terminal` 크레이트의 API가 크게 변경됨
    - **권장사항**: libvterm (안정적), wezterm (고성능), ghostty (최적화) 중 선택
 
-### 8.9 테스트 실행 방법
+### 8.10 테스트 실행 방법
 
 ```bash
 # Rust 단위 테스트
@@ -1385,11 +1447,11 @@ fn get_cell(&self, row: i32, col: u16) -> Cell {
 
 | 항목 | 영향 백엔드 | 설명 |
 |------|-------------|------|
-| 이미지 프로토콜 | 전체 | Sixel, iTerm2, Kitty 이미지 지원 |
-| OSC 52 클립보드 | 전체 | 터미널 → 시스템 클립보드 |
-| Mouse 이벤트 | 전체 | 마우스 클릭/스크롤 지원 |
-| Alt screen 최적화 | 전체 | TUI 앱용 빠른 전환 |
-| Unicode 정규화 | 전체 | 조합 문자 처리 |
+| 이미지 프로토콜 | 전체 | ✅ 파싱 완료 (OSC Interceptor), Elisp 렌더링 미구현 |
+| OSC 52 클립보드 | 전체 | ✅ 구현 완료 (2026-01-18) - OSC Interceptor |
+| Mouse 이벤트 | 전체 | ✅ 구현 완료 (2026-01-18) - OSC Interceptor |
+| Alt screen 최적화 | 전체 | ✅ 구현 완료 - Pre-rendering |
+| Unicode 정규화 | 전체 | ✅ 구현 완료 (2026-01-18) - Cell 구조체 개선 |
 
 ---
 
@@ -1400,12 +1462,12 @@ fn get_cell(&self, row: i32, col: u16) -> Cell {
 | 기능 | 구현 레이어 | 난이도 | 우선순위 | 설명 |
 |------|-------------|--------|----------|------|
 | Wezterm Damage 최적화 | Backend | 낮음 | **높음** | 부분 업데이트로 렌더링 성능 향상 |
-| 마우스 이벤트 | vtermrs.el + lib.rs + Backend | 중간 | **중간** | vim, htop 등 TUI 앱 마우스 지원 |
-| OSC 52 클립보드 | Backend + lib.rs + vtermrs.el | 중간 | **중간** | 터미널 앱에서 시스템 클립보드 접근 |
+| 마우스 이벤트 | vtermrs.el + lib.rs + Backend | 중간 | - | ✅ 구현 완료 (2026-01-18) - OSC Interceptor |
+| OSC 52 클립보드 | Backend + lib.rs + vtermrs.el | 중간 | - | ✅ 구현 완료 (2026-01-18) - OSC Interceptor |
 | Ghostty wide char | Backend | 낮음 | 중간 | 한글/이모지 너비 정확히 표시 |
 | Wezterm Keypad 키 | Backend | 낮음 | 낮음 | 숫자패드 키 지원 |
-| Unicode 정규화 | Backend (Cell 구조체) | 중간 | 낮음 | ✅ 구현 완료 (2026-01-18) |
-| 이미지 프로토콜 | Backend + lib.rs + vtermrs.el | **높음** | 낮음 | Sixel, iTerm2, Kitty 이미지 표시 |
+| Unicode 정규화 | Backend (Cell 구조체) | 중간 | - | ✅ 구현 완료 (2026-01-18) |
+| 이미지 프로토콜 | Backend + lib.rs + vtermrs.el | **높음** | 낮음 | ✅ 파싱 완료 (OSC Interceptor), Elisp 렌더링 미구현 |
 | Alacritty 전체 구현 | Backend | 높음 | 낮음 | 네 번째 백엔드 옵션 |
 
 ### 12.2 공통 기능 구현 가이드

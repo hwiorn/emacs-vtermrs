@@ -13,6 +13,7 @@ mod osc_interceptor;
 mod event;
 
 use backend::VtBackend;
+use osc_interceptor::OscInterceptor;
 
 const ROWS: u16 = 24;
 const COLS: u16 = 80;
@@ -245,10 +246,178 @@ fn compare_cells<B: VtBackend>(name: &str) {
     }
 }
 
+// =============================================================================
+// OSC Interceptor Benchmarks
+// =============================================================================
+
+fn bench_interceptor_plain_text() {
+    let mut interceptor = OscInterceptor::new();
+
+    // Plain text without any escape sequences
+    let plain_text = b"Hello, World! This is plain text without any escape sequences.\r\n";
+
+    let start = Instant::now();
+    for _ in 0..ITERATIONS {
+        let _ = interceptor.process(plain_text);
+    }
+    let elapsed = start.elapsed();
+    let total_bytes = plain_text.len() as u64 * ITERATIONS as u64;
+
+    println!(
+        "interceptor: plain_text {} bytes in {:?} ({:.2} MB/sec)",
+        total_bytes,
+        elapsed,
+        (total_bytes as f64 / 1_000_000.0) / elapsed.as_secs_f64()
+    );
+}
+
+fn bench_interceptor_mixed_escapes() {
+    let mut interceptor = OscInterceptor::new();
+
+    // Mixed content: text + SGR (colors) + cursor movement
+    let mixed_data = b"Hello \x1b[32mGreen\x1b[0m \x1b[1;31mBold Red\x1b[0m text\r\n\x1b[2J\x1b[H";
+
+    let start = Instant::now();
+    for _ in 0..ITERATIONS {
+        let _ = interceptor.process(mixed_data);
+    }
+    let elapsed = start.elapsed();
+    let total_bytes = mixed_data.len() as u64 * ITERATIONS as u64;
+
+    println!(
+        "interceptor: mixed_escapes {} bytes in {:?} ({:.2} MB/sec)",
+        total_bytes,
+        elapsed,
+        (total_bytes as f64 / 1_000_000.0) / elapsed.as_secs_f64()
+    );
+}
+
+fn bench_interceptor_osc_sequences() {
+    let mut interceptor = OscInterceptor::new();
+
+    // OSC sequences that get intercepted
+    let osc_data =
+        b"\x1b]52;c;SGVsbG8gV29ybGQ=\x07\x1b]7;file:///home/user\x07\x1b]0;Window Title\x07";
+
+    let start = Instant::now();
+    for _ in 0..ITERATIONS {
+        let _ = interceptor.process(osc_data);
+    }
+    let elapsed = start.elapsed();
+
+    println!(
+        "interceptor: osc_sequences {} iterations in {:?} ({:.2} ops/sec)",
+        ITERATIONS,
+        elapsed,
+        ITERATIONS as f64 / elapsed.as_secs_f64()
+    );
+}
+
+fn bench_interceptor_mouse_mode() {
+    let mut interceptor = OscInterceptor::new();
+
+    // Mouse mode enable/disable sequences
+    let mouse_data = b"\x1b[?1000h\x1b[?1006h\x1b[?1003h\x1b[?1003l\x1b[?1006l\x1b[?1000l";
+
+    let start = Instant::now();
+    for _ in 0..ITERATIONS {
+        let _ = interceptor.process(mouse_data);
+    }
+    let elapsed = start.elapsed();
+
+    println!(
+        "interceptor: mouse_mode {} iterations in {:?} ({:.2} ops/sec)",
+        ITERATIONS,
+        elapsed,
+        ITERATIONS as f64 / elapsed.as_secs_f64()
+    );
+}
+
+fn bench_interceptor_large_passthrough() {
+    let mut interceptor = OscInterceptor::new();
+
+    // Large data that passes through (simulating TUI app output)
+    let mut large_data = Vec::with_capacity(100_000);
+    for i in 0..1000 {
+        large_data.extend_from_slice(format!("\x1b[{};1HLine {:04}: ", i % 24 + 1, i).as_bytes());
+        large_data.extend_from_slice(b"Lorem ipsum dolor sit amet, consectetur adipiscing elit.");
+        large_data.extend_from_slice(b"\x1b[K"); // Clear to end of line
+    }
+
+    let start = Instant::now();
+    for _ in 0..100 {
+        let _ = interceptor.process(&large_data);
+    }
+    let elapsed = start.elapsed();
+    let total_bytes = large_data.len() * 100;
+
+    println!(
+        "interceptor: large_passthrough {} bytes in {:?} ({:.2} MB/sec)",
+        total_bytes,
+        elapsed,
+        (total_bytes as f64 / 1_000_000.0) / elapsed.as_secs_f64()
+    );
+}
+
+fn bench_interceptor_kitty_keyboard() {
+    let mut interceptor = OscInterceptor::new();
+
+    // Kitty keyboard protocol sequences
+    let kitty_data = b"\x1b[>1u\x1b[?u\x1b[<u\x1b[>5u\x1b[<u";
+
+    let start = Instant::now();
+    for _ in 0..ITERATIONS {
+        let _ = interceptor.process(kitty_data);
+    }
+    let elapsed = start.elapsed();
+
+    println!(
+        "interceptor: kitty_keyboard {} iterations in {:?} ({:.2} ops/sec)",
+        ITERATIONS,
+        elapsed,
+        ITERATIONS as f64 / elapsed.as_secs_f64()
+    );
+}
+
+fn bench_interceptor_hyperlinks() {
+    let mut interceptor = OscInterceptor::new();
+
+    // OSC 8 hyperlinks
+    let hyperlink_data =
+        b"\x1b]8;id=link1;https://example.com\x07Click here\x1b]8;;\x07 for more info";
+
+    let start = Instant::now();
+    for _ in 0..ITERATIONS {
+        let _ = interceptor.process(hyperlink_data);
+    }
+    let elapsed = start.elapsed();
+
+    println!(
+        "interceptor: hyperlinks {} iterations in {:?} ({:.2} ops/sec)",
+        ITERATIONS,
+        elapsed,
+        ITERATIONS as f64 / elapsed.as_secs_f64()
+    );
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let run_keyboard_test = args.iter().any(|a| a == "--keyboard" || a == "-k");
     let run_cell_compare = args.iter().any(|a| a == "--cells" || a == "-c");
+    let run_interceptor = args.iter().any(|a| a == "--interceptor" || a == "-i");
+
+    if run_interceptor {
+        println!("=== OSC Interceptor Benchmarks ===\n");
+        bench_interceptor_plain_text();
+        bench_interceptor_mixed_escapes();
+        bench_interceptor_osc_sequences();
+        bench_interceptor_mouse_mode();
+        bench_interceptor_kitty_keyboard();
+        bench_interceptor_hyperlinks();
+        bench_interceptor_large_passthrough();
+        println!();
+        return;
+    }
 
     if run_cell_compare {
         println!("=== Cell Comparison Test ===\n");

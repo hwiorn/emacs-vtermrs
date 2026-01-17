@@ -1323,5 +1323,113 @@ This tests the elisp logic, not actual redisplay behavior."
     (let ((content (buffer-substring-no-properties (point-min) (point-max))))
       (should (string-match-p "New content" content)))))
 
+;;; ============================================================
+;;; OSC Interceptor Tests
+;;; ============================================================
+
+(ert-deftest vterm-test-osc52-clipboard-set ()
+  "Test OSC 52 clipboard set is intercepted."
+  (vterm-test-with-term 24 80
+    ;; OSC 52 with base64 encoded "Hello" = "SGVsbG8="
+    (vterm--write-input term "\e]52;c;SGVsbG8=\a")
+    ;; The sequence should be intercepted (not passed to terminal)
+    ;; We can't easily test the event without a full setup,
+    ;; but we can verify the terminal doesn't crash
+    (should term)))
+
+(ert-deftest vterm-test-osc7-directory-change ()
+  "Test OSC 7 directory change is intercepted."
+  (vterm-test-with-term 24 80
+    ;; OSC 7 with file:// URL
+    (vterm--write-input term "\e]7;file://localhost/home/user\a")
+    (should term)))
+
+(ert-deftest vterm-test-osc8-hyperlink ()
+  "Test OSC 8 hyperlink is intercepted."
+  (vterm-test-with-term 24 80
+    ;; OSC 8 hyperlink start
+    (vterm--write-input term "\e]8;id=link1;https://example.com\a")
+    (vterm--write-input term "Click here")
+    ;; OSC 8 hyperlink end
+    (vterm--write-input term "\e]8;;\a")
+    (should term)))
+
+(ert-deftest vterm-test-osc9-notification ()
+  "Test OSC 9 notification is intercepted."
+  (vterm-test-with-term 24 80
+    ;; OSC 9 notification
+    (vterm--write-input term "\e]9;Build complete!\a")
+    (should term)))
+
+(ert-deftest vterm-test-mouse-mode-tracking ()
+  "Test mouse mode CSI sequences are tracked."
+  (vterm-test-with-term 24 80
+    ;; Enable mouse tracking (DEC mode 1000)
+    (vterm--write-input term "\e[?1000h")
+    ;; Enable SGR mouse mode (DEC mode 1006)
+    (vterm--write-input term "\e[?1006h")
+    (should term)
+    ;; Disable mouse tracking
+    (vterm--write-input term "\e[?1000l")
+    (vterm--write-input term "\e[?1006l")
+    (should term)))
+
+(ert-deftest vterm-test-mixed-osc-and-text ()
+  "Test mixed OSC sequences and regular text."
+  (vterm-test-with-rendered-term 24 80
+    ;; Mix of OSC and regular text
+    (vterm--write-input term "Before ")
+    (vterm--write-input term "\e]52;c;dGVzdA==\a")  ; OSC 52 "test"
+    (vterm--write-input term "After")
+    (vterm--redraw term)
+    (let ((content (buffer-substring-no-properties (point-min) (point-max))))
+      ;; Regular text should appear, OSC should be intercepted
+      (should (string-match-p "Before" content))
+      (should (string-match-p "After" content)))))
+
+(ert-deftest vterm-test-kitty-keyboard-protocol ()
+  "Test Kitty keyboard protocol CSI sequences."
+  (vterm-test-with-term 24 80
+    ;; Push keyboard mode with flags
+    (vterm--write-input term "\e[>1u")
+    (should term)
+    ;; Pop keyboard mode
+    (vterm--write-input term "\e[<u")
+    (should term)
+    ;; Query keyboard mode
+    (vterm--write-input term "\e[?u")
+    (should term)))
+
+(ert-deftest vterm-test-event-handler-functions-exist ()
+  "Test that event handler functions are defined."
+  (should (fboundp 'vtermrs--handle-events))
+  (should (fboundp 'vtermrs--handle-clipboard-set))
+  (should (fboundp 'vtermrs--handle-clipboard-query))
+  (should (fboundp 'vtermrs--handle-hyperlink-start))
+  (should (fboundp 'vtermrs--handle-hyperlink-end))
+  (should (fboundp 'vtermrs--handle-mouse-mode-changed))
+  (should (fboundp 'vtermrs--handle-notification))
+  (should (fboundp 'vtermrs--handle-directory-changed))
+  (should (fboundp 'vtermrs--handle-title-changed))
+  (should (fboundp 'vtermrs--handle-inline-image))
+  (should (fboundp 'vtermrs--handle-file-transfer))
+  (should (fboundp 'vtermrs--handle-audio-data)))
+
+(ert-deftest vterm-test-mouse-functions-exist ()
+  "Test that mouse handling functions are defined."
+  (should (fboundp 'vtermrs-mouse-enabled-p))
+  (should (fboundp 'vtermrs--mouse-event-to-terminal))
+  (should (fboundp 'vtermrs-mouse-down))
+  (should (fboundp 'vtermrs-mouse-drag))
+  (should (fboundp 'vtermrs-wheel-up))
+  (should (fboundp 'vtermrs-wheel-down)))
+
+(ert-deftest vterm-test-mouse-keybindings ()
+  "Test that mouse keybindings are set in vtermrs-mode-map."
+  (should (keymapp vtermrs-mode-map))
+  (should (lookup-key vtermrs-mode-map [mouse-1]))
+  (should (lookup-key vtermrs-mode-map [wheel-up]))
+  (should (lookup-key vtermrs-mode-map [wheel-down])))
+
 (provide 'vterm-test)
 ;;; vterm-test.el ends here

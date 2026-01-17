@@ -386,6 +386,10 @@ ARGS is ignored (for compatibility)."
     (setq vtermrs--render-pending nil
           vtermrs--last-render-time (float-time))
     (let ((inhibit-read-only t))
+      ;; Poll and handle intercepted events (clipboard, mouse mode, etc.)
+      (let ((events (vtermrs--poll-events vtermrs--term)))
+        (vtermrs--handle-events events))
+      ;; Render the terminal
       (pcase vtermrs-render-method
         ('normal (vtermrs--redraw vtermrs--term))
         ('row-diff (vtermrs--redraw-diff vtermrs--term))
@@ -618,6 +622,20 @@ These keys will not be sent to the terminal."
     (define-key map (kbd "C-c C-u")             #'vtermrs--self-insert)
     (define-key map (kbd "C-c C-l")             #'vtermrs-clear-scrollback)
     (define-key map (kbd "C-l")                 #'vtermrs-clear)
+    ;; Mouse events
+    (define-key map [mouse-1]                   #'vtermrs-mouse-down)
+    (define-key map [mouse-2]                   #'vtermrs-mouse-down)
+    (define-key map [mouse-3]                   #'vtermrs-mouse-down)
+    (define-key map [down-mouse-1]              #'vtermrs-mouse-down)
+    (define-key map [down-mouse-2]              #'vtermrs-mouse-down)
+    (define-key map [down-mouse-3]              #'vtermrs-mouse-down)
+    (define-key map [drag-mouse-1]              #'vtermrs-mouse-drag)
+    (define-key map [drag-mouse-2]              #'vtermrs-mouse-drag)
+    (define-key map [drag-mouse-3]              #'vtermrs-mouse-drag)
+    (define-key map [wheel-up]                  #'vtermrs-wheel-up)
+    (define-key map [wheel-down]                #'vtermrs-wheel-down)
+    (define-key map [mouse-4]                   #'vtermrs-wheel-up)
+    (define-key map [mouse-5]                   #'vtermrs-wheel-down)
     map)
   "Keymap for vtermrs-mode.")
 
@@ -841,7 +859,18 @@ The function receives the URL as its argument.")
           ('user-var-changed
            (vtermrs--handle-user-var-changed (nth 1 event) (nth 2 event)))
           ('attention-request
-           (vtermrs--handle-attention-request (nth 1 event))))))))
+           (vtermrs--handle-attention-request (nth 1 event)))
+          ('inline-image
+           (vtermrs--handle-inline-image (nth 1 event) (nth 2 event)
+                                         (nth 3 event) (nth 4 event) (nth 5 event)))
+          ('file-transfer
+           (vtermrs--handle-file-transfer (nth 1 event) (nth 2 event)
+                                          (nth 3 event) (nth 4 event)))
+          ('audio-data
+           (vtermrs--handle-audio-data (nth 1 event) (nth 2 event) (nth 3 event)))
+          ('kitty-image
+           (vtermrs--handle-kitty-image (nth 1 event) (nth 2 event) (nth 3 event)
+                                        (nth 4 event) (nth 5 event) (nth 6 event))))))))
 
 (defun vtermrs--handle-clipboard-set (selection data)
   "Handle clipboard set event for SELECTION with DATA."
@@ -917,6 +946,116 @@ Sends the clipboard content back to the terminal."
 (defvar vtermrs-user-var-hook nil
   "Hook called when a user variable is set via OSC 1337.
 Each function receives NAME and VALUE as arguments.")
+
+;;; ============================================================
+;;; Image/File/Audio Support
+;;; ============================================================
+
+(defvar vtermrs-image-directory (expand-file-name "vtermrs-images" temporary-file-directory)
+  "Directory to store downloaded images and files.")
+
+(defvar vtermrs-audio-directory (expand-file-name "vtermrs-audio" temporary-file-directory)
+  "Directory to store downloaded audio files.")
+
+(defvar vtermrs-enable-inline-images t
+  "When non-nil, display inline images in the terminal buffer.")
+
+(defvar vtermrs-enable-file-transfer t
+  "When non-nil, allow file transfers from terminal applications.")
+
+(defvar vtermrs-enable-audio nil
+  "When non-nil, allow audio playback from terminal applications.")
+
+(defvar vtermrs-audio-player (or (executable-find "afplay")
+                                  (executable-find "paplay")
+                                  (executable-find "aplay"))
+  "External audio player command.")
+
+(defun vtermrs--ensure-directory (dir)
+  "Ensure DIR exists."
+  (unless (file-directory-p dir)
+    (make-directory dir t)))
+
+(defun vtermrs--handle-inline-image (name data-b64 width height preserve-aspect)
+  "Handle inline image with NAME, DATA-B64, WIDTH, HEIGHT, PRESERVE-ASPECT."
+  (when vtermrs-enable-inline-images
+    (condition-case err
+        (let* ((data (base64-decode-string data-b64))
+               (image (create-image data nil t
+                                    :max-width (window-body-width nil t)
+                                    :max-height (/ (window-body-height nil t) 2))))
+          (when image
+            (let ((inhibit-read-only t))
+              (goto-char (point-max))
+              (insert-image image (or name "[image]"))
+              (insert "\n"))))
+      (error (message "vtermrs: Failed to display image: %s" (error-message-string err))))))
+
+(defun vtermrs--handle-file-transfer (name data-b64 size inline)
+  "Handle file transfer with NAME, DATA-B64, SIZE, INLINE flag."
+  (when vtermrs-enable-file-transfer
+    (condition-case err
+        (let* ((data (base64-decode-string data-b64))
+               (dir vtermrs-image-directory)
+               (file-path (expand-file-name (or name "download") dir)))
+          (vtermrs--ensure-directory dir)
+          (with-temp-file file-path
+            (set-buffer-multibyte nil)
+            (insert data))
+          (if inline
+              (vtermrs--handle-inline-image name data-b64 nil nil nil)
+            (message "vtermrs: File saved to %s" file-path)))
+      (error (message "vtermrs: Failed to save file: %s" (error-message-string err))))))
+
+(defun vtermrs--handle-audio-data (name data-b64 mime-type)
+  "Handle audio data with NAME, DATA-B64, MIME-TYPE."
+  (when vtermrs-enable-audio
+    (condition-case err
+        (let* ((data (base64-decode-string data-b64))
+               (ext (pcase mime-type
+                      ("audio/mpeg" ".mp3")
+                      ("audio/wav" ".wav")
+                      ("audio/ogg" ".ogg")
+                      (_ ".audio")))
+               (dir vtermrs-audio-directory)
+               (file-path (expand-file-name
+                           (concat (or name "audio") ext) dir)))
+          (vtermrs--ensure-directory dir)
+          (with-temp-file file-path
+            (set-buffer-multibyte nil)
+            (insert data))
+          (let ((inhibit-read-only t))
+            (goto-char (point-max))
+            (insert-text-button
+             (format "[Play: %s]" (or name "audio"))
+             'action (lambda (_) (vtermrs--play-audio file-path))
+             'follow-link t)
+            (insert "\n"))
+          (message "vtermrs: Audio saved to %s" file-path))
+      (error (message "vtermrs: Failed to save audio: %s" (error-message-string err))))))
+
+(defun vtermrs--play-audio (file-path)
+  "Play audio FILE-PATH using external player."
+  (if vtermrs-audio-player
+      (start-process "vtermrs-audio" nil vtermrs-audio-player file-path)
+    (message "vtermrs: No audio player found")))
+
+(defun vtermrs--handle-kitty-image (action format data-b64 width height id)
+  "Handle Kitty graphics protocol image.
+ACTION is the action type, FORMAT is the image format,
+DATA-B64 is base64-encoded data, WIDTH and HEIGHT are dimensions, ID is image id."
+  (when vtermrs-enable-inline-images
+    (condition-case err
+        (let* ((data (base64-decode-string data-b64))
+               (image (create-image data nil t
+                                    :max-width (window-body-width nil t)
+                                    :max-height (/ (window-body-height nil t) 2))))
+          (when image
+            (let ((inhibit-read-only t))
+              (goto-char (point-max))
+              (insert-image image (format "[kitty-image:%d]" (or id 0)))
+              (insert "\n"))))
+      (error (message "vtermrs: Failed to display Kitty image: %s" (error-message-string err))))))
 
 ;;; ============================================================
 ;;; Mouse Support

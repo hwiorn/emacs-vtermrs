@@ -4,6 +4,7 @@ use crate::backend::{Cell, CellAttrs, Color, CursorPos, DamageRegion, VtBackend}
 use crate::scrollback::RingScrollback;
 use emacs::{Env, IntoLisp, Result, Value};
 use similar::{ChangeTag, TextDiff};
+use unicode_normalization::UnicodeNormalization;
 
 /// Pre-rendered frame data for efficient Elisp application
 #[derive(Debug, Clone)]
@@ -87,6 +88,126 @@ pub struct BatchRenderer {
     prev_rows: Vec<Option<RowHash>>,
     sb_window_start: usize,
     sb_window_limit: usize,
+}
+
+/// Build byte position mappings for NFC normalization.
+/// Returns (original char-to-byte map, normalized char-to-byte map, original byte-to-char map).
+fn build_nfc_position_maps(
+    text: &str,
+    normalized: &str,
+) -> (
+    Vec<usize>,
+    Vec<usize>,
+    std::collections::HashMap<usize, usize>,
+) {
+    let mut char_to_byte_orig: Vec<usize> = Vec::with_capacity(text.chars().count() + 1);
+    let mut byte_pos = 0;
+    for ch in text.chars() {
+        char_to_byte_orig.push(byte_pos);
+        byte_pos += ch.len_utf8();
+    }
+    char_to_byte_orig.push(byte_pos);
+
+    let mut char_to_byte_norm: Vec<usize> = Vec::with_capacity(normalized.chars().count() + 1);
+    let mut byte_pos = 0;
+    for ch in normalized.chars() {
+        char_to_byte_norm.push(byte_pos);
+        byte_pos += ch.len_utf8();
+    }
+    char_to_byte_norm.push(byte_pos);
+
+    let orig_byte_to_char: std::collections::HashMap<usize, usize> = char_to_byte_orig
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| (b, i))
+        .collect();
+
+    (char_to_byte_orig, char_to_byte_norm, orig_byte_to_char)
+}
+
+/// Normalize text to NFC form and adjust span byte positions accordingly.
+/// This is needed for macOS which uses NFD for Korean filenames.
+fn normalize_text_with_spans(
+    text: &str,
+    spans: Vec<(usize, usize, Color, Color, CellAttrs)>,
+) -> (String, Vec<(usize, usize, Color, Color, CellAttrs)>) {
+    let normalized: String = text.nfc().collect();
+
+    if text == normalized {
+        return (normalized, spans);
+    }
+
+    let (_, char_to_byte_norm, orig_byte_to_char) = build_nfc_position_maps(text, &normalized);
+    let norm_char_count = char_to_byte_norm.len().saturating_sub(1);
+
+    let adjusted_spans: Vec<(usize, usize, Color, Color, CellAttrs)> = spans
+        .into_iter()
+        .filter_map(|(start, end, fg, bg, attrs)| {
+            let start_char = orig_byte_to_char.get(&start).copied()?;
+            let end_char = orig_byte_to_char.get(&end).copied()?;
+
+            if start_char >= norm_char_count || end_char > norm_char_count {
+                return None;
+            }
+
+            let new_start = char_to_byte_norm
+                .get(start_char.min(norm_char_count))
+                .copied()?;
+            let new_end = char_to_byte_norm
+                .get(end_char.min(norm_char_count))
+                .copied()?;
+
+            if new_start < new_end {
+                Some((new_start, new_end, fg, bg, attrs))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    (normalized, adjusted_spans)
+}
+
+/// Normalize text to NFC form and adjust string-based span positions.
+fn normalize_text_with_string_spans(
+    text: &str,
+    spans: Vec<(usize, usize, String)>,
+) -> (String, Vec<(usize, usize, String)>) {
+    let normalized: String = text.nfc().collect();
+
+    if text == normalized {
+        return (normalized, spans);
+    }
+
+    let (_, char_to_byte_norm, orig_byte_to_char) = build_nfc_position_maps(text, &normalized);
+    let norm_char_count = char_to_byte_norm.len().saturating_sub(1);
+
+    let adjusted_spans: Vec<(usize, usize, String)> = spans
+        .into_iter()
+        .filter_map(|(start, end, face)| {
+            let start_char = orig_byte_to_char.get(&start).copied()?;
+            let end_char = orig_byte_to_char.get(&end).copied()?;
+
+            if start_char >= norm_char_count || end_char > norm_char_count {
+                return None;
+            }
+
+            let new_start = char_to_byte_norm
+                .get(start_char.min(norm_char_count))
+                .copied()?;
+            let new_end = char_to_byte_norm
+                .get(end_char.min(norm_char_count))
+                .copied()?;
+
+            if new_start < new_end {
+                Some((new_start, new_end, face))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    (normalized, adjusted_spans)
 }
 
 impl BatchRenderer {
@@ -568,10 +689,12 @@ impl BatchRenderer {
             }
         }
 
-        env.call("erase-buffer", [])?;
-        env.call("insert", [text.as_str().into_lisp(env)?])?;
+        let (normalized_text, normalized_spans) = normalize_text_with_spans(&text, spans);
 
-        for (start, end, fg, bg, attrs) in spans {
+        env.call("erase-buffer", [])?;
+        env.call("insert", [normalized_text.as_str().into_lisp(env)?])?;
+
+        for (start, end, fg, bg, attrs) in normalized_spans {
             let face = self.build_face(env, &fg, &bg, &attrs)?;
             if face.is_not_nil() {
                 let start_pos = (start + 1) as i64;
@@ -719,7 +842,7 @@ impl BatchRenderer {
             spans.push((span_start, pos, last_fg, last_bg, last_attrs));
         }
 
-        (text, spans)
+        normalize_text_with_spans(&text, spans)
     }
 
     fn delete_overlays_in_region(&self, env: &Env, start_row: i32, end_row: i32) -> Result<()> {
@@ -1137,13 +1260,15 @@ impl BatchRenderer {
             spans.push((span_start, content.len(), face_str));
         }
 
-        let content_trimmed = content.trim_end().to_string();
+        let (normalized_content, normalized_spans) =
+            normalize_text_with_string_spans(&content, spans);
+        let content_trimmed = normalized_content.trim_end().to_string();
         let hash = Self::simple_hash(&content_trimmed);
 
         RowHash {
             hash,
             content: content_trimmed,
-            spans,
+            spans: normalized_spans,
         }
     }
 
@@ -1195,7 +1320,9 @@ impl BatchRenderer {
             spans.push((span_start, content.len(), face_str));
         }
 
-        (content.trim_end().to_string(), spans)
+        let (normalized_content, normalized_spans) =
+            normalize_text_with_string_spans(&content, spans);
+        (normalized_content.trim_end().to_string(), normalized_spans)
     }
 
     pub fn prerender_frame(&self, backend: &dyn VtBackend) -> PrerenderedFrame {

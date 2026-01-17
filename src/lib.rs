@@ -926,6 +926,84 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                     ],
                 )?);
             }
+            TermEvent::InlineImage(img) => {
+                use base64::Engine;
+                let data_b64 = base64::engine::general_purpose::STANDARD.encode(&img.data);
+                let width_str = img
+                    .width
+                    .as_ref()
+                    .map(|d| format!("{:?}", d))
+                    .unwrap_or_default();
+                let height_str = img
+                    .height
+                    .as_ref()
+                    .map(|d| format!("{:?}", d))
+                    .unwrap_or_default();
+                result_events.push(env.call(
+                    "list",
+                    [
+                        env.intern("inline-image")?,
+                        img.name.clone().unwrap_or_default().into_lisp(env)?,
+                        data_b64.into_lisp(env)?,
+                        width_str.into_lisp(env)?,
+                        height_str.into_lisp(env)?,
+                        if img.preserve_aspect_ratio {
+                            env.intern("t")?
+                        } else {
+                            env.intern("nil")?
+                        },
+                    ],
+                )?);
+            }
+            TermEvent::FileTransfer(file) => {
+                use base64::Engine;
+                let data_b64 = base64::engine::general_purpose::STANDARD.encode(&file.data);
+                result_events.push(env.call(
+                    "list",
+                    [
+                        env.intern("file-transfer")?,
+                        file.name.clone().into_lisp(env)?,
+                        data_b64.into_lisp(env)?,
+                        (file.size.unwrap_or(0) as i64).into_lisp(env)?,
+                        if file.inline {
+                            env.intern("t")?
+                        } else {
+                            env.intern("nil")?
+                        },
+                    ],
+                )?);
+            }
+            TermEvent::AudioData(audio) => {
+                use base64::Engine;
+                let data_b64 = base64::engine::general_purpose::STANDARD.encode(&audio.data);
+                result_events.push(env.call(
+                    "list",
+                    [
+                        env.intern("audio-data")?,
+                        audio.name.clone().unwrap_or_default().into_lisp(env)?,
+                        data_b64.into_lisp(env)?,
+                        audio.mime_type.clone().unwrap_or_default().into_lisp(env)?,
+                    ],
+                )?);
+            }
+            TermEvent::KittyImage(img) => {
+                use base64::Engine;
+                let data_b64 = base64::engine::general_purpose::STANDARD.encode(&img.data);
+                let action_str = format!("{:?}", img.action);
+                let format_str = format!("{:?}", img.format);
+                result_events.push(env.call(
+                    "list",
+                    [
+                        env.intern("kitty-image")?,
+                        action_str.into_lisp(env)?,
+                        format_str.into_lisp(env)?,
+                        data_b64.into_lisp(env)?,
+                        (img.width.unwrap_or(0) as i64).into_lisp(env)?,
+                        (img.height.unwrap_or(0) as i64).into_lisp(env)?,
+                        (img.image_id.unwrap_or(0) as i64).into_lisp(env)?,
+                    ],
+                )?);
+            }
             _ => {}
         }
     }
