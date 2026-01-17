@@ -130,3 +130,86 @@ To test the fix:
 - `src/backend/wezterm.rs` (lines 244-291): Scrollback line reading
 - `src/scrollback.rs` (lines 227-298): RingScrollback implementation
 - `src/lib.rs`: Event handling and renderer invocation
+
+---
+
+## Scrollback Architecture (Updated 2026-01-17)
+
+### Current Architecture
+
+After the refactoring, scrollback is now managed in a **unified location** (`Term.scrollback`), but backends still maintain their own internal scrollback for technical reasons.
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                        Term struct                          │
+│  ┌───────────────────────────────────────────────────────┐  │
+│  │ scrollback: Arc<RwLock<RingScrollback>>               │  │
+│  │   - Single source of truth for Renderer               │  │
+│  │   - Receives ScrollbackPush events from backends      │  │
+│  │   - 10000 lines capacity                              │  │
+│  └───────────────────────────────────────────────────────┘  │
+└─────────────────────────────────────────────────────────────┘
+                              ↑ ScrollbackPush events
+┌─────────────────────────────────────────────────────────────┐
+│                      Backend Layer                          │
+├─────────────────────────────────────────────────────────────┤
+│ libvterm:                                                   │
+│   - BackendState.scrollback (RingScrollback)               │
+│   - Required for sb_popline callback (alt screen restore)  │
+│   - sb_pushline → event + internal push                    │
+│   - sb_popline → internal pop (returns to libvterm)        │
+├─────────────────────────────────────────────────────────────┤
+│ wezterm:                                                    │
+│   - Internal scrollback (scrollback_size: 10000)           │
+│   - Required to read scrollback lines after scroll         │
+│   - process_input → detect delta → read lines → events     │
+├─────────────────────────────────────────────────────────────┤
+│ ghostty:                                                    │
+│   - Internal scrollback (ghostty manages)                  │
+│   - take_scrollback_delta() → read lines → events          │
+└─────────────────────────────────────────────────────────────┘
+```
+
+### Why Backends Still Need Internal Scrollback
+
+| Backend | Reason | Could Remove? |
+|---------|--------|---------------|
+| **libvterm** | `sb_popline` callback is synchronous - libvterm expects immediate return of popped line data | ❌ No - callback architecture limitation |
+| **wezterm** | Need to read scrollback lines after scroll event occurs | ⚠️ Partial - could reduce size but not eliminate |
+| **ghostty** | Same as wezterm - need to read lines after delta | ⚠️ Partial - could reduce size but not eliminate |
+
+### Memory Overhead
+
+With current architecture, scrollback lines are stored twice:
+- Once in backend (for backend-specific operations)
+- Once in `Term.scrollback` (for rendering)
+
+For 10000 lines × ~100 bytes/line = ~1MB per storage = ~2MB total per terminal.
+
+### Future Optimization Possibilities
+
+1. **Reduce backend scrollback size**: Set wezterm/ghostty to minimal scrollback (e.g., 100 lines) just enough to capture scroll events, while `Term.scrollback` holds full history.
+
+2. **libvterm sb_popline redesign**: 
+   - Add `ScrollbackPopRequest` event
+   - lib.rs pops from `Term.scrollback` and calls a new backend method to provide the line
+   - Requires significant refactoring of callback flow
+
+3. **Lazy loading**: Only store scrollback in `Term.scrollback`, fetch from backend on demand (if backend supports it).
+
+### Index Convention
+
+Throughout the codebase:
+- **Index 0** = newest scrollback line (just scrolled off screen)
+- **Index len-1** = oldest scrollback line
+- **Rendering order**: oldest first (reverse iteration)
+
+```rust
+// Correct iteration for rendering (oldest → newest)
+for i in 0..lines_to_render {
+    let sb_index = lines_to_render - 1 - i;  // 15, 14, ..., 0
+    if let Some(line) = scrollback.get(sb_index) {
+        render_line(line);
+    }
+}
+```
