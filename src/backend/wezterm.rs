@@ -17,6 +17,8 @@ use parking_lot::RwLock;
 #[derive(Debug)]
 struct WeztermConfig {
     scrollback_size: usize,
+    custom_fg: Option<(u8, u8, u8)>,
+    custom_bg: Option<(u8, u8, u8)>,
 }
 
 #[cfg(feature = "backend-wezterm")]
@@ -26,13 +28,42 @@ impl wezterm_term::TerminalConfiguration for WeztermConfig {
     }
 
     fn color_palette(&self) -> wezterm_term::color::ColorPalette {
-        wezterm_term::color::ColorPalette::default()
+        let mut palette = wezterm_term::color::ColorPalette::default();
+        if let Some((r, g, b)) = self.custom_fg {
+            palette.foreground = wezterm_term::color::RgbColor::new_8bpc(r, g, b).into();
+        }
+        if let Some((r, g, b)) = self.custom_bg {
+            palette.background = wezterm_term::color::RgbColor::new_8bpc(r, g, b).into();
+        }
+        palette
+    }
+}
+
+#[cfg(feature = "backend-wezterm")]
+struct SharedConfig(RwLock<WeztermConfig>);
+
+#[cfg(feature = "backend-wezterm")]
+impl std::fmt::Debug for SharedConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedConfig").finish()
+    }
+}
+
+#[cfg(feature = "backend-wezterm")]
+impl wezterm_term::TerminalConfiguration for SharedConfig {
+    fn scrollback_size(&self) -> usize {
+        self.0.read().scrollback_size
+    }
+
+    fn color_palette(&self) -> wezterm_term::color::ColorPalette {
+        self.0.read().color_palette()
     }
 }
 
 #[cfg(feature = "backend-wezterm")]
 pub struct WeztermBackend {
     terminal: Arc<RwLock<wezterm_term::Terminal>>,
+    config: Arc<SharedConfig>,
     rows: u16,
     cols: u16,
     output_buffer: Vec<u8>,
@@ -64,8 +95,10 @@ impl WeztermBackend {
         self.is_invalidated = false;
     }
 
-    pub fn set_default_colors(&mut self, _fg: (u8, u8, u8), _bg: (u8, u8, u8)) {
-        // TODO: wezterm-term color configuration via palette
+    pub fn set_default_colors(&mut self, fg: (u8, u8, u8), bg: (u8, u8, u8)) {
+        let mut config = self.config.0.write();
+        config.custom_fg = Some(fg);
+        config.custom_bg = Some(bg);
     }
 
     fn send_event(&self, event: TermEvent) {
@@ -183,15 +216,23 @@ impl VtBackend for WeztermBackend {
             dpi: 0,
         };
 
-        let config = Arc::new(WeztermConfig {
+        let config = Arc::new(SharedConfig(RwLock::new(WeztermConfig {
             scrollback_size: 10000,
-        });
+            custom_fg: None,
+            custom_bg: None,
+        })));
 
-        let terminal =
-            wezterm_term::Terminal::new(size, config, "vtermrs", "1.0", Box::<Vec<u8>>::default());
+        let terminal = wezterm_term::Terminal::new(
+            size,
+            config.clone(),
+            "vtermrs",
+            "1.0",
+            Box::<Vec<u8>>::default(),
+        );
 
         Ok(Self {
             terminal: Arc::new(RwLock::new(terminal)),
+            config,
             rows,
             cols,
             output_buffer: Vec::with_capacity(256),
@@ -475,6 +516,24 @@ impl VtBackend for WeztermBackend {
             TermKey::Function(10) => b"\x1b[21~",
             TermKey::Function(11) => b"\x1b[23~",
             TermKey::Function(12) => b"\x1b[24~",
+            TermKey::Keypad(0) => b"\x1bOp",
+            TermKey::Keypad(1) => b"\x1bOq",
+            TermKey::Keypad(2) => b"\x1bOr",
+            TermKey::Keypad(3) => b"\x1bOs",
+            TermKey::Keypad(4) => b"\x1bOt",
+            TermKey::Keypad(5) => b"\x1bOu",
+            TermKey::Keypad(6) => b"\x1bOv",
+            TermKey::Keypad(7) => b"\x1bOw",
+            TermKey::Keypad(8) => b"\x1bOx",
+            TermKey::Keypad(9) => b"\x1bOy",
+            TermKey::KeypadPlus => b"\x1bOk",
+            TermKey::KeypadMinus => b"\x1bOm",
+            TermKey::KeypadMult => b"\x1bOj",
+            TermKey::KeypadDivide => b"\x1bOo",
+            TermKey::KeypadEqual => b"\x1bOX",
+            TermKey::KeypadPeriod => b"\x1bOn",
+            TermKey::KeypadComma => b"\x1bOl",
+            TermKey::KeypadEnter => b"\x1bOM",
             _ => return,
         };
 

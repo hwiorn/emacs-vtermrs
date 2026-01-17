@@ -42,6 +42,7 @@ libc = "0.2"
 similar = "2.4"
 base64 = "0.22"
 unicode-normalization = "0.1"
+unicode-width = "0.2"
 
 # Backend Options (Optional features)
 vtparse = { version = "0.6", optional = true }

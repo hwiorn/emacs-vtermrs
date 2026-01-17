@@ -1,6 +1,9 @@
 #[cfg(feature = "backend-ghostty")]
 use ghostty_vt::{encode_key_named, KeyModifiers, Terminal};
 
+#[cfg(feature = "backend-ghostty")]
+use unicode_width::UnicodeWidthChar;
+
 use super::{Cell, CellAttrs, Color, CursorPos, DamageRegion, Modifiers, TermKey, VtBackend};
 use anyhow::Result;
 
@@ -143,7 +146,7 @@ impl GhosttyBackend {
                 chars
             },
             char_count: 1,
-            width: 1,
+            width: c.width().unwrap_or(1) as u8,
             fg,
             bg,
             attrs,
