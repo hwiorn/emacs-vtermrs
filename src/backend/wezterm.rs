@@ -226,33 +226,35 @@ impl VtBackend for WeztermBackend {
                     let row_index = -(i as i32 + 1);
                     let phys_row = screen.scrollback_or_visible_row(row_index);
                     let line = screen.line_mut(phys_row);
-                    let wez_cells = line.cells_mut();
-                    let wez_len = wez_cells.len();
+                    let line_ref: &wezterm_term::Line = &*line;
 
-                    let cells: Vec<Cell> = (0..cols)
-                        .map(|col| {
-                            if col >= wez_len {
-                                Cell {
-                                    char: ' ',
-                                    width: 1,
-                                    fg: Color::Default,
-                                    bg: Color::Default,
-                                    attrs: CellAttrs::empty(),
-                                }
-                            } else {
-                                let c = &wez_cells[col];
-                                let ch = c.str().chars().next().unwrap_or(' ');
-                                let attrs = c.attrs();
-                                Cell {
-                                    char: ch,
-                                    width: c.width() as u8,
-                                    fg: Self::convert_color(attrs.foreground()),
-                                    bg: Self::convert_color(attrs.background()),
-                                    attrs: Self::convert_attrs(attrs),
-                                }
-                            }
-                        })
-                        .collect();
+                    let mut cells = Vec::with_capacity(cols);
+                    let mut col = 0usize;
+                    for cell_ref in line_ref.visible_cells() {
+                        if col >= cols {
+                            break;
+                        }
+                        let ch = cell_ref.str().chars().next().unwrap_or(' ');
+                        let attrs = cell_ref.attrs();
+                        let width = cell_ref.width() as u8;
+                        cells.push(Cell {
+                            char: ch,
+                            width,
+                            fg: Self::convert_color(attrs.foreground()),
+                            bg: Self::convert_color(attrs.background()),
+                            attrs: Self::convert_attrs(attrs),
+                        });
+                        col += width as usize;
+                    }
+                    while cells.len() < cols {
+                        cells.push(Cell {
+                            char: ' ',
+                            width: 1,
+                            fg: Color::Default,
+                            bg: Color::Default,
+                            attrs: CellAttrs::empty(),
+                        });
+                    }
 
                     lines_to_send.push(ScrollbackLine {
                         cells,
