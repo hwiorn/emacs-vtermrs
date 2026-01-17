@@ -224,6 +224,15 @@ impl VtBackend for WeztermBackend {
                 let mut lines_to_send = Vec::with_capacity(delta);
                 let cols = self.cols as usize;
 
+                // Pre-allocate empty cell to avoid repeated construction
+                let empty_cell = Cell {
+                    char: ' ',
+                    width: 1,
+                    fg: Color::Default,
+                    bg: Color::Default,
+                    attrs: CellAttrs::empty(),
+                };
+
                 for i in (0..delta).rev() {
                     let row_index = -(i as i32 + 1);
                     let phys_row = screen.scrollback_or_visible_row(row_index);
@@ -232,6 +241,7 @@ impl VtBackend for WeztermBackend {
 
                     let mut cells = Vec::with_capacity(cols);
                     let mut col = 0usize;
+
                     for cell_ref in line_ref.visible_cells() {
                         if col >= cols {
                             break;
@@ -248,15 +258,8 @@ impl VtBackend for WeztermBackend {
                         });
                         col += width as usize;
                     }
-                    while cells.len() < cols {
-                        cells.push(Cell {
-                            char: ' ',
-                            width: 1,
-                            fg: Color::Default,
-                            bg: Color::Default,
-                            attrs: CellAttrs::empty(),
-                        });
-                    }
+
+                    cells.resize(cols, empty_cell.clone());
 
                     lines_to_send.push(ScrollbackLine {
                         cells,

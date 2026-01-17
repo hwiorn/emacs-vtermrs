@@ -1068,6 +1068,21 @@ impl CellAttributes {
 
 **예상 효과:** ghostty 수준 (38+ MB/s) 달성 가능
 
+**최적화 시도 이력 (2026-01-17):**
+
+| 시도 | 변경 사항 | 결과 | 분석 |
+|------|-----------|------|------|
+| Baseline | visible_cells() + inline hints | 31.11 MB/s | 현재 최적 상태 |
+| resize() 사용 | while loop → Vec::resize() | 30.93 MB/s | 미미한 차이 (오차 범위) |
+| as_str() 최적화 | 전체 텍스트 추출 후 chars 인덱싱 | 28.83 MB/s | **악화** - chars().collect() 오버헤드 |
+
+**결론:**
+- 현재 구현은 이미 wezterm API 한계 내에서 최적화됨
+- ghostty와의 23% 성능 차이는 **API 설계 차이**에서 기인:
+  - ghostty: `dump_scrollback_row()` - 한 번에 전체 행 반환
+  - wezterm: `visible_cells()` - 셀 단위 이터레이터
+- **추가 최적화는 tattoy-wezterm-surface 포크 필요**
+
 ### 11.3 GhosttyBackend (Production Ready ✅)
 
 **구현 완료:**
