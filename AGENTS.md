@@ -254,60 +254,133 @@ tokio::spawn(async move {
 | 출력 | 바이트 스트림 | Cell 그리드 (문자 + 색상 + 속성) |
 | Crate 예시 | `portable-pty` | `libvterm`, `termwiz`, `alacritty_terminal` |
 
-### 3.3 스크롤백 전략: 하이브리드 접근
+### 3.3 스크롤백 아키텍처: 통일된 중간 레이어
 
-스크롤백은 **Emacs 버퍼** 또는 **VT 백엔드** 중 선택 가능:
+**[POLICY] 스크롤백은 반드시 Rust 모듈의 RingScrollback을 통해 관리한다.**
+
+#### 왜 Backend 스크롤백을 직접 사용하지 않는가?
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│                    Scrollback 모드 선택                      │
-├─────────────────────────────┬───────────────────────────────┤
-│   Mode A: Emacs 버퍼        │   Mode B: VT 백엔드 내장       │
-│   (현재 vterm 방식)         │   (새로운 옵션)                │
-├─────────────────────────────┼───────────────────────────────┤
-│ • 스크롤: Emacs 네이티브    │ • 스크롤: 별도 명령 필요       │
-│ • 검색: isearch 사용 가능   │ • 검색: 백엔드 API 사용        │
-│ • 메모리: Emacs GC 관리     │ • 메모리: Rust 관리 (효율적)   │
-│ • 복사: 일반 텍스트         │ • 복사: 원본 속성 보존         │
-│ • 대용량: 느려질 수 있음    │ • 대용량: 일정한 성능          │
-└─────────────────────────────┴───────────────────────────────┘
+│                    ❌ 잘못된 접근 방식                        │
+│                                                             │
+│   libvterm ──→ Emacs 버퍼                                   │
+│   wezterm ──→ Emacs 버퍼    (백엔드마다 다른 렌더링 경로)    │
+│   ghostty ──→ Emacs 버퍼                                    │
+│                                                             │
+│   문제점:                                                    │
+│   • 백엔드별 스크롤백 API가 다름 (Cell 구조, 색상 표현 등)   │
+│   • 렌더러를 백엔드마다 별도 구현해야 함                     │
+│   • 중간 렌더러 버그 시 특정 백엔드에서만 사이드이펙트 발생  │
+│   • 유지보수 비용 3배 증가                                   │
+└─────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────┐
+│                    ✅ 올바른 접근 방식                        │
+│                                                             │
+│   libvterm ─┐                                               │
+│   wezterm ──┼──→ RingScrollback ──→ Renderer ──→ Emacs 버퍼 │
+│   ghostty ──┘    (통일된 Cell)      (단일 구현)              │
+│                                                             │
+│   장점:                                                      │
+│   • 모든 백엔드가 동일한 Cell 구조로 변환                    │
+│   • 렌더러는 단 하나만 구현/유지보수                         │
+│   • 백엔드 추가 시 Cell 변환만 구현하면 됨                   │
+│   • 버그 수정이 모든 백엔드에 일괄 적용                      │
+└─────────────────────────────────────────────────────────────┘
 ```
 
-#### 스크롤백 모드 구현
+#### 데이터 흐름
+
+```
+┌──────────────────────────────────────────────────────────────────┐
+│ VT Backend (libvterm/wezterm/ghostty)                            │
+│ • 화면이 스크롤될 때 sb_pushline 콜백 발생                        │
+│ • 백엔드별 Cell 구조를 통일된 Cell로 변환                         │
+└──────────────────────────────────────────────────────────────────┘
+                              │
+                              ▼ ScrollbackPush(ScrollbackLine) 이벤트
+┌──────────────────────────────────────────────────────────────────┐
+│ RingScrollback (Rust 모듈)                                       │
+│ • O(1) push/pop 링 버퍼                                          │
+│ • 통일된 Cell 구조로 저장                                         │
+│ • 백엔드 독립적인 스크롤백 관리                                   │
+└──────────────────────────────────────────────────────────────────┘
+                              │
+                              ▼ Renderer (단일 구현)
+┌──────────────────────────────────────────────────────────────────┐
+│ Emacs 버퍼                                                       │
+│ • 텍스트 + face 속성으로 변환                                     │
+│ • Emacs 네이티브 스크롤/검색 지원                                 │
+└──────────────────────────────────────────────────────────────────┘
+```
+
+#### 메모리 중복 문제와 트레이드오프
+
+| 저장 위치 | 데이터 | 필요성 |
+|-----------|--------|--------|
+| Backend 내부 | 백엔드별 Cell 구조 | ⚠️ 일부 백엔드는 내부적으로 유지 (제어 불가) |
+| RingScrollback | 통일된 Cell 구조 | ✅ 필수 - 백엔드 추상화 레이어 |
+| Emacs 버퍼 | 텍스트 + face | ✅ 필수 - 사용자 인터페이스 |
+
+**트레이드오프 결정:**
+- 메모리 중복 (2~3배) vs 코드 복잡도/유지보수 비용
+- **선택: 메모리 중복을 감수하고 단일 렌더러 유지**
+- 이유: 터미널 스크롤백은 일반적으로 수 MB 수준, 현대 시스템에서 무시 가능
+
+#### 성능 병목 분석
+
+| 단계 | 작업 | 비용 | 개선 가능성 |
+|------|------|------|-------------|
+| Backend → Cell 변환 | 백엔드별 Cell을 통일된 Cell로 변환 | **낮음** | ✅ 이미 최적화됨 (visible_cells, batch) |
+| Cell → RingScrollback | crossbeam-channel 전송 | **매우 낮음** | - lock-free, 오버헤드 무시 가능 |
+| RingScrollback → Renderer | Cell 읽기 | **낮음** | - O(1) 접근 |
+| **Renderer → Emacs** | **Elisp funcall** | **높음** | ⚠️ 주요 병목 |
+
+**주요 병목: Elisp funcall**
+
+```elisp
+;; 현재: 행마다 insert + put-text-property 호출
+(insert text)
+(put-text-property start end 'face face-spec)
+
+;; 문제점:
+;; • 각 funcall은 Rust → C → Elisp 컨텍스트 스위칭
+;; • 대량 스크롤백 시 수천 번의 funcall 발생
+;; • Emacs GC 트리거 가능성
+```
+
+**개선 방안:**
+
+| 방안 | 설명 | 효과 |
+|------|------|------|
+| 배치 삽입 | 여러 행을 하나의 문자열로 합쳐서 한 번에 insert | funcall 횟수 N → 1 |
+| text-property 배치 | 연속된 동일 속성을 하나의 범위로 병합 | funcall 횟수 감소 |
+| 지연 렌더링 | 화면에 보이는 부분만 렌더링 | 불필요한 렌더링 제거 |
+| Pre-rendering | Rust에서 완전한 텍스트+속성 준비 | Elisp 처리 최소화 |
+
+#### 현재 구현 상태
 
 ```rust
-pub enum ScrollbackMode {
-    /// Emacs 버퍼가 스크롤백 관리 (기존 방식, 기본값)
-    EmacsBuffer,
-    /// VT 백엔드가 스크롤백 관리
-    Backend { max_lines: usize },
-    /// 둘 다 사용 (백엔드 primary, Emacs에 동기화)
-    Hybrid { max_lines: usize },
+// src/scrollback.rs - RingScrollback
+pub struct RingScrollback {
+    buffer: Vec<ScrollbackLine>,
+    head: usize,
+    capacity: usize,
+}
+
+// src/event.rs - 이벤트 타입
+pub enum TermEvent {
+    ScrollbackPush(ScrollbackLine),      // 단일 행
+    ScrollbackPushBatch(Vec<ScrollbackLine>), // 배치 (최적화)
+    // ...
 }
 ```
 
-#### Emacs 사용자 설정
-
-```elisp
-;; 사용자 설정
-(setq vterm-scrollback-mode 'emacs)   ; 기존 방식 (기본값)
-(setq vterm-scrollback-mode 'backend) ; 백엔드 내장 (대용량 로그용)
-(setq vterm-scrollback-mode 'hybrid)  ; 하이브리드
-
-;; 백엔드 스크롤백 사용 시 추가 명령
-(vterm-scrollback-search "pattern")   ; 백엔드 내 검색
-(vterm-scrollback-get-line 100)       ; 특정 라인 가져오기
-```
-
-#### 각 모드 비교
-
-| 기능 | Emacs 버퍼 | Backend | Hybrid |
-|------|------------|---------|--------|
-| Emacs 검색 (C-s) | ✅ | ❌ | ✅ |
-| 대용량 성능 | ❌ 느림 | ✅ 빠름 | ✅ 빠름 |
-| 메모리 효율 | ❌ | ✅ | ⚠️ 중복 |
-| 구현 복잡도 | 낮음 | 중간 | 높음 |
-| 기존 호환성 | ✅ | ❌ | ✅ |
+**배치 이벤트 (ScrollbackPushBatch):**
+- wezterm/ghostty 백엔드에서 여러 행을 한 번에 전송
+- 이벤트 처리 오버헤드 감소
+- 대량 출력 시 성능 향상
 
 ### 3.4 VT Backend Trait 설계
 
