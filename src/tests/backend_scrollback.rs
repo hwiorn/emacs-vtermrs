@@ -11,6 +11,7 @@
 mod backend_scrollback_tests {
     use crate::backend::VtBackend;
     use crate::event::{create_event_channel, TermEvent};
+    use crate::scrollback::ScrollbackLine;
 
     const ROWS: u16 = 24;
     const COLS: u16 = 80;
@@ -25,6 +26,36 @@ mod backend_scrollback_tests {
 
     fn generate_scrollback_output(scrollback_lines: usize, rows: u16) -> Vec<u8> {
         generate_lines(scrollback_lines + rows as usize)
+    }
+
+    /// Extract scrollback lines from events, handling both Push and PushBatch
+    fn extract_scrollback_lines(events: &[TermEvent]) -> Vec<&ScrollbackLine> {
+        let mut lines = Vec::new();
+        for event in events {
+            match event {
+                TermEvent::ScrollbackPush(line) => lines.push(line),
+                TermEvent::ScrollbackPushBatch(batch) => {
+                    for line in batch {
+                        lines.push(line);
+                    }
+                }
+                _ => {}
+            }
+        }
+        lines
+    }
+
+    /// Count scrollback events (both Push and PushBatch)
+    fn count_scrollback_lines(events: &[TermEvent]) -> usize {
+        let mut count = 0;
+        for event in events {
+            match event {
+                TermEvent::ScrollbackPush(_) => count += 1,
+                TermEvent::ScrollbackPushBatch(batch) => count += batch.len(),
+                _ => {}
+            }
+        }
+        count
     }
 
     #[cfg(feature = "backend-libvterm")]
@@ -155,17 +186,11 @@ mod backend_scrollback_tests {
             backend.process_input(&output).unwrap();
 
             let events = event_channel.drain();
-            let scrollback_pushes: Vec<_> = events
-                .iter()
-                .filter_map(|e| match e {
-                    TermEvent::ScrollbackPush(line) => Some(line),
-                    _ => None,
-                })
-                .collect();
+            let scrollback_pushes = extract_scrollback_lines(&events);
 
             assert!(
                 scrollback_pushes.len() >= 50,
-                "Should have at least 50 ScrollbackPush events, got {}",
+                "Should have at least 50 scrollback lines, got {}",
                 scrollback_pushes.len()
             );
         }
@@ -180,14 +205,11 @@ mod backend_scrollback_tests {
             backend.process_input(&output).unwrap();
 
             let events = event_channel.drain();
-            let scrollback_count = events
-                .iter()
-                .filter(|e| matches!(e, TermEvent::ScrollbackPush(_)))
-                .count();
+            let scrollback_count = count_scrollback_lines(&events);
 
             assert!(
                 scrollback_count >= 500,
-                "Should have at least 500 ScrollbackPush events, got {}",
+                "Should have at least 500 scrollback lines, got {}",
                 scrollback_count
             );
         }
@@ -202,14 +224,10 @@ mod backend_scrollback_tests {
             backend.process_input(&output).unwrap();
 
             let events = event_channel.drain();
-            let lines: Vec<String> = events
+            let scrollback_lines = extract_scrollback_lines(&events);
+            let lines: Vec<String> = scrollback_lines
                 .iter()
-                .filter_map(|e| match e {
-                    TermEvent::ScrollbackPush(line) => {
-                        Some(line.cells.iter().map(|c| c.char).collect::<String>())
-                    }
-                    _ => None,
-                })
+                .map(|line| line.cells.iter().map(|c| c.char).collect::<String>())
                 .collect();
 
             for (i, line) in lines.iter().take(100).enumerate() {
@@ -234,10 +252,7 @@ mod backend_scrollback_tests {
             backend.process_input(&output).unwrap();
 
             let events = event_channel.drain();
-            let scrollback_count = events
-                .iter()
-                .filter(|e| matches!(e, TermEvent::ScrollbackPush(_)))
-                .count();
+            let scrollback_count = count_scrollback_lines(&events);
 
             assert!(
                 scrollback_count >= 200,

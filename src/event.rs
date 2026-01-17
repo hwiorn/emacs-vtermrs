@@ -17,6 +17,7 @@ pub enum TermEvent {
     DirectoryChanged(String),
     Bell,
     ScrollbackPush(ScrollbackLine),
+    ScrollbackPushBatch(Vec<ScrollbackLine>),
     ScrollbackPop,
     ScrollbackClear,
     ProcessExited(i32),

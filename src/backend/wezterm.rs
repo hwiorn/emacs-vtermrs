@@ -267,8 +267,8 @@ impl VtBackend for WeztermBackend {
                 }
 
                 drop(terminal);
-                for line in lines_to_send {
-                    self.send_event(TermEvent::ScrollbackPush(line));
+                if !lines_to_send.is_empty() {
+                    self.send_event(TermEvent::ScrollbackPushBatch(lines_to_send));
                 }
                 self.prev_scrollback_len = actual_scrollback;
                 self.damage = DamageRegion {
