@@ -188,7 +188,7 @@ For 10000 lines × ~100 bytes/line = ~1MB per storage = ~2MB total per terminal.
 
 ### Future Optimization Possibilities
 
-1. **Reduce backend scrollback size**: Set wezterm/ghostty to minimal scrollback (e.g., 100 lines) just enough to capture scroll events, while `Term.scrollback` holds full history.
+1. ~~**Reduce backend scrollback size**~~: **NOT POSSIBLE** - Tested with wezterm `scrollback_size: 100`. When output exceeds backend's internal buffer, lines are lost because the delta calculation happens after lines are already evicted. Backend scrollback must be >= `Term.scrollback` capacity.
 
 2. **libvterm sb_popline redesign**: 
    - Add `ScrollbackPopRequest` event
@@ -196,6 +196,14 @@ For 10000 lines × ~100 bytes/line = ~1MB per storage = ~2MB total per terminal.
    - Requires significant refactoring of callback flow
 
 3. **Lazy loading**: Only store scrollback in `Term.scrollback`, fetch from backend on demand (if backend supports it).
+
+### Test Coverage
+
+Backend scrollback tests (`src/tests/backend_scrollback.rs`) verify:
+- ScrollbackPush events are emitted correctly for all backends
+- Large output (500+ lines) is handled without loss
+- Line ordering is preserved (oldest first)
+- Term.scrollback integration works end-to-end
 
 ### Index Convention
 
