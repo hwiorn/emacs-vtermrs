@@ -7,6 +7,7 @@ use std::sync::Arc;
 use crate::backend::VtBackend;
 use crate::event::{create_event_channel, SharedEventChannel, TermEvent};
 use crate::renderer::BatchRenderer;
+use crate::scrollback::{RingScrollback, ScrollbackLine};
 
 pub trait BackendExt: VtBackend {
     fn set_event_sender(&mut self, tx: crate::event::EventSender);
@@ -16,6 +17,7 @@ pub trait BackendExt: VtBackend {
 
 pub struct Term<B: BackendExt + Send + Sync + 'static> {
     pub backend: Arc<RwLock<B>>,
+    pub scrollback: Arc<RwLock<RingScrollback>>,
     pub event_channel: SharedEventChannel,
     pub renderer: Mutex<BatchRenderer>,
     pub width: u16,
@@ -28,9 +30,11 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
         backend.set_event_sender(event_channel.sender());
 
         let backend = Arc::new(RwLock::new(backend));
+        let scrollback = Arc::new(RwLock::new(RingScrollback::new(10000)));
 
         Ok(Self {
             backend,
+            scrollback,
             event_channel,
             renderer: Mutex::new(BatchRenderer::new()),
             width: cols,
@@ -60,6 +64,31 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
 
     pub fn has_pending_events(&self) -> bool {
         self.event_channel.has_pending()
+    }
+
+    pub fn push_scrollback(&self, line: ScrollbackLine) {
+        self.scrollback.write().push(line);
+    }
+
+    pub fn scrollback_len(&self) -> usize {
+        self.scrollback.read().len()
+    }
+
+    pub fn get_scrollback_line(&self, index: usize) -> Option<ScrollbackLine> {
+        self.scrollback.read().get(index).cloned()
+    }
+
+    pub fn get_scrollback_lines_batch(&self, start: usize, end: usize) -> Vec<ScrollbackLine> {
+        let guard = self.scrollback.read();
+        (start..end).filter_map(|i| guard.get(i).cloned()).collect()
+    }
+
+    pub fn clear_scrollback(&self) {
+        self.scrollback.write().clear();
+    }
+
+    pub fn pop_scrollback(&self) -> Option<ScrollbackLine> {
+        self.scrollback.write().pop()
     }
 }
 

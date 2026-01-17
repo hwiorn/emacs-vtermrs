@@ -657,43 +657,6 @@ impl VtBackend for LibvtermBackend {
         false
     }
 
-    fn scrollback_len(&self) -> usize {
-        #[cfg(feature = "backend-libvterm")]
-        {
-            self.ctx().state.read().scrollback.len()
-        }
-        #[cfg(not(feature = "backend-libvterm"))]
-        0
-    }
-
-    fn get_scrollback_line(&self, index: usize) -> Option<Vec<Cell>> {
-        #[cfg(feature = "backend-libvterm")]
-        {
-            let guard = self.ctx().state.read();
-            guard.scrollback.get(index).map(|line| line.cells.clone())
-        }
-        #[cfg(not(feature = "backend-libvterm"))]
-        {
-            let _ = index;
-            None
-        }
-    }
-
-    fn get_scrollback_lines_batch(&self, start_index: usize, end_index: usize) -> Vec<Vec<Cell>> {
-        #[cfg(feature = "backend-libvterm")]
-        {
-            let guard = self.ctx().state.read();
-            (start_index..end_index)
-                .filter_map(|i| guard.scrollback.get(i).map(|line| line.cells.clone()))
-                .collect()
-        }
-        #[cfg(not(feature = "backend-libvterm"))]
-        {
-            let _ = (start_index, end_index);
-            Vec::new()
-        }
-    }
-
     fn get_screen_rows_batch(&self, start_row: u16, end_row: u16) -> Vec<Vec<Cell>> {
         #[cfg(feature = "backend-libvterm")]
         unsafe {

@@ -7,6 +7,8 @@ use std::os::unix::io::{FromRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
 
+use crate::scrollback::ScrollbackLine;
+
 #[derive(Debug, Clone)]
 pub enum TermEvent {
     Damage { start_row: u16, end_row: u16 },
@@ -14,7 +16,9 @@ pub enum TermEvent {
     TitleChanged(String),
     DirectoryChanged(String),
     Bell,
-    ScrollbackPush,
+    ScrollbackPush(ScrollbackLine),
+    ScrollbackPop,
+    ScrollbackClear,
     ProcessExited(i32),
     CursorVisibilityChanged(bool),
     AltScreenChanged(bool),

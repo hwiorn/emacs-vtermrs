@@ -567,12 +567,15 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
     force_redraw: bool,
 ) -> Result<Value<'a>> {
     let events = term.drain_events();
-    let mut scrollback_lines = Vec::new();
+    let mut scrollback_count = 0i64;
     let mut alt_screen_change: Option<bool> = None;
 
     for event in events {
         match event {
-            crate::event::TermEvent::ScrollbackPush(line) => scrollback_lines.push(line),
+            crate::event::TermEvent::ScrollbackPush(line) => {
+                term.push_scrollback(line);
+                scrollback_count += 1;
+            }
             crate::event::TermEvent::AltScreenChanged(active) => alt_screen_change = Some(active),
             _ => {}
         }
@@ -594,8 +597,8 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
             }
         }
 
-        if !scrollback_lines.is_empty() && !renderer.is_alt_screen() {
-            renderer.add_scrollback_pending(scrollback_lines.len() as i64);
+        if scrollback_count > 0 && !renderer.is_alt_screen() {
+            renderer.add_scrollback_pending(scrollback_count);
         }
 
         if force_redraw && !backend.is_invalidated() {
@@ -604,7 +607,8 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
             damage.is_full_redraw = true;
         }
 
-        renderer.render_and_flush(env, &*backend, &damage)?;
+        let scrollback = term.scrollback.read();
+        renderer.render_and_flush_with_scrollback(env, &*backend, &scrollback, &damage)?;
         backend.clear_damage();
         backend.clear_invalidated();
     }
@@ -699,8 +703,14 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                 let mut backend = term.backend.write();
                 let damage = backend.get_damage();
                 if damage.is_full_redraw {
+                    let scrollback = term.scrollback.read();
                     let mut renderer = term.renderer.lock();
-                    renderer.render_and_flush(env, &*backend, &damage)?;
+                    renderer.render_and_flush_with_scrollback(
+                        env,
+                        &*backend,
+                        &scrollback,
+                        &damage,
+                    )?;
                     backend.clear_damage();
                 }
             }
@@ -710,8 +720,14 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                 let mut backend = term.backend.write();
                 let damage = backend.get_damage();
                 if damage.is_full_redraw {
+                    let scrollback = term.scrollback.read();
                     let mut renderer = term.renderer.lock();
-                    renderer.render_and_flush(env, &*backend, &damage)?;
+                    renderer.render_and_flush_with_scrollback(
+                        env,
+                        &*backend,
+                        &scrollback,
+                        &damage,
+                    )?;
                     backend.clear_damage();
                 }
             }
@@ -721,8 +737,14 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                 let mut backend = term.backend.write();
                 let damage = backend.get_damage();
                 if damage.is_full_redraw {
+                    let scrollback = term.scrollback.read();
                     let mut renderer = term.renderer.lock();
-                    renderer.render_and_flush(env, &*backend, &damage)?;
+                    renderer.render_and_flush_with_scrollback(
+                        env,
+                        &*backend,
+                        &scrollback,
+                        &damage,
+                    )?;
                     backend.clear_damage();
                 }
             }
@@ -844,12 +866,15 @@ fn do_redraw_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
     term: &Term<B>,
 ) -> Result<Value<'a>> {
     let events = term.drain_events();
-    let mut scrollback_lines = Vec::new();
+    let mut scrollback_count = 0i64;
     let mut alt_screen_change: Option<bool> = None;
 
     for event in events {
         match event {
-            crate::event::TermEvent::ScrollbackPush(line) => scrollback_lines.push(line),
+            crate::event::TermEvent::ScrollbackPush(line) => {
+                term.push_scrollback(line);
+                scrollback_count += 1;
+            }
             crate::event::TermEvent::AltScreenChanged(active) => alt_screen_change = Some(active),
             _ => {}
         }
@@ -869,14 +894,15 @@ fn do_redraw_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
             }
         }
 
-        if !scrollback_lines.is_empty() && !renderer.is_alt_screen() {
-            renderer.add_scrollback_pending(scrollback_lines.len() as i64);
+        if scrollback_count > 0 && !renderer.is_alt_screen() {
+            renderer.add_scrollback_pending(scrollback_count);
         }
 
+        let scrollback = term.scrollback.read();
         if renderer.is_alt_screen() && damage.is_full_redraw {
-            renderer.render_and_flush(env, &*backend, &damage)?;
+            renderer.render_and_flush_with_scrollback(env, &*backend, &scrollback, &damage)?;
         } else {
-            renderer.render_diff_and_flush(env, &*backend, &damage)?;
+            renderer.render_diff_and_flush_with_scrollback(env, &*backend, &scrollback, &damage)?;
         }
 
         backend.clear_damage();
@@ -914,12 +940,15 @@ fn do_redraw_char_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
     term: &Term<B>,
 ) -> Result<Value<'a>> {
     let events = term.drain_events();
-    let mut scrollback_lines = Vec::new();
+    let mut scrollback_count = 0i64;
     let mut alt_screen_change: Option<bool> = None;
 
     for event in events {
         match event {
-            crate::event::TermEvent::ScrollbackPush(line) => scrollback_lines.push(line),
+            crate::event::TermEvent::ScrollbackPush(line) => {
+                term.push_scrollback(line);
+                scrollback_count += 1;
+            }
             crate::event::TermEvent::AltScreenChanged(active) => alt_screen_change = Some(active),
             _ => {}
         }
@@ -939,14 +968,20 @@ fn do_redraw_char_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
             }
         }
 
-        if !scrollback_lines.is_empty() && !renderer.is_alt_screen() {
-            renderer.add_scrollback_pending(scrollback_lines.len() as i64);
+        if scrollback_count > 0 && !renderer.is_alt_screen() {
+            renderer.add_scrollback_pending(scrollback_count);
         }
 
+        let scrollback = term.scrollback.read();
         if renderer.is_alt_screen() && damage.is_full_redraw {
-            renderer.render_and_flush(env, &*backend, &damage)?;
+            renderer.render_and_flush_with_scrollback(env, &*backend, &scrollback, &damage)?;
         } else {
-            renderer.render_char_diff_and_flush(env, &*backend, &damage)?;
+            renderer.render_char_diff_and_flush_with_scrollback(
+                env,
+                &*backend,
+                &scrollback,
+                &damage,
+            )?;
         }
 
         backend.clear_damage();

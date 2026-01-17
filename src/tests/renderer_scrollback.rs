@@ -1,312 +1,328 @@
-//! Renderer scrollback state consistency tests
-//!
-//! These tests verify that BatchRenderer's internal state (sb_current, sb_pending, linenum)
-//! stays consistent with backend scrollback state.
+#![allow(dead_code)]
 
 #[cfg(test)]
 mod renderer_scrollback_tests {
-    use crate::backend::{DamageRegion, VtBackend};
+    use crate::backend::{
+        Cell, CellAttrs, Color, CursorPos, DamageRegion, Modifiers, TermKey, VtBackend,
+    };
     use crate::renderer::BatchRenderer;
+    use crate::scrollback::ScrollbackLine;
+    use crate::terminal_state::TerminalState;
+    use anyhow::Result;
 
     const ROWS: u16 = 5;
     const COLS: u16 = 20;
 
-    fn create_test_output(lines: usize) -> Vec<u8> {
-        let mut output = Vec::new();
-        for i in 0..lines {
-            output.extend_from_slice(format!("line-{:03}\r\n", i).as_bytes());
+    struct MockBackend {
+        rows: u16,
+        cols: u16,
+        screen: Vec<Vec<Cell>>,
+        cursor: CursorPos,
+    }
+
+    impl MockBackend {
+        fn new_mock(rows: u16, cols: u16) -> Self {
+            let screen = (0..rows)
+                .map(|_| {
+                    (0..cols)
+                        .map(|_| Cell {
+                            char: ' ',
+                            width: 1,
+                            fg: Color::Default,
+                            bg: Color::Default,
+                            attrs: CellAttrs::empty(),
+                        })
+                        .collect()
+                })
+                .collect();
+
+            Self {
+                rows,
+                cols,
+                screen,
+                cursor: CursorPos { row: 0, col: 0 },
+            }
         }
-        output
+
+        fn set_line(&mut self, row: u16, text: &str) {
+            for (col, ch) in text.chars().enumerate() {
+                if col < self.cols as usize && (row as usize) < self.screen.len() {
+                    self.screen[row as usize][col].char = ch;
+                }
+            }
+        }
     }
 
-    /// Simulates the scrollback event flow that happens in do_redraw_impl
-    fn simulate_scrollback_events<B: VtBackend>(
-        backend: &mut B,
-        renderer: &mut BatchRenderer,
-        height: i64,
-    ) -> i64 {
-        let sb_len = backend.scrollback_len();
-
-        // In real code, sb_count comes from TermEvent::ScrollbackPush events
-        // For testing, we calculate it from scrollback_len delta
-        let sb_count = sb_len as i64;
-
-        if sb_count > 0 && !renderer.is_alt_screen() {
-            renderer.add_scrollback_pending(sb_count);
+    impl VtBackend for MockBackend {
+        fn new(rows: u16, cols: u16) -> Result<Self> {
+            Ok(Self::new_mock(rows, cols))
         }
 
-        sb_count
+        fn process_input(&mut self, _data: &[u8]) -> Result<()> {
+            Ok(())
+        }
+
+        fn get_screen_cell(&self, row: u16, col: u16) -> Cell {
+            if (row as usize) < self.screen.len() && (col as usize) < self.cols as usize {
+                self.screen[row as usize][col as usize].clone()
+            } else {
+                Cell {
+                    char: ' ',
+                    width: 1,
+                    fg: Color::Default,
+                    bg: Color::Default,
+                    attrs: CellAttrs::empty(),
+                }
+            }
+        }
+
+        fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
+            self.rows = rows;
+            self.cols = cols;
+            Ok(())
+        }
+
+        fn get_cursor(&self) -> CursorPos {
+            self.cursor
+        }
+
+        fn is_screen_eol(&self, _row: u16, _col: u16) -> bool {
+            true
+        }
+
+        fn get_title(&self) -> Option<String> {
+            None
+        }
+
+        fn get_directory(&self) -> Option<String> {
+            None
+        }
+
+        fn get_damage(&self) -> DamageRegion {
+            DamageRegion::default()
+        }
+
+        fn clear_damage(&mut self) {}
+
+        fn keyboard_unichar(&mut self, _c: char, _modifiers: Modifiers) {}
+        fn keyboard_key(&mut self, _key: TermKey, _modifiers: Modifiers) {}
+        fn keyboard_start_paste(&mut self) {}
+        fn keyboard_end_paste(&mut self) {}
+
+        fn output_read(&mut self, _buf: &mut [u8]) -> usize {
+            0
+        }
+
+        fn get_rows(&self) -> u16 {
+            self.rows
+        }
+
+        fn get_cols(&self) -> u16 {
+            self.cols
+        }
     }
 
-    /// Test: Renderer state after scrollback push
-    #[cfg(feature = "backend-libvterm")]
+    fn create_scrollback_line(text: &str, cols: u16) -> ScrollbackLine {
+        let mut cells: Vec<Cell> = text
+            .chars()
+            .map(|c| Cell {
+                char: c,
+                width: 1,
+                fg: Color::Default,
+                bg: Color::Default,
+                attrs: CellAttrs::empty(),
+            })
+            .collect();
+
+        while cells.len() < cols as usize {
+            cells.push(Cell {
+                char: ' ',
+                width: 1,
+                fg: Color::Default,
+                bg: Color::Default,
+                attrs: CellAttrs::empty(),
+            });
+        }
+
+        ScrollbackLine {
+            cells,
+            wrapped: false,
+        }
+    }
+
     #[test]
-    fn test_libvterm_renderer_scrollback_state() {
-        use crate::backend::libvterm::LibvtermBackend;
-        renderer_scrollback_state_test::<LibvtermBackend>("libvterm");
-    }
-
-    #[cfg(feature = "backend-wezterm")]
-    #[test]
-    fn test_wezterm_renderer_scrollback_state() {
-        use crate::backend::wezterm::WeztermBackend;
-        renderer_scrollback_state_test::<WeztermBackend>("wezterm");
-    }
-
-    #[cfg(feature = "backend-ghostty")]
-    #[test]
-    fn test_ghostty_renderer_scrollback_state() {
-        use crate::backend::ghostty::GhosttyBackend;
-        renderer_scrollback_state_test::<GhosttyBackend>("ghostty");
-    }
-
-    fn renderer_scrollback_state_test<B: VtBackend>(name: &str) {
-        let mut backend = B::new(ROWS, COLS).expect("Failed to create backend");
+    fn test_renderer_scrollback_state() {
+        let backend = Box::new(MockBackend::new_mock(ROWS, COLS));
+        let mut state = TerminalState::new(backend, 1000);
         let mut renderer = BatchRenderer::new();
 
-        // Initial state
-        println!("{}: Initial renderer state", name);
         assert!(
             !renderer.is_alt_screen(),
             "Should not be in alt screen initially"
         );
 
-        // Generate scrollback
-        let output = create_test_output(20);
-        backend.process_input(&output).unwrap();
+        for i in 0..20 {
+            let line = create_scrollback_line(&format!("line-{:03}", i), COLS);
+            state.push_scrollback_line(line);
+        }
 
-        let sb_len = backend.scrollback_len();
-        println!("{}: Backend scrollback_len = {}", name, sb_len);
+        let sb_len = state.scrollback_len();
+        assert_eq!(sb_len, 20, "Should have 20 scrollback lines");
 
-        // Simulate scrollback event handling
-        let sb_count = simulate_scrollback_events(&mut backend, &mut renderer, ROWS as i64);
-        println!("{}: sb_count (pending) = {}", name, sb_count);
-
-        // After adding scrollback pending, renderer should have pending > 0
-        // (In real code, this is cleared after render_and_flush)
+        renderer.add_scrollback_pending(sb_len as i64);
     }
 
-    /// Test: Renderer state consistency across multiple updates
-    #[cfg(feature = "backend-libvterm")]
     #[test]
-    fn test_libvterm_renderer_multiple_updates() {
-        use crate::backend::libvterm::LibvtermBackend;
-        renderer_multiple_updates_test::<LibvtermBackend>("libvterm");
-    }
-
-    #[cfg(feature = "backend-wezterm")]
-    #[test]
-    fn test_wezterm_renderer_multiple_updates() {
-        use crate::backend::wezterm::WeztermBackend;
-        renderer_multiple_updates_test::<WeztermBackend>("wezterm");
-    }
-
-    #[cfg(feature = "backend-ghostty")]
-    #[test]
-    fn test_ghostty_renderer_multiple_updates() {
-        use crate::backend::ghostty::GhosttyBackend;
-        renderer_multiple_updates_test::<GhosttyBackend>("ghostty");
-    }
-
-    fn renderer_multiple_updates_test<B: VtBackend>(name: &str) {
-        let mut backend = B::new(ROWS, COLS).expect("Failed to create backend");
+    fn test_renderer_multiple_updates() {
+        let backend = Box::new(MockBackend::new_mock(ROWS, COLS));
+        let mut state = TerminalState::new(backend, 1000);
         let mut renderer = BatchRenderer::new();
 
         let mut total_sb_events = 0i64;
-        let mut prev_sb_len = 0usize;
 
-        // Simulate multiple update cycles
         for cycle in 0..5 {
-            // Generate some output
-            let output = create_test_output(10);
-            backend.process_input(&output).unwrap();
-
-            let current_sb_len = backend.scrollback_len();
-            let delta = current_sb_len.saturating_sub(prev_sb_len);
-
-            if delta > 0 && !renderer.is_alt_screen() {
-                renderer.add_scrollback_pending(delta as i64);
-                total_sb_events += delta as i64;
+            for i in 0..10 {
+                let line = create_scrollback_line(&format!("cycle{}-line{}", cycle, i), COLS);
+                state.push_scrollback_line(line);
             }
 
-            println!(
-                "{}: cycle {} - sb_len={}, delta={}, total_events={}",
-                name, cycle, current_sb_len, delta, total_sb_events
-            );
-
-            prev_sb_len = current_sb_len;
+            let delta = 10i64;
+            if !renderer.is_alt_screen() {
+                renderer.add_scrollback_pending(delta);
+                total_sb_events += delta;
+            }
         }
 
-        // Total scrollback events should match backend scrollback length
-        let final_sb_len = backend.scrollback_len();
-        println!(
-            "{}: Final - backend_sb_len={}, total_events={}",
-            name, final_sb_len, total_sb_events
-        );
-
-        // Events should roughly match scrollback length
-        // (may not be exact due to how events are generated)
-        assert!(
-            (total_sb_events as usize) <= final_sb_len + ROWS as usize,
-            "{}: Too many scrollback events: {} > {} + {}",
-            name,
-            total_sb_events,
-            final_sb_len,
-            ROWS
-        );
+        let final_sb_len = state.scrollback_len();
+        assert_eq!(final_sb_len, 50, "Should have 50 scrollback lines");
+        assert_eq!(total_sb_events, 50, "Should have 50 total events");
     }
 
-    /// Test: Renderer handles resize correctly
-    #[cfg(feature = "backend-libvterm")]
     #[test]
-    fn test_libvterm_renderer_resize() {
-        use crate::backend::libvterm::LibvtermBackend;
-        renderer_resize_test::<LibvtermBackend>("libvterm");
-    }
-
-    #[cfg(feature = "backend-wezterm")]
-    #[test]
-    fn test_wezterm_renderer_resize() {
-        use crate::backend::wezterm::WeztermBackend;
-        renderer_resize_test::<WeztermBackend>("wezterm");
-    }
-
-    #[cfg(feature = "backend-ghostty")]
-    #[test]
-    fn test_ghostty_renderer_resize() {
-        use crate::backend::ghostty::GhosttyBackend;
-        renderer_resize_test::<GhosttyBackend>("ghostty");
-    }
-
-    fn renderer_resize_test<B: VtBackend>(name: &str) {
-        let mut backend = B::new(ROWS, COLS).expect("Failed to create backend");
+    fn test_renderer_resize() {
+        let backend = Box::new(MockBackend::new_mock(ROWS, COLS));
+        let mut state = TerminalState::new(backend, 1000);
         let mut renderer = BatchRenderer::new();
 
-        // Generate scrollback
-        let output = create_test_output(20);
-        backend.process_input(&output).unwrap();
+        for i in 0..20 {
+            let line = create_scrollback_line(&format!("line-{:03}", i), COLS);
+            state.push_scrollback_line(line);
+        }
 
-        let sb_len_before = backend.scrollback_len();
-        println!("{}: Before resize - sb_len={}", name, sb_len_before);
+        let sb_len_before = state.scrollback_len();
+        assert_eq!(sb_len_before, 20);
 
-        // Resize backend
         let new_rows = ROWS + 5;
-        backend.resize(new_rows, COLS).unwrap();
-
-        // Notify renderer of resize
+        state.resize(new_rows, COLS).unwrap();
         renderer.handle_resize(new_rows as i64);
 
-        let sb_len_after = backend.scrollback_len();
-        println!("{}: After resize - sb_len={}", name, sb_len_after);
-
-        // Scrollback may change due to reflow, but should still be accessible
+        let sb_len_after = state.scrollback_len();
+        assert_eq!(
+            sb_len_after, 20,
+            "Scrollback should be preserved after resize"
+        );
     }
 
-    /// Test: Alt screen toggle preserves scrollback state
-    #[cfg(feature = "backend-libvterm")]
     #[test]
-    fn test_libvterm_renderer_alt_screen() {
-        use crate::backend::libvterm::LibvtermBackend;
-        renderer_alt_screen_test::<LibvtermBackend>("libvterm");
-    }
-
-    #[cfg(feature = "backend-wezterm")]
-    #[test]
-    fn test_wezterm_renderer_alt_screen() {
-        use crate::backend::wezterm::WeztermBackend;
-        renderer_alt_screen_test::<WeztermBackend>("wezterm");
-    }
-
-    #[cfg(feature = "backend-ghostty")]
-    #[test]
-    fn test_ghostty_renderer_alt_screen() {
-        use crate::backend::ghostty::GhosttyBackend;
-        renderer_alt_screen_test::<GhosttyBackend>("ghostty");
-    }
-
-    fn renderer_alt_screen_test<B: VtBackend>(name: &str) {
-        let mut backend = B::new(ROWS, COLS).expect("Failed to create backend");
+    fn test_renderer_alt_screen() {
+        let backend = Box::new(MockBackend::new_mock(ROWS, COLS));
+        let mut state = TerminalState::new(backend, 1000);
         let mut renderer = BatchRenderer::new();
 
-        // Generate scrollback
-        let output = create_test_output(20);
-        backend.process_input(&output).unwrap();
+        for i in 0..20 {
+            let line = create_scrollback_line(&format!("line-{:03}", i), COLS);
+            state.push_scrollback_line(line);
+        }
 
-        // Simulate scrollback events
-        let sb_len = backend.scrollback_len();
+        let sb_len = state.scrollback_len();
         renderer.add_scrollback_pending(sb_len as i64);
 
-        println!("{}: Before alt screen - sb_len={}", name, sb_len);
-
-        // Enter alt screen
         let changed = renderer.set_alt_screen(true, ROWS as i64);
         assert!(changed, "Alt screen should have changed");
         assert!(renderer.is_alt_screen(), "Should be in alt screen");
 
-        // In alt screen, scrollback pending should be reset
-        println!("{}: In alt screen", name);
-
-        // Exit alt screen
         let changed = renderer.set_alt_screen(false, ROWS as i64);
-        assert!(changed, "Alt screen should have changed");
+        assert!(changed, "Alt screen should have changed back");
         assert!(!renderer.is_alt_screen(), "Should not be in alt screen");
 
-        println!("{}: After alt screen exit", name);
+        let sb_len_after = state.scrollback_len();
+        assert_eq!(
+            sb_len_after, 20,
+            "Scrollback should be preserved after alt screen toggle"
+        );
     }
 
-    /// Test: Damage region handling with scrollback
-    #[cfg(feature = "backend-libvterm")]
     #[test]
-    fn test_libvterm_damage_with_scrollback() {
-        use crate::backend::libvterm::LibvtermBackend;
-        damage_with_scrollback_test::<LibvtermBackend>("libvterm");
-    }
+    fn test_terminal_state_scrollback_access() {
+        let backend = Box::new(MockBackend::new_mock(ROWS, COLS));
+        let mut state = TerminalState::new(backend, 1000);
 
-    #[cfg(feature = "backend-wezterm")]
-    #[test]
-    fn test_wezterm_damage_with_scrollback() {
-        use crate::backend::wezterm::WeztermBackend;
-        damage_with_scrollback_test::<WeztermBackend>("wezterm");
-    }
+        for i in 0..10 {
+            let line = create_scrollback_line(&format!("line-{:03}", i), COLS);
+            state.push_scrollback_line(line);
+        }
 
-    #[cfg(feature = "backend-ghostty")]
-    #[test]
-    fn test_ghostty_damage_with_scrollback() {
-        use crate::backend::ghostty::GhosttyBackend;
-        damage_with_scrollback_test::<GhosttyBackend>("ghostty");
-    }
+        assert_eq!(state.scrollback_len(), 10);
+        assert_eq!(state.total_lines(), 10 + ROWS as usize);
 
-    fn damage_with_scrollback_test<B: VtBackend>(name: &str) {
-        let mut backend = B::new(ROWS, COLS).expect("Failed to create backend");
-
-        // Generate scrollback
-        let output = create_test_output(20);
-        backend.process_input(&output).unwrap();
-
-        // Get damage region
-        let damage = backend.get_damage();
-        println!(
-            "{}: Damage region - start={}, end={}, full_redraw={}",
-            name, damage.start_row, damage.end_row, damage.is_full_redraw
+        let cell = state.get_cell(-1, 0);
+        assert_eq!(
+            cell.char, 'l',
+            "Most recent scrollback line should start with 'l'"
         );
 
-        // Damage should cover viewport rows
-        assert!(
-            damage.end_row <= ROWS,
-            "{}: Damage end_row {} should not exceed viewport height {}",
-            name,
-            damage.end_row,
-            ROWS
+        let cell = state.get_cell(-10, 0);
+        assert_eq!(
+            cell.char, 'l',
+            "Oldest scrollback line should start with 'l'"
         );
 
-        // Clear damage
-        backend.clear_damage();
+        let cell = state.get_cell(0, 0);
+        assert_eq!(cell.char, ' ', "Screen row 0 should be empty");
+    }
 
-        // After clear, damage should be empty or minimal
-        let damage_after = backend.get_damage();
-        println!(
-            "{}: After clear - start={}, end={}, full_redraw={}",
-            name, damage_after.start_row, damage_after.end_row, damage_after.is_full_redraw
+    #[test]
+    fn test_terminal_state_scrollback_ordering() {
+        let backend = Box::new(MockBackend::new_mock(ROWS, COLS));
+        let mut state = TerminalState::new(backend, 1000);
+
+        for i in 0..5 {
+            let line = create_scrollback_line(&format!("{}", i), COLS);
+            state.push_scrollback_line(line);
+        }
+
+        assert_eq!(
+            state.get_cell(-1, 0).char,
+            '4',
+            "row -1 should be most recent (4)"
         );
+        assert_eq!(state.get_cell(-2, 0).char, '3', "row -2 should be 3");
+        assert_eq!(state.get_cell(-3, 0).char, '2', "row -3 should be 2");
+        assert_eq!(state.get_cell(-4, 0).char, '1', "row -4 should be 1");
+        assert_eq!(
+            state.get_cell(-5, 0).char,
+            '0',
+            "row -5 should be oldest (0)"
+        );
+    }
+
+    #[test]
+    fn test_terminal_state_get_rows_batch() {
+        let backend = Box::new(MockBackend::new_mock(ROWS, COLS));
+        let mut state = TerminalState::new(backend, 1000);
+
+        for i in 0..3 {
+            let line = create_scrollback_line(&format!("sb{}", i), COLS);
+            state.push_scrollback_line(line);
+        }
+
+        let batch = state.get_rows_batch(-3, 2);
+        assert_eq!(batch.len(), 5, "Should get 5 rows (-3 to 1)");
+
+        assert_eq!(batch[0][0].char, 's', "row -3 should start with 's'");
+        assert_eq!(batch[1][0].char, 's', "row -2 should start with 's'");
+        assert_eq!(batch[2][0].char, 's', "row -1 should start with 's'");
+        assert_eq!(batch[3][0].char, ' ', "row 0 should be empty");
+        assert_eq!(batch[4][0].char, ' ', "row 1 should be empty");
     }
 }

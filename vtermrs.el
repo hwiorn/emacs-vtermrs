@@ -48,6 +48,7 @@ Returns the path to the module or nil if not found."
                       (expand-file-name "vtermrs-module.dylib" module-dir)
                       ;; Build output
                       (expand-file-name "target/release/libemacs_vtermrs.dylib" module-dir)
+                      (expand-file-name "target/debug/libemacs_vtermrs.dylib" module-dir)
                       (expand-file-name "target/release/libemacs_vtermrs.so" module-dir)
                       (expand-file-name "target/debug/libemacs_vtermrs.dylib" module-dir)
                       (expand-file-name "target/debug/libemacs_vtermrs.so" module-dir))))
@@ -271,7 +272,8 @@ ARGS is ignored (for compatibility)."
       (pcase vtermrs-render-method
         ('normal (vtermrs--redraw vtermrs--term))
         ('row-diff (vtermrs--redraw-diff vtermrs--term))
-        ('char-diff (vtermrs--redraw-char-diff vtermrs--term))))))
+        ('char-diff (vtermrs--redraw-char-diff vtermrs--term))))
+    (redisplay t)))
 
 (defun vtermrs--schedule-render ()
   "Schedule a render with frame coalescing."
@@ -284,12 +286,13 @@ ARGS is ignored (for compatibility)."
       nil)
      (t
       (let* ((elapsed (- (float-time) vtermrs--last-render-time))
-             (delay (max 0 (- interval elapsed))))
+             (delay (max 0 (- interval elapsed)))
+             (buf (current-buffer)))  ; Capture buffer at schedule time
         (setq vtermrs--render-timer
               (run-at-time delay nil
                            (lambda ()
-                             (when (buffer-live-p (current-buffer))
-                               (with-current-buffer (current-buffer)
+                             (when (buffer-live-p buf)
+                               (with-current-buffer buf
                                  (vtermrs--do-render)))))))))))
 
 (defun vtermrs--cancel-render-timer ()
@@ -321,7 +324,8 @@ ARGS is ignored (for compatibility)."
         (when vtermrs--term
           (let ((inhibit-read-only t))
             (vtermrs--write-input vtermrs--term input)
-            (vtermrs--update vtermrs--term)))))))
+            (vtermrs--update vtermrs--term)
+            (vtermrs--schedule-render)))))))
 
 ;;; ============================================================
 ;;; Key Handling

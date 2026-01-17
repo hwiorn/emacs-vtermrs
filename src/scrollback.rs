@@ -5,7 +5,7 @@ use crate::backend::{Cell, CellAttrs, Color};
 #[cfg(feature = "backend-libvterm")]
 use crate::backend::vterm_ffi::VTermScreenCell;
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct ScrollbackLine {
     pub cells: Vec<Cell>,
     pub wrapped: bool,

@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 use crate::backend::{Cell, CellAttrs, Color, CursorPos, DamageRegion, VtBackend};
+use crate::scrollback::RingScrollback;
 use emacs::{Env, IntoLisp, Result, Value};
 use similar::{ChangeTag, TextDiff};
 
@@ -138,10 +139,11 @@ impl BatchRenderer {
         row as i64 + self.sb_current + 1
     }
 
-    pub fn render_and_flush(
+    pub fn render_and_flush_with_scrollback(
         &mut self,
         env: &Env,
         backend: &dyn VtBackend,
+        scrollback: &RingScrollback,
         damage: &DamageRegion,
     ) -> Result<()> {
         let height = backend.get_rows() as i64;
@@ -157,13 +159,10 @@ impl BatchRenderer {
             self.initialized = true;
         }
 
-        // When there's pending scrollback, refresh_scrollback handles both
-        // scrollback AND screen rendering, so we skip refresh_screen entirely.
-        // This avoids O(n²) behavior where each scrollback update re-renders everything.
         if !self.alt_screen && self.sb_pending > 0 {
-            self.refresh_scrollback(env, backend, damage, height, cols)?;
+            self.refresh_scrollback_from_ring(env, backend, scrollback, damage, height, cols)?;
         } else {
-            self.refresh_screen(env, backend, damage, height, cols)?;
+            self.refresh_screen_with_scrollback(env, backend, scrollback, damage, height, cols)?;
         }
         self.adjust_cursor(env, cursor)?;
         self.last_cursor = cursor;
@@ -171,27 +170,29 @@ impl BatchRenderer {
         Ok(())
     }
 
-    fn refresh_scrollback(
+    fn refresh_scrollback_from_ring(
         &mut self,
         env: &Env,
         backend: &dyn VtBackend,
+        scrollback: &RingScrollback,
         _damage: &DamageRegion,
         height: i64,
         cols: u16,
     ) -> Result<()> {
         if self.sb_pending > 0 {
             let new_lines = self.sb_pending;
-            let backend_sb_len = backend.scrollback_len();
+            let sb_len = scrollback.len();
 
             let insert_line = self.sb_current + 1;
             self.goto_line(env, insert_line)?;
 
-            let lines_to_render = (new_lines as usize).min(backend_sb_len);
-            let sb_lines = backend.get_scrollback_lines_batch(0, lines_to_render);
-
-            for cells in sb_lines.iter().rev() {
-                self.render_line_from_cells(env, cells, cols)?;
-                env.call("insert", ["\n".into_lisp(env)?])?;
+            let lines_to_render = (new_lines as usize).min(sb_len);
+            for i in 0..lines_to_render {
+                let sb_index = lines_to_render - 1 - i;
+                if let Some(line) = scrollback.get(sb_index) {
+                    self.render_line_from_cells(env, &line.cells, cols)?;
+                    env.call("insert", ["\n".into_lisp(env)?])?;
+                }
             }
 
             self.sb_current += new_lines;
@@ -214,6 +215,64 @@ impl BatchRenderer {
                 env.call("set-window-start", [win, screen_start_pos])?;
             }
         }
+        Ok(())
+    }
+
+    fn refresh_screen_with_scrollback(
+        &mut self,
+        env: &Env,
+        backend: &dyn VtBackend,
+        scrollback: &RingScrollback,
+        damage: &DamageRegion,
+        height: i64,
+        cols: u16,
+    ) -> Result<()> {
+        let is_full =
+            damage.is_full_redraw || (damage.start_row == 0 && damage.end_row >= height as u16);
+
+        if self.alt_screen {
+            if is_full {
+                self.refresh_screen_text_property(env, backend, height as i32, cols)?;
+            } else {
+                self.refresh_damaged_rows_text_property(env, backend, damage, cols)?;
+            }
+        } else if is_full {
+            let sb_len = scrollback.len();
+
+            env.call("erase-buffer", [])?;
+            env.call("remove-overlays", [])?;
+
+            for i in 0..sb_len {
+                let sb_index = sb_len - 1 - i;
+                if let Some(line) = scrollback.get(sb_index) {
+                    self.render_line_from_cells(env, &line.cells, cols)?;
+                    env.call("insert", ["\n".into_lisp(env)?])?;
+                }
+            }
+
+            let all_rows = backend.get_screen_rows_batch(0, height as u16);
+            for (row_idx, row_cells) in all_rows.iter().enumerate() {
+                self.render_line_from_cells(env, row_cells, cols)?;
+                if row_idx < all_rows.len() - 1 {
+                    env.call("insert", ["\n".into_lisp(env)?])?;
+                }
+            }
+
+            self.sb_current = sb_len as i64;
+            self.linenum = self.sb_current + height;
+            self.sb_pending = 0;
+
+            let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
+            if win.is_not_nil() {
+                let screen_start_line = self.sb_current + 1;
+                self.goto_line(env, screen_start_line)?;
+                let screen_start_pos = env.call("point", [])?;
+                env.call("set-window-start", [win, screen_start_pos])?;
+            }
+        } else {
+            self.refresh_damaged_rows(env, backend, damage, cols)?;
+        }
+
         Ok(())
     }
 
@@ -321,61 +380,6 @@ impl BatchRenderer {
             self.goto_line(env, del_linenr)?;
             self.delete_lines(env, del_cnt)?;
             self.linenum = max_linenum;
-        }
-
-        Ok(())
-    }
-
-    fn refresh_screen(
-        &mut self,
-        env: &Env,
-        backend: &dyn VtBackend,
-        damage: &DamageRegion,
-        height: i64,
-        cols: u16,
-    ) -> Result<()> {
-        let is_full =
-            damage.is_full_redraw || (damage.start_row == 0 && damage.end_row >= height as u16);
-
-        if self.alt_screen {
-            if is_full {
-                self.refresh_screen_text_property(env, backend, height as i32, cols)?;
-            } else {
-                self.refresh_damaged_rows_text_property(env, backend, damage, cols)?;
-            }
-        } else if is_full {
-            let sb_len = backend.scrollback_len();
-
-            env.call("erase-buffer", [])?;
-            env.call("remove-overlays", [])?;
-
-            let sb_lines = backend.get_scrollback_lines_batch(0, sb_len);
-            for cells in sb_lines.iter().rev() {
-                self.render_line_from_cells(env, cells, cols)?;
-                env.call("insert", ["\n".into_lisp(env)?])?;
-            }
-
-            let all_rows = backend.get_screen_rows_batch(0, height as u16);
-            for (row_idx, row_cells) in all_rows.iter().enumerate() {
-                self.render_line_from_cells(env, row_cells, cols)?;
-                if row_idx < all_rows.len() - 1 {
-                    env.call("insert", ["\n".into_lisp(env)?])?;
-                }
-            }
-
-            self.sb_current = sb_len as i64;
-            self.linenum = self.sb_current + height;
-            self.sb_pending = 0;
-
-            let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
-            if win.is_not_nil() {
-                let screen_start_line = self.sb_current + 1;
-                self.goto_line(env, screen_start_line)?;
-                let screen_start_pos = env.call("point", [])?;
-                env.call("set-window-start", [win, screen_start_pos])?;
-            }
-        } else {
-            self.refresh_damaged_rows(env, backend, damage, cols)?;
         }
 
         Ok(())
@@ -1115,10 +1119,11 @@ impl BatchRenderer {
         changed_rows
     }
 
-    pub fn render_diff_and_flush(
+    pub fn render_diff_and_flush_with_scrollback(
         &mut self,
         env: &Env,
         backend: &dyn VtBackend,
+        scrollback: &RingScrollback,
         damage: &DamageRegion,
     ) -> Result<()> {
         let height = backend.get_rows() as i64;
@@ -1134,7 +1139,7 @@ impl BatchRenderer {
             self.initialized = true;
         }
 
-        self.refresh_scrollback(env, backend, damage, height, cols)?;
+        self.refresh_scrollback_from_ring(env, backend, scrollback, damage, height, cols)?;
 
         let changed_rows = self.prerender_diff(backend, damage);
 
@@ -1452,10 +1457,11 @@ impl BatchRenderer {
         }
     }
 
-    pub fn render_cell_diff_and_flush(
+    pub fn render_char_diff_and_flush_with_scrollback(
         &mut self,
         env: &Env,
         backend: &dyn VtBackend,
+        scrollback: &RingScrollback,
         damage: &DamageRegion,
     ) -> Result<()> {
         let height = backend.get_rows() as i64;
@@ -1471,112 +1477,7 @@ impl BatchRenderer {
             self.initialized = true;
         }
 
-        self.refresh_scrollback(env, backend, damage, height, cols)?;
-
-        let rows = backend.get_rows();
-        let start_row = damage.start_row.min(rows) as i32;
-        let end_row = damage.end_row.min(rows) as i32;
-
-        if self.prev_rows.len() != rows as usize {
-            self.prev_rows.resize(rows as usize, None);
-        }
-
-        for row in start_row..end_row {
-            let new_hash = self.render_row_to_hash(backend, row, cols);
-
-            let diff = match &self.prev_rows[row as usize] {
-                Some(prev) => self.compute_row_diff(prev, &new_hash),
-                None => RowDiff::ContentChanged(new_hash.clone()),
-            };
-
-            match diff {
-                RowDiff::Unchanged => {}
-                RowDiff::ContentChanged(row_hash) => {
-                    let linenr = self.row_to_linenr(row);
-                    self.goto_line(env, linenr)?;
-
-                    let line_start: i64 = env.call("point", [])?.into_rust()?;
-                    let line_end = env.call("line-end-position", [])?;
-                    env.call("remove-overlays", [line_start.into_lisp(env)?, line_end])?;
-                    env.call("delete-region", [line_start.into_lisp(env)?, line_end])?;
-
-                    env.call("insert", [row_hash.content.as_str().into_lisp(env)?])?;
-
-                    for (start, end, face_str) in &row_hash.spans {
-                        if !face_str.is_empty() {
-                            let span_start = line_start + *start as i64;
-                            let span_end = line_start + *end as i64;
-                            let face = self.parse_face_string(env, face_str)?;
-                            if face.is_not_nil() {
-                                let overlay = env.call(
-                                    "make-overlay",
-                                    [span_start.into_lisp(env)?, span_end.into_lisp(env)?],
-                                )?;
-                                env.call("overlay-put", [overlay, env.intern("face")?, face])?;
-                            }
-                        }
-                    }
-                }
-                RowDiff::SpansChanged { removed, added } => {
-                    let linenr = self.row_to_linenr(row);
-                    self.goto_line(env, linenr)?;
-                    let line_start: i64 = env.call("point", [])?.into_rust()?;
-
-                    for (start, end) in &removed {
-                        let span_start = line_start + *start as i64;
-                        let span_end = line_start + *end as i64;
-                        env.call(
-                            "remove-overlays",
-                            [span_start.into_lisp(env)?, span_end.into_lisp(env)?],
-                        )?;
-                    }
-
-                    for (start, end, face_str) in &added {
-                        if !face_str.is_empty() {
-                            let span_start = line_start + *start as i64;
-                            let span_end = line_start + *end as i64;
-                            let face = self.parse_face_string(env, face_str)?;
-                            if face.is_not_nil() {
-                                let overlay = env.call(
-                                    "make-overlay",
-                                    [span_start.into_lisp(env)?, span_end.into_lisp(env)?],
-                                )?;
-                                env.call("overlay-put", [overlay, env.intern("face")?, face])?;
-                            }
-                        }
-                    }
-                }
-            }
-
-            self.prev_rows[row as usize] = Some(new_hash);
-        }
-
-        self.adjust_cursor(env, cursor)?;
-        self.last_cursor = cursor;
-
-        Ok(())
-    }
-
-    pub fn render_char_diff_and_flush(
-        &mut self,
-        env: &Env,
-        backend: &dyn VtBackend,
-        damage: &DamageRegion,
-    ) -> Result<()> {
-        let height = backend.get_rows() as i64;
-        let cols = backend.get_cols();
-        let cursor = backend.get_cursor();
-
-        if !self.initialized {
-            self.linenum = height;
-            self.sb_current = 0;
-            env.call("erase-buffer", [])?;
-            env.call("remove-overlays", [])?;
-            self.refresh_lines(env, backend, 0, height as i32, cols)?;
-            self.initialized = true;
-        }
-
-        self.refresh_scrollback(env, backend, damage, height, cols)?;
+        self.refresh_scrollback_from_ring(env, backend, scrollback, damage, height, cols)?;
 
         let rows = backend.get_rows();
         let start_row = damage.start_row.min(rows) as i32;

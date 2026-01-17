@@ -89,23 +89,6 @@ pub trait VtBackend: Send + Sync {
         false
     }
 
-    fn scrollback_len(&self) -> usize {
-        0
-    }
-
-    fn get_scrollback_line(&self, _index: usize) -> Option<Vec<Cell>> {
-        None
-    }
-
-    /// Get multiple scrollback lines in a single call (batch API)
-    /// Returns lines from start_index to end_index (exclusive)
-    /// Index 0 is the newest scrollback line
-    fn get_scrollback_lines_batch(&self, start_index: usize, end_index: usize) -> Vec<Vec<Cell>> {
-        (start_index..end_index)
-            .filter_map(|i| self.get_scrollback_line(i))
-            .collect()
-    }
-
     fn keyboard_unichar(&mut self, c: char, modifiers: Modifiers);
     fn keyboard_key(&mut self, key: TermKey, modifiers: Modifiers);
     fn keyboard_start_paste(&mut self);

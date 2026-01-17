@@ -79,6 +79,20 @@ impl TerminalState {
         (start_row..end_row).map(|row| self.get_line(row)).collect()
     }
 
+    pub fn get_screen_rows_batch(&self, start_row: u16, end_row: u16) -> Vec<Vec<Cell>> {
+        self.backend.get_screen_rows_batch(start_row, end_row)
+    }
+
+    pub fn get_scrollback_lines_batch(
+        &self,
+        start_index: usize,
+        end_index: usize,
+    ) -> Vec<Vec<Cell>> {
+        (start_index..end_index)
+            .filter_map(|i| self.scrollback.get(i).map(|line| line.cells.clone()))
+            .collect()
+    }
+
     pub fn scrollback_len(&self) -> usize {
         self.scrollback.len()
     }
