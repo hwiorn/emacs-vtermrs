@@ -1000,6 +1000,8 @@ cargo build --release --bin backend_bench --features "backend-libvterm,backend-g
 - ✅ Damage tracking (전체 화면 기반)
 - ✅ Title/Directory 지원
 - ✅ 색상/속성 변환
+- ✅ Scrollback batch 최적화 (ScrollbackPushBatch 이벤트)
+- ✅ visible_cells() 이터레이터 사용 (CellStorage 변환 비용 제거)
 
 **미구현/개선점:**
 | 항목 | 상태 | 설명 |
@@ -1010,13 +1012,61 @@ cargo build --release --bin backend_bench --features "backend-libvterm,backend-g
 | Hyperlink 지원 | ❌ | wezterm은 지원하나 API 미노출 |
 | 이미지 프로토콜 | ❌ | wezterm은 지원하나 API 미노출 |
 | Keypad 키 | ⚠️ | Function 키만 구현, Keypad 키 미구현 |
+| **Scrollback 성능** | ⚠️ | ghostty 대비 80% 수준 (30.7 vs 38.5 MB/s) |
 
-**개선 제안:**
+**Scrollback 성능 분석 (2026-01-17):**
+
+현재 wezterm large_output: **30.7 MB/s** (ghostty: 38.5 MB/s, 80% 수준)
+
+| 최적화 | 상태 | 효과 |
+|--------|------|------|
+| ScrollbackPushBatch | ✅ 완료 | 이벤트 전송 N→1 |
+| visible_cells() 사용 | ✅ 완료 | CellStorage 변환 비용 제거 |
+| #[inline(always)] | ✅ 완료 | 함수 호출 오버헤드 감소 |
+
+**추가 최적화 필요 (tattoy-wezterm-term 포크 필요):**
+
+ghostty가 빠른 이유:
+1. `dump_scrollback_row()` - 문자열 한 번에 반환
+2. `dump_scrollback_row_cell_styles()` - 스타일 배열 한 번에 반환
+3. 비트 플래그 직접 접근 (`s.flags & 0x02`)
+
+wezterm 포크 시 추가할 API:
 ```rust
-// get_cell에서 read lock으로 변경 가능 여부 조사
-// 현재: terminal.write() 사용 (screen_mut 필요)
-// 개선: screen()이 &self로 셀 접근 가능하면 read lock 사용
+// tattoy-wezterm-surface/src/line/line.rs에 추가
+impl Line {
+    /// Dump line as (text, styles) tuple for efficient scrollback export
+    pub fn dump_for_scrollback(&self) -> (Cow<str>, Vec<CellStyleSnapshot>) {
+        let text = self.as_str();  // CellStorage::C일 때 zero-copy
+        let styles: Vec<CellStyleSnapshot> = self.visible_cells()
+            .map(|c| CellStyleSnapshot {
+                fg: c.attrs().foreground(),
+                bg: c.attrs().background(),
+                flags: c.attrs().as_packed_flags(),  // 새로 추가 필요
+            })
+            .collect();
+        (text, styles)
+    }
+}
+
+// CellAttributes에 추가
+impl CellAttributes {
+    /// Pack attributes into a single u16 for fast comparison
+    #[inline]
+    pub fn as_packed_flags(&self) -> u16 {
+        let mut flags = 0u16;
+        if self.intensity() == Intensity::Bold { flags |= 0x01; }
+        if self.italic() { flags |= 0x02; }
+        if self.underline() != Underline::None { flags |= 0x04; }
+        if self.blink() != Blink::None { flags |= 0x08; }
+        if self.reverse() { flags |= 0x10; }
+        if self.strikethrough() { flags |= 0x20; }
+        flags
+    }
+}
 ```
+
+**예상 효과:** ghostty 수준 (38+ MB/s) 달성 가능
 
 ### 11.3 GhosttyBackend (Production Ready ✅)
 
