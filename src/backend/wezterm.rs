@@ -215,33 +215,8 @@ impl VtBackend for WeztermBackend {
             let visible_rows = terminal.get_size().rows;
             let actual_scrollback = current_scrollback.saturating_sub(visible_rows);
 
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open("/tmp/vtermrs-render.log")
-            {
-                use std::io::Write;
-                let _ = writeln!(
-                    f,
-                    "[wezterm process_input] current_sb={}, visible={}, actual={}, prev={}",
-                    current_scrollback, visible_rows, actual_scrollback, self.prev_scrollback_len
-                );
-            }
-
             if actual_scrollback > self.prev_scrollback_len {
                 let delta = actual_scrollback - self.prev_scrollback_len;
-                if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open("/tmp/vtermrs-render.log")
-                {
-                    use std::io::Write;
-                    let _ = writeln!(
-                        f,
-                        "[wezterm process_input] scrollback_delta={}, actual={}, prev={}, visible_rows={}",
-                        delta, actual_scrollback, self.prev_scrollback_len, visible_rows
-                    );
-                }
 
                 let screen = terminal.screen_mut();
                 let mut lines_to_send = Vec::with_capacity(delta);
@@ -250,26 +225,6 @@ impl VtBackend for WeztermBackend {
                     let row_index = -(i as i32 + 1);
                     let phys_row = screen.scrollback_or_visible_row(row_index);
                     let line = screen.line_mut(phys_row);
-
-                    // Debug: log first 40 chars of this line
-                    let first_chars: String = (0..40.min(line.len()))
-                        .filter_map(|col| line.get_cell(col).and_then(|c| c.str().chars().next()))
-                        .collect();
-                    if let Ok(mut f) = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open("/tmp/vtermrs-render.log")
-                    {
-                        use std::io::Write;
-                        let _ = writeln!(
-                            f,
-                            "[wezterm read] i={}, row_index={}, phys_row={}, content={:?}",
-                            i,
-                            row_index,
-                            phys_row,
-                            first_chars.trim()
-                        );
-                    }
 
                     let cells: Vec<Cell> = (0..self.cols)
                         .map(|col| {
