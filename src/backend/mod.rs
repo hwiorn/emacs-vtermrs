@@ -13,15 +13,98 @@ pub trait VtBackend: Send + Sync {
     fn new(rows: u16, cols: u16) -> Result<Self>
     where
         Self: Sized;
+
     fn process_input(&mut self, data: &[u8]) -> Result<()>;
-    fn get_cell(&self, row: i32, col: u16) -> Cell;
+
+    fn get_screen_cell(&self, row: u16, col: u16) -> Cell;
+
+    fn get_screen_line(&self, row: u16) -> Vec<Cell> {
+        (0..self.get_cols())
+            .map(|col| self.get_screen_cell(row, col))
+            .collect()
+    }
+
+    fn get_screen_rows_batch(&self, start_row: u16, end_row: u16) -> Vec<Vec<Cell>> {
+        (start_row..end_row)
+            .map(|row| self.get_screen_line(row))
+            .collect()
+    }
+
+    #[deprecated(note = "Use get_screen_cell instead. This method will be removed.")]
+    fn get_cell(&self, row: i32, col: u16) -> Cell {
+        if row >= 0 {
+            self.get_screen_cell(row as u16, col)
+        } else {
+            Cell {
+                char: ' ',
+                width: 1,
+                fg: Color::Default,
+                bg: Color::Default,
+                attrs: CellAttrs::empty(),
+            }
+        }
+    }
+
+    #[deprecated(note = "Use get_screen_rows_batch instead. This method will be removed.")]
+    fn get_rows_batch(&self, start_row: i32, end_row: i32) -> Vec<Vec<Cell>> {
+        let cols = self.get_cols();
+        (start_row..end_row)
+            .map(|row| {
+                if row >= 0 {
+                    self.get_screen_line(row as u16)
+                } else {
+                    vec![
+                        Cell {
+                            char: ' ',
+                            width: 1,
+                            fg: Color::Default,
+                            bg: Color::Default,
+                            attrs: CellAttrs::empty(),
+                        };
+                        cols as usize
+                    ]
+                }
+            })
+            .collect()
+    }
+
     fn resize(&mut self, rows: u16, cols: u16) -> Result<()>;
     fn get_cursor(&self) -> CursorPos;
-    fn is_eol(&self, row: i32, col: u16) -> bool;
+    fn is_screen_eol(&self, row: u16, col: u16) -> bool;
+
+    #[deprecated(note = "Use is_screen_eol instead")]
+    fn is_eol(&self, row: i32, col: u16) -> bool {
+        if row >= 0 {
+            self.is_screen_eol(row as u16, col)
+        } else {
+            true
+        }
+    }
+
     fn get_title(&self) -> Option<String>;
     fn get_directory(&self) -> Option<String>;
     fn get_damage(&self) -> DamageRegion;
     fn clear_damage(&mut self);
+    fn is_alt_screen(&self) -> bool {
+        false
+    }
+
+    fn scrollback_len(&self) -> usize {
+        0
+    }
+
+    fn get_scrollback_line(&self, _index: usize) -> Option<Vec<Cell>> {
+        None
+    }
+
+    /// Get multiple scrollback lines in a single call (batch API)
+    /// Returns lines from start_index to end_index (exclusive)
+    /// Index 0 is the newest scrollback line
+    fn get_scrollback_lines_batch(&self, start_index: usize, end_index: usize) -> Vec<Vec<Cell>> {
+        (start_index..end_index)
+            .filter_map(|i| self.get_scrollback_line(i))
+            .collect()
+    }
 
     fn keyboard_unichar(&mut self, c: char, modifiers: Modifiers);
     fn keyboard_key(&mut self, key: TermKey, modifiers: Modifiers);
@@ -38,39 +121,12 @@ pub trait VtBackend: Send + Sync {
     fn get_rows(&self) -> u16;
     fn get_cols(&self) -> u16;
 
-    /// Batch get cells for multiple rows. Default implementation uses get_cell().
-    /// Backends can override this for better performance (e.g., single lock acquisition).
-    fn get_rows_batch(&self, start_row: i32, end_row: i32) -> Vec<Vec<Cell>> {
-        let cols = self.get_cols();
-        (start_row..end_row)
-            .map(|row| (0..cols).map(|col| self.get_cell(row, col)).collect())
-            .collect()
-    }
-
-    /// Returns true if this backend supports scrollback via negative row indices in get_cell().
-    /// Backends without native scrollback support should return false.
-    /// When false, Emacs buffer mode should be used for scrollback management.
-    fn supports_scrollback(&self) -> bool {
-        false
-    }
-
-    /// Returns the number of scrollback lines available (for backends that support it).
-    fn scrollback_len(&self) -> usize {
-        0
-    }
-
     fn snapshot_screen(&self) -> ScreenSnapshot {
         let rows = self.get_rows();
         let cols = self.get_cols();
         let cursor = self.get_cursor();
 
-        let cells: Vec<Vec<Cell>> = (0..rows)
-            .map(|row| {
-                (0..cols)
-                    .map(|col| self.get_cell(row as i32, col))
-                    .collect()
-            })
-            .collect();
+        let cells: Vec<Vec<Cell>> = (0..rows).map(|row| self.get_screen_line(row)).collect();
 
         ScreenSnapshot {
             cells,
@@ -88,13 +144,7 @@ pub trait VtBackend: Send + Sync {
         let start = damage.start_row;
         let end = damage.end_row.min(rows);
 
-        let cells: Vec<Vec<Cell>> = (start..end)
-            .map(|row| {
-                (0..cols)
-                    .map(|col| self.get_cell(row as i32, col))
-                    .collect()
-            })
-            .collect();
+        let cells: Vec<Vec<Cell>> = (start..end).map(|row| self.get_screen_line(row)).collect();
 
         ScreenSnapshot {
             cells,

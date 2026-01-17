@@ -83,7 +83,6 @@ pub struct BatchRenderer {
     initialized: bool,
     alt_screen: bool,
     saved_sb_current: i64,
-    /// Cache of previous frame's row hashes for diff rendering
     prev_rows: Vec<Option<RowHash>>,
 }
 
@@ -130,6 +129,11 @@ impl BatchRenderer {
         self.alt_screen
     }
 
+    pub fn clear_scrollback(&mut self) {
+        self.sb_current = 0;
+        self.sb_pending = 0;
+    }
+
     fn row_to_linenr(&self, row: i32) -> i64 {
         row as i64 + self.sb_current + 1
     }
@@ -153,8 +157,14 @@ impl BatchRenderer {
             self.initialized = true;
         }
 
-        self.refresh_scrollback(env, backend, height, cols)?;
-        self.refresh_screen(env, backend, damage, height, cols)?;
+        // When there's pending scrollback, refresh_scrollback handles both
+        // scrollback AND screen rendering, so we skip refresh_screen entirely.
+        // This avoids O(n²) behavior where each scrollback update re-renders everything.
+        if !self.alt_screen && self.sb_pending > 0 {
+            self.refresh_scrollback(env, backend, damage, height, cols)?;
+        } else {
+            self.refresh_screen(env, backend, damage, height, cols)?;
+        }
         self.adjust_cursor(env, cursor)?;
         self.last_cursor = cursor;
 
@@ -165,57 +175,154 @@ impl BatchRenderer {
         &mut self,
         env: &Env,
         backend: &dyn VtBackend,
+        _damage: &DamageRegion,
         height: i64,
         cols: u16,
     ) -> Result<()> {
-        // Synchronize with backend scrollback state
-        let backend_sb_len = backend.scrollback_len() as i64;
-
-        // If backend scrollback differs from our tracking, we need to resync
-        if backend_sb_len != self.sb_current {
-            eprintln!(
-                "[vtermrs] Scrollback desync detected: backend={}, renderer={}, pending={}",
-                backend_sb_len, self.sb_current, self.sb_pending
-            );
-
-            // Adjust sb_pending to match the actual difference
-            let actual_new_lines = backend_sb_len - self.sb_current;
-            if actual_new_lines > 0 {
-                self.sb_pending = actual_new_lines;
-            } else {
-                // Backend scrollback shrank (e.g., clear or popline)
-                // This shouldn't happen in normal operation, but handle it
-                eprintln!("[vtermrs] Backend scrollback shrank, forcing full redraw");
-                self.sb_current = backend_sb_len;
-                self.sb_pending = 0;
-                return Ok(());
-            }
-        }
-
         if self.sb_pending > 0 {
-            let insert_linenr = self.sb_current + 1;
-            self.goto_line(env, insert_linenr)?;
+            let new_lines = self.sb_pending;
+            let backend_sb_len = backend.scrollback_len();
 
-            for i in 0..self.sb_pending {
-                let sb_index = (self.sb_pending - 1 - i) as i32;
-                let row = -(sb_index + 1);
-                self.render_line(env, backend, row, cols)?;
+            let insert_line = self.sb_current + 1;
+            self.goto_line(env, insert_line)?;
+
+            let lines_to_render = (new_lines as usize).min(backend_sb_len);
+            let sb_lines = backend.get_scrollback_lines_batch(0, lines_to_render);
+
+            for cells in sb_lines.iter().rev() {
+                self.render_line_from_cells(env, cells, cols)?;
                 env.call("insert", ["\n".into_lisp(env)?])?;
             }
 
-            self.sb_current += self.sb_pending;
-            self.linenum += self.sb_pending;
+            self.sb_current += new_lines;
+            self.linenum += new_lines;
             self.sb_pending = 0;
 
-            let max_linenum = self.sb_current + height;
-            let del_cnt = self.linenum - max_linenum;
-            if del_cnt > 0 {
-                let del_linenr = max_linenum + 1;
-                self.goto_line(env, del_linenr)?;
-                self.delete_lines(env, del_cnt)?;
-                self.linenum = max_linenum;
+            let screen_rows_to_update = (new_lines as u16).min(height as u16);
+            let adjusted_damage = DamageRegion {
+                start_row: (height as u16).saturating_sub(screen_rows_to_update),
+                end_row: height as u16,
+                is_full_redraw: false,
+            };
+            self.refresh_damaged_screen_rows(env, backend, &adjusted_damage, height, cols)?;
+
+            let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
+            if win.is_not_nil() {
+                let screen_start_line = self.sb_current + 1;
+                self.goto_line(env, screen_start_line)?;
+                let screen_start_pos = env.call("point", [])?;
+                env.call("set-window-start", [win, screen_start_pos])?;
             }
         }
+        Ok(())
+    }
+
+    fn refresh_damaged_screen_rows(
+        &mut self,
+        env: &Env,
+        backend: &dyn VtBackend,
+        damage: &DamageRegion,
+        height: i64,
+        cols: u16,
+    ) -> Result<()> {
+        let screen_start_line = self.sb_current + 1;
+
+        let (start_row, end_row) = if damage.is_full_redraw {
+            (0u16, height as u16)
+        } else {
+            (damage.start_row, damage.end_row.min(height as u16))
+        };
+
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/tmp/vtermrs-render.log")
+        {
+            use std::io::Write;
+            let _ = writeln!(
+                f,
+                "[refresh_damaged_screen_rows] updating rows {}-{} (full_redraw={})",
+                start_row, end_row, damage.is_full_redraw
+            );
+        }
+
+        let all_rows = backend.get_screen_rows_batch(start_row, end_row);
+
+        for (idx, cells) in all_rows.iter().enumerate() {
+            let row = start_row as i64 + idx as i64;
+            let linenr = screen_start_line + row;
+            self.goto_line(env, linenr)?;
+
+            let line_start = env.call("line-beginning-position", [])?;
+            let line_end = env.call("line-end-position", [])?;
+            env.call("delete-region", [line_start, line_end])?;
+
+            env.call(
+                "remove-overlays",
+                [
+                    line_start,
+                    line_end,
+                    "vtermrs".into_lisp(env)?,
+                    true.into_lisp(env)?,
+                ],
+            )?;
+
+            self.render_line_from_cells(env, cells, cols)?;
+        }
+
+        let max_linenum = self.sb_current + height;
+        if self.linenum > max_linenum {
+            let del_cnt = self.linenum - max_linenum;
+            let del_linenr = max_linenum + 1;
+            self.goto_line(env, del_linenr)?;
+            self.delete_lines(env, del_cnt)?;
+            self.linenum = max_linenum;
+        }
+
+        Ok(())
+    }
+
+    fn refresh_screen_lines(
+        &mut self,
+        env: &Env,
+        backend: &dyn VtBackend,
+        height: i64,
+        cols: u16,
+    ) -> Result<()> {
+        let screen_start_line = self.sb_current + 1;
+
+        let all_rows = backend.get_screen_rows_batch(0, height as u16);
+
+        for (row, cells) in all_rows.iter().enumerate() {
+            let linenr = screen_start_line + row as i64;
+            self.goto_line(env, linenr)?;
+
+            let line_start = env.call("line-beginning-position", [])?;
+            let line_end = env.call("line-end-position", [])?;
+            env.call("delete-region", [line_start, line_end])?;
+
+            env.call(
+                "remove-overlays",
+                [
+                    line_start,
+                    line_end,
+                    "vtermrs".into_lisp(env)?,
+                    true.into_lisp(env)?,
+                ],
+            )?;
+
+            self.render_line_from_cells(env, cells, cols)?;
+        }
+
+        let max_linenum = self.sb_current + height;
+        if self.linenum > max_linenum {
+            let del_cnt = self.linenum - max_linenum;
+            let del_linenr = max_linenum + 1;
+            self.goto_line(env, del_linenr)?;
+            self.delete_lines(env, del_cnt)?;
+            self.linenum = max_linenum;
+        }
+
         Ok(())
     }
 
@@ -237,16 +344,35 @@ impl BatchRenderer {
                 self.refresh_damaged_rows_text_property(env, backend, damage, cols)?;
             }
         } else if is_full {
+            let sb_len = backend.scrollback_len();
+
             env.call("erase-buffer", [])?;
             env.call("remove-overlays", [])?;
 
-            // Batch fetch all rows at once
-            let all_rows = backend.get_rows_batch(0, height as i32);
+            let sb_lines = backend.get_scrollback_lines_batch(0, sb_len);
+            for cells in sb_lines.iter().rev() {
+                self.render_line_from_cells(env, cells, cols)?;
+                env.call("insert", ["\n".into_lisp(env)?])?;
+            }
+
+            let all_rows = backend.get_screen_rows_batch(0, height as u16);
             for (row_idx, row_cells) in all_rows.iter().enumerate() {
                 self.render_line_from_cells(env, row_cells, cols)?;
                 if row_idx < all_rows.len() - 1 {
                     env.call("insert", ["\n".into_lisp(env)?])?;
                 }
+            }
+
+            self.sb_current = sb_len as i64;
+            self.linenum = self.sb_current + height;
+            self.sb_pending = 0;
+
+            let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
+            if win.is_not_nil() {
+                let screen_start_line = self.sb_current + 1;
+                self.goto_line(env, screen_start_line)?;
+                let screen_start_pos = env.call("point", [])?;
+                env.call("set-window-start", [win, screen_start_pos])?;
             }
         } else {
             self.refresh_damaged_rows(env, backend, damage, cols)?;
@@ -262,17 +388,34 @@ impl BatchRenderer {
         damage: &DamageRegion,
         cols: u16,
     ) -> Result<()> {
-        let start_row = damage.start_row as i32;
-        let end_row = damage.end_row as i32;
+        let start_row = damage.start_row;
+        let end_row = damage.end_row;
 
         if end_row <= start_row {
             return Ok(());
         }
 
-        let all_rows = backend.get_rows_batch(start_row, end_row);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/tmp/vtermrs-render.log")
+        {
+            use std::io::Write;
+            let _ = writeln!(
+                f,
+                "[refresh_damaged_rows] rows {}-{}, sb_current={}, linenr range {}-{}",
+                start_row,
+                end_row,
+                self.sb_current,
+                self.row_to_linenr(start_row as i32),
+                self.row_to_linenr(end_row as i32 - 1)
+            );
+        }
+
+        let all_rows = backend.get_screen_rows_batch(start_row, end_row);
 
         for (idx, row_cells) in all_rows.iter().enumerate() {
-            let row = start_row + idx as i32;
+            let row = start_row as i32 + idx as i32;
             let linenr = self.row_to_linenr(row);
             self.goto_line(env, linenr)?;
 
@@ -298,7 +441,7 @@ impl BatchRenderer {
         let mut text = String::with_capacity((rows as usize) * (cols as usize + 1));
         let mut spans: Vec<(usize, usize, Color, Color, CellAttrs)> = Vec::new();
 
-        let all_rows = backend.get_rows_batch(0, rows);
+        let all_rows = backend.get_screen_rows_batch(0, rows as u16);
 
         let mut pos = 0usize;
         for (row_idx, row_cells) in all_rows.iter().enumerate() {
@@ -566,10 +709,28 @@ impl BatchRenderer {
         if count <= 0 {
             return Ok(());
         }
-        let start = env.call("point", [])?;
+        let start: i64 = env.call("point", [])?.into_rust()?;
         env.call("forward-line", [count.into_lisp(env)?])?;
-        let end = env.call("point", [])?;
-        env.call("delete-region", [start, end])?;
+        let end: i64 = env.call("point", [])?.into_rust()?;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/tmp/vtermrs-render.log")
+        {
+            use std::io::Write;
+            let _ = writeln!(
+                f,
+                "[delete_lines] count={}, start={}, end={}, deleting {} chars",
+                count,
+                start,
+                end,
+                end - start
+            );
+        }
+        env.call(
+            "delete-region",
+            [start.into_lisp(env)?, end.into_lisp(env)?],
+        )?;
         Ok(())
     }
 
@@ -679,6 +840,10 @@ impl BatchRenderer {
         if face.is_not_nil() {
             let overlay = env.call("make-overlay", [start.into_lisp(env)?, end.into_lisp(env)?])?;
             env.call("overlay-put", [overlay, env.intern("face")?, face])?;
+            env.call(
+                "overlay-put",
+                [overlay, "vtermrs".into_lisp(env)?, true.into_lisp(env)?],
+            )?;
         }
         Ok(())
     }
@@ -884,7 +1049,7 @@ impl BatchRenderer {
         let mut text = String::with_capacity((rows as usize) * (cols as usize + 1));
         let mut spans: Vec<(usize, usize, String)> = Vec::new();
 
-        let all_rows = backend.get_rows_batch(0, rows as i32);
+        let all_rows = backend.get_screen_rows_batch(0, rows);
 
         let mut pos = 0usize;
         for (row_idx, row_cells) in all_rows.iter().enumerate() {
@@ -929,7 +1094,7 @@ impl BatchRenderer {
             return Vec::new();
         }
 
-        let batch_rows = backend.get_rows_batch(start_row, end_row);
+        let batch_rows = backend.get_screen_rows_batch(start_row as u16, end_row as u16);
         let mut changed_rows = Vec::new();
 
         for (idx, row_cells) in batch_rows.iter().enumerate() {
@@ -969,7 +1134,7 @@ impl BatchRenderer {
             self.initialized = true;
         }
 
-        self.refresh_scrollback(env, backend, height, cols)?;
+        self.refresh_scrollback(env, backend, damage, height, cols)?;
 
         let changed_rows = self.prerender_diff(backend, damage);
 
@@ -1306,7 +1471,7 @@ impl BatchRenderer {
             self.initialized = true;
         }
 
-        self.refresh_scrollback(env, backend, height, cols)?;
+        self.refresh_scrollback(env, backend, damage, height, cols)?;
 
         let rows = backend.get_rows();
         let start_row = damage.start_row.min(rows) as i32;
@@ -1411,7 +1576,7 @@ impl BatchRenderer {
             self.initialized = true;
         }
 
-        self.refresh_scrollback(env, backend, height, cols)?;
+        self.refresh_scrollback(env, backend, damage, height, cols)?;
 
         let rows = backend.get_rows();
         let start_row = damage.start_row.min(rows) as i32;

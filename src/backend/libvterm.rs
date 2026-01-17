@@ -183,11 +183,12 @@ unsafe extern "C" fn sb_pushline_callback(
 
     let cells_slice = unsafe { std::slice::from_raw_parts(cells, cols as usize) };
     let line = ScrollbackLine::from_vterm_cells_with_state(cells_slice, ctx.vterm_state);
-    guard.scrollback.push(line);
 
     if let Some(ref tx) = *ctx.event_tx.read() {
-        let _ = tx.send(TermEvent::ScrollbackPush);
+        let _ = tx.send(TermEvent::ScrollbackPush(line.clone()));
     }
+
+    guard.scrollback.push(line);
     1
 }
 
@@ -400,28 +401,9 @@ impl VtBackend for LibvtermBackend {
         Ok(())
     }
 
-    fn get_cell(&self, row: i32, col: u16) -> Cell {
+    fn get_screen_cell(&self, row: u16, col: u16) -> Cell {
         #[cfg(feature = "backend-libvterm")]
         unsafe {
-            if row < 0 {
-                let guard = self.ctx().state.read();
-                // row -1 is the most recent line (index 0 in RingScrollback)
-                let index = (-row - 1) as usize;
-
-                if let Some(line) = guard.scrollback.get(index) {
-                    if (col as usize) < line.cells.len() {
-                        return line.cells[col as usize].clone();
-                    }
-                }
-                return Cell {
-                    char: ' ',
-                    width: 1,
-                    fg: Color::Default,
-                    bg: Color::Default,
-                    attrs: CellAttrs::empty(),
-                };
-            }
-
             let mut cell = std::mem::zeroed::<vterm::VTermScreenCell>();
             vterm::vterm_screen_get_cell(
                 self.screen,
@@ -452,6 +434,38 @@ impl VtBackend for LibvtermBackend {
                 bg,
                 attrs,
             }
+        }
+        #[cfg(not(feature = "backend-libvterm"))]
+        Cell {
+            char: ' ',
+            width: 1,
+            fg: Color::Default,
+            bg: Color::Default,
+            attrs: CellAttrs::empty(),
+        }
+    }
+
+    fn get_cell(&self, row: i32, col: u16) -> Cell {
+        #[cfg(feature = "backend-libvterm")]
+        {
+            if row < 0 {
+                let guard = self.ctx().state.read();
+                let index = (-row - 1) as usize;
+
+                if let Some(line) = guard.scrollback.get(index) {
+                    if (col as usize) < line.cells.len() {
+                        return line.cells[col as usize].clone();
+                    }
+                }
+                return Cell {
+                    char: ' ',
+                    width: 1,
+                    fg: Color::Default,
+                    bg: Color::Default,
+                    attrs: CellAttrs::empty(),
+                };
+            }
+            self.get_screen_cell(row as u16, col)
         }
         #[cfg(not(feature = "backend-libvterm"))]
         Cell {
@@ -623,82 +637,110 @@ impl VtBackend for LibvtermBackend {
         self.cols
     }
 
-    fn supports_scrollback(&self) -> bool {
-        true
+    fn is_screen_eol(&self, row: u16, col: u16) -> bool {
+        #[cfg(feature = "backend-libvterm")]
+        unsafe {
+            let pos = vterm::VTermPos {
+                row: row as c_int,
+                col: col as c_int,
+            };
+            vterm::vterm_screen_is_eol(self.screen, pos) != 0
+        }
+        #[cfg(not(feature = "backend-libvterm"))]
+        {
+            let _ = (row, col);
+            false
+        }
     }
 
-    #[cfg(feature = "backend-libvterm")]
-    fn scrollback_len(&self) -> usize {
-        let guard = self.ctx().state.read();
-        guard.scrollback.len()
+    fn is_alt_screen(&self) -> bool {
+        false
     }
 
-    #[cfg(not(feature = "backend-libvterm"))]
     fn scrollback_len(&self) -> usize {
+        #[cfg(feature = "backend-libvterm")]
+        {
+            self.ctx().state.read().scrollback.len()
+        }
+        #[cfg(not(feature = "backend-libvterm"))]
         0
     }
 
-    #[cfg(feature = "backend-libvterm")]
-    fn get_rows_batch(&self, start_row: i32, end_row: i32) -> Vec<Vec<Cell>> {
+    fn get_scrollback_line(&self, index: usize) -> Option<Vec<Cell>> {
+        #[cfg(feature = "backend-libvterm")]
+        {
+            let guard = self.ctx().state.read();
+            guard.scrollback.get(index).map(|line| line.cells.clone())
+        }
+        #[cfg(not(feature = "backend-libvterm"))]
+        {
+            let _ = index;
+            None
+        }
+    }
+
+    fn get_scrollback_lines_batch(&self, start_index: usize, end_index: usize) -> Vec<Vec<Cell>> {
+        #[cfg(feature = "backend-libvterm")]
+        {
+            let guard = self.ctx().state.read();
+            (start_index..end_index)
+                .filter_map(|i| guard.scrollback.get(i).map(|line| line.cells.clone()))
+                .collect()
+        }
+        #[cfg(not(feature = "backend-libvterm"))]
+        {
+            let _ = (start_index, end_index);
+            Vec::new()
+        }
+    }
+
+    fn get_screen_rows_batch(&self, start_row: u16, end_row: u16) -> Vec<Vec<Cell>> {
+        #[cfg(feature = "backend-libvterm")]
         unsafe {
             let cols = self.cols;
             (start_row..end_row)
                 .map(|row| {
-                    if row < 0 {
-                        let guard = self.ctx().state.read();
-                        let index = (-row - 1) as usize;
-                        if let Some(line) = guard.scrollback.get(index) {
-                            line.cells.clone()
-                        } else {
-                            vec![
-                                Cell {
-                                    char: ' ',
-                                    width: 1,
-                                    fg: Color::Default,
-                                    bg: Color::Default,
-                                    attrs: CellAttrs::empty(),
-                                };
-                                cols as usize
-                            ]
-                        }
-                    } else {
-                        (0..cols)
-                            .map(|col| {
-                                let mut cell = std::mem::zeroed::<vterm::VTermScreenCell>();
-                                vterm::vterm_screen_get_cell(
-                                    self.screen,
-                                    vterm::VTermPos {
-                                        row: row as c_int,
-                                        col: col as c_int,
-                                    },
-                                    &mut cell,
-                                );
+                    (0..cols)
+                        .map(|col| {
+                            let mut cell = std::mem::zeroed::<vterm::VTermScreenCell>();
+                            vterm::vterm_screen_get_cell(
+                                self.screen,
+                                vterm::VTermPos {
+                                    row: row as c_int,
+                                    col: col as c_int,
+                                },
+                                &mut cell,
+                            );
 
-                                let mut chars = ['\0'; 6];
-                                let mut i = 0;
-                                while i < 6 && cell.chars[i] != 0 {
-                                    if let Some(c) = std::char::from_u32(cell.chars[i]) {
-                                        chars[i] = c;
-                                    }
-                                    i += 1;
+                            let mut chars = ['\0'; 6];
+                            let mut i = 0;
+                            while i < 6 && cell.chars[i] != 0 {
+                                if let Some(c) = std::char::from_u32(cell.chars[i]) {
+                                    chars[i] = c;
                                 }
+                                i += 1;
+                            }
 
-                                let fg = self.convert_color_with_palette(&cell.fg);
-                                let bg = self.convert_color_with_palette(&cell.bg);
-                                let attrs = convert_vterm_attrs(&cell.attrs);
+                            let fg = self.convert_color_with_palette(&cell.fg);
+                            let bg = self.convert_color_with_palette(&cell.bg);
+                            let attrs = convert_vterm_attrs(&cell.attrs);
 
-                                Cell {
-                                    char: chars[0],
-                                    width: cell.width as u8,
-                                    fg,
-                                    bg,
-                                    attrs,
-                                }
-                            })
-                            .collect()
-                    }
+                            Cell {
+                                char: chars[0],
+                                width: cell.width as u8,
+                                fg,
+                                bg,
+                                attrs,
+                            }
+                        })
+                        .collect()
                 })
                 .collect()
+        }
+        #[cfg(not(feature = "backend-libvterm"))]
+        {
+            let _ = (start_row, end_row);
+            Vec::new()
         }
     }
 }

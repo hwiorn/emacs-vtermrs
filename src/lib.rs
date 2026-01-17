@@ -12,6 +12,7 @@ mod io;
 mod renderer;
 mod scrollback;
 mod term;
+mod terminal_state;
 #[cfg(test)]
 mod tests;
 mod utils;
@@ -566,12 +567,12 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
     force_redraw: bool,
 ) -> Result<Value<'a>> {
     let events = term.drain_events();
-    let mut sb_count = 0i64;
+    let mut scrollback_lines = Vec::new();
     let mut alt_screen_change: Option<bool> = None;
 
     for event in events {
         match event {
-            crate::event::TermEvent::ScrollbackPush => sb_count += 1,
+            crate::event::TermEvent::ScrollbackPush(line) => scrollback_lines.push(line),
             crate::event::TermEvent::AltScreenChanged(active) => alt_screen_change = Some(active),
             _ => {}
         }
@@ -593,8 +594,8 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
             }
         }
 
-        if sb_count > 0 && !renderer.is_alt_screen() {
-            renderer.add_scrollback_pending(sb_count);
+        if !scrollback_lines.is_empty() && !renderer.is_alt_screen() {
+            renderer.add_scrollback_pending(scrollback_lines.len() as i64);
         }
 
         if force_redraw && !backend.is_invalidated() {
@@ -843,12 +844,12 @@ fn do_redraw_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
     term: &Term<B>,
 ) -> Result<Value<'a>> {
     let events = term.drain_events();
-    let mut sb_count = 0i64;
+    let mut scrollback_lines = Vec::new();
     let mut alt_screen_change: Option<bool> = None;
 
     for event in events {
         match event {
-            crate::event::TermEvent::ScrollbackPush => sb_count += 1,
+            crate::event::TermEvent::ScrollbackPush(line) => scrollback_lines.push(line),
             crate::event::TermEvent::AltScreenChanged(active) => alt_screen_change = Some(active),
             _ => {}
         }
@@ -868,8 +869,8 @@ fn do_redraw_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
             }
         }
 
-        if sb_count > 0 && !renderer.is_alt_screen() {
-            renderer.add_scrollback_pending(sb_count);
+        if !scrollback_lines.is_empty() && !renderer.is_alt_screen() {
+            renderer.add_scrollback_pending(scrollback_lines.len() as i64);
         }
 
         if renderer.is_alt_screen() && damage.is_full_redraw {
@@ -913,12 +914,12 @@ fn do_redraw_char_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
     term: &Term<B>,
 ) -> Result<Value<'a>> {
     let events = term.drain_events();
-    let mut sb_count = 0i64;
+    let mut scrollback_lines = Vec::new();
     let mut alt_screen_change: Option<bool> = None;
 
     for event in events {
         match event {
-            crate::event::TermEvent::ScrollbackPush => sb_count += 1,
+            crate::event::TermEvent::ScrollbackPush(line) => scrollback_lines.push(line),
             crate::event::TermEvent::AltScreenChanged(active) => alt_screen_change = Some(active),
             _ => {}
         }
@@ -938,8 +939,8 @@ fn do_redraw_char_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
             }
         }
 
-        if sb_count > 0 && !renderer.is_alt_screen() {
-            renderer.add_scrollback_pending(sb_count);
+        if !scrollback_lines.is_empty() && !renderer.is_alt_screen() {
+            renderer.add_scrollback_pending(scrollback_lines.len() as i64);
         }
 
         if renderer.is_alt_screen() && damage.is_full_redraw {

@@ -8,6 +8,9 @@ use anyhow::Result;
 use crate::event::EventSender;
 
 #[cfg(feature = "backend-ghostty")]
+use crate::scrollback::ScrollbackLine;
+
+#[cfg(feature = "backend-ghostty")]
 pub struct GhosttyBackend {
     terminal: Terminal,
     rows: u16,
@@ -19,6 +22,7 @@ pub struct GhosttyBackend {
     event_tx: Option<EventSender>,
     default_fg: (u8, u8, u8),
     default_bg: (u8, u8, u8),
+    prev_alt_screen: bool,
 }
 
 #[cfg(not(feature = "backend-ghostty"))]
@@ -140,6 +144,58 @@ impl GhosttyBackend {
             attrs,
         }
     }
+
+    fn get_viewport_row_cells(&self, row: u16) -> Vec<Cell> {
+        let cols = self.cols;
+        let cells_data = self.terminal.get_cells_batch(row, row + 1, cols);
+
+        if cells_data.is_empty() {
+            return vec![
+                Cell {
+                    char: ' ',
+                    width: 1,
+                    fg: Color::Default,
+                    bg: Color::Default,
+                    attrs: CellAttrs::empty(),
+                };
+                cols as usize
+            ];
+        }
+
+        cells_data
+            .into_iter()
+            .map(|cell_data| {
+                let fg = self.normalize_color(cell_data.fg.r, cell_data.fg.g, cell_data.fg.b, true);
+                let bg =
+                    self.normalize_color(cell_data.bg.r, cell_data.bg.g, cell_data.bg.b, false);
+
+                let mut attrs = CellAttrs::empty();
+                if cell_data.flags & 0x02 != 0 {
+                    attrs |= CellAttrs::BOLD;
+                }
+                if cell_data.flags & 0x04 != 0 {
+                    attrs |= CellAttrs::ITALIC;
+                }
+                if cell_data.flags & 0x08 != 0 {
+                    attrs |= CellAttrs::UNDERLINE;
+                }
+                if cell_data.flags & 0x01 != 0 {
+                    attrs |= CellAttrs::REVERSE;
+                }
+                if cell_data.flags & 0x40 != 0 {
+                    attrs |= CellAttrs::STRIKE;
+                }
+
+                Cell {
+                    char: cell_data.char,
+                    width: cell_data.width,
+                    fg,
+                    bg,
+                    attrs,
+                }
+            })
+            .collect()
+    }
 }
 
 #[cfg(not(feature = "backend-ghostty"))]
@@ -168,6 +224,7 @@ impl VtBackend for GhosttyBackend {
             event_tx: None,
             default_fg: (255, 255, 255),
             default_bg: (0, 0, 0),
+            prev_alt_screen: false,
         })
     }
 
@@ -178,11 +235,46 @@ impl VtBackend for GhosttyBackend {
 
         let scrollback_delta = self.terminal.take_scrollback_delta();
         if scrollback_delta > 0 {
-            if let Some(ref tx) = self.event_tx {
-                for _ in 0..scrollback_delta {
-                    tx.send(crate::event::TermEvent::ScrollbackPush);
+            for i in 0..scrollback_delta {
+                let sb_index = (scrollback_delta - 1 - i) as u32;
+                let text = self
+                    .terminal
+                    .dump_scrollback_row(sb_index)
+                    .unwrap_or_default();
+                let styles = self
+                    .terminal
+                    .dump_scrollback_row_cell_styles(sb_index)
+                    .unwrap_or_default();
+
+                let chars: Vec<char> = text.chars().collect();
+                let cells: Vec<Cell> = (0..self.cols)
+                    .map(|col| {
+                        let c = chars.get(col as usize).copied().unwrap_or(' ');
+                        let style = styles.get(col as usize);
+                        self.make_cell_from_style(c, style)
+                    })
+                    .collect();
+
+                let line = ScrollbackLine {
+                    cells,
+                    wrapped: false,
+                };
+
+                if let Some(ref tx) = self.event_tx {
+                    tx.send(crate::event::TermEvent::ScrollbackPush(line));
                 }
             }
+        }
+
+        let current_alt_screen = self.terminal.is_alt_screen();
+        if current_alt_screen != self.prev_alt_screen {
+            if let Some(ref tx) = self.event_tx {
+                tx.send(crate::event::TermEvent::AltScreenChanged(
+                    current_alt_screen,
+                ));
+            }
+            self.prev_alt_screen = current_alt_screen;
+            self.full_redraw = true;
         }
 
         if let Ok(dirty) = self.terminal.take_dirty_viewport_rows(self.rows) {
@@ -204,25 +296,7 @@ impl VtBackend for GhosttyBackend {
             attrs: CellAttrs::empty(),
         };
 
-        if row < 0 {
-            let sb_index = (-row - 1) as u32;
-            let text = self
-                .terminal
-                .dump_scrollback_row(sb_index)
-                .unwrap_or_default();
-            let styles = self
-                .terminal
-                .dump_scrollback_row_cell_styles(sb_index)
-                .unwrap_or_default();
-
-            let chars: Vec<char> = text.chars().collect();
-            let c = chars.get(col as usize).copied().unwrap_or(' ');
-            let style = styles.get(col as usize);
-
-            return self.make_cell_from_style(c, style);
-        }
-
-        if row >= self.rows as i32 {
+        if row < 0 || row >= self.rows as i32 {
             return empty_cell;
         }
 
@@ -258,6 +332,18 @@ impl VtBackend for GhosttyBackend {
     }
 
     fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/tmp/vtermrs-render.log")
+        {
+            use std::io::Write;
+            let _ = writeln!(
+                f,
+                "[ghostty resize] {}x{} -> {}x{}, setting full_redraw=true",
+                self.rows, self.cols, rows, cols
+            );
+        }
         self.terminal
             .resize(cols, rows)
             .map_err(|e| anyhow::anyhow!("Failed to resize terminal: {}", e))?;
@@ -329,6 +415,19 @@ impl VtBackend for GhosttyBackend {
     }
 
     fn clear_damage(&mut self) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/tmp/vtermrs-render.log")
+        {
+            use std::io::Write;
+            let _ = writeln!(
+                f,
+                "[ghostty clear_damage] full_redraw was {}, dirty_rows count was {}",
+                self.full_redraw,
+                self.dirty_rows.len()
+            );
+        }
         self.dirty_rows.clear();
         self.full_redraw = false;
     }
@@ -423,45 +522,157 @@ impl VtBackend for GhosttyBackend {
         self.cols
     }
 
-    fn supports_scrollback(&self) -> bool {
+    fn get_screen_cell(&self, row: u16, col: u16) -> Cell {
+        let empty_cell = Cell {
+            char: ' ',
+            width: 1,
+            fg: Color::Default,
+            bg: Color::Default,
+            attrs: CellAttrs::empty(),
+        };
+
+        if row >= self.rows {
+            return empty_cell;
+        }
+
+        let cell_data = self.terminal.get_cell_at(row, col);
+
+        let fg = self.normalize_color(cell_data.fg.r, cell_data.fg.g, cell_data.fg.b, true);
+        let bg = self.normalize_color(cell_data.bg.r, cell_data.bg.g, cell_data.bg.b, false);
+
+        let mut attrs = CellAttrs::empty();
+        if cell_data.flags & 0x02 != 0 {
+            attrs |= CellAttrs::BOLD;
+        }
+        if cell_data.flags & 0x04 != 0 {
+            attrs |= CellAttrs::ITALIC;
+        }
+        if cell_data.flags & 0x08 != 0 {
+            attrs |= CellAttrs::UNDERLINE;
+        }
+        if cell_data.flags & 0x01 != 0 {
+            attrs |= CellAttrs::REVERSE;
+        }
+        if cell_data.flags & 0x40 != 0 {
+            attrs |= CellAttrs::STRIKE;
+        }
+
+        Cell {
+            char: cell_data.char,
+            width: cell_data.width,
+            fg,
+            bg,
+            attrs,
+        }
+    }
+
+    fn is_screen_eol(&self, row: u16, col: u16) -> bool {
+        if row >= self.rows {
+            return true;
+        }
+
+        let row_text = self.terminal.dump_viewport_row(row).unwrap_or_default();
+        let chars: Vec<char> = row_text.chars().collect();
+
+        for i in (col as usize)..chars.len() {
+            if chars.get(i).copied().unwrap_or(' ') != ' ' {
+                return false;
+            }
+        }
         true
+    }
+
+    fn is_alt_screen(&self) -> bool {
+        self.terminal.is_alt_screen()
     }
 
     fn scrollback_len(&self) -> usize {
         self.terminal.scrollback_len() as usize
     }
 
-    fn get_rows_batch(&self, start_row: i32, end_row: i32) -> Vec<Vec<Cell>> {
-        let cols = self.cols;
-
-        if start_row < 0 {
-            return (start_row..end_row)
-                .map(|row| {
-                    let sb_index = (-row - 1) as u32;
-                    let text = self
-                        .terminal
-                        .dump_scrollback_row(sb_index)
-                        .unwrap_or_default();
-                    let styles = self
-                        .terminal
-                        .dump_scrollback_row_cell_styles(sb_index)
-                        .unwrap_or_default();
-                    let chars: Vec<char> = text.chars().collect();
-
-                    (0..cols as usize)
-                        .map(|col| {
-                            let c = chars.get(col).copied().unwrap_or(' ');
-                            let style = styles.get(col);
-                            self.make_cell_from_style(c, style)
-                        })
-                        .collect()
-                })
-                .collect();
+    fn get_scrollback_line(&self, index: usize) -> Option<Vec<Cell>> {
+        let sb_len = self.terminal.scrollback_len() as usize;
+        if index >= sb_len {
+            return None;
         }
 
-        let cells_data = self
+        let sb_index = (sb_len - 1 - index) as u32;
+        let text = self
             .terminal
-            .get_cells_batch(start_row as u16, end_row as u16, cols);
+            .dump_scrollback_row(sb_index)
+            .unwrap_or_default();
+        let styles = self
+            .terminal
+            .dump_scrollback_row_cell_styles(sb_index)
+            .unwrap_or_default();
+
+        let chars: Vec<char> = text.chars().collect();
+        let cells: Vec<Cell> = (0..self.cols)
+            .map(|col| {
+                let c = chars.get(col as usize).copied().unwrap_or(' ');
+                let style = styles.get(col as usize);
+                self.make_cell_from_style(c, style)
+            })
+            .collect();
+
+        Some(cells)
+    }
+
+    fn get_scrollback_lines_batch(&self, start_index: usize, end_index: usize) -> Vec<Vec<Cell>> {
+        let sb_len = self.terminal.scrollback_len() as usize;
+        let cols = self.cols;
+
+        (start_index..end_index)
+            .filter_map(|index| {
+                if index >= sb_len {
+                    return None;
+                }
+
+                let sb_index = (sb_len - 1 - index) as u32;
+                let text = self
+                    .terminal
+                    .dump_scrollback_row(sb_index)
+                    .unwrap_or_default();
+                let styles = self
+                    .terminal
+                    .dump_scrollback_row_cell_styles(sb_index)
+                    .unwrap_or_default();
+
+                let chars: Vec<char> = text.chars().collect();
+                let cells: Vec<Cell> = (0..cols)
+                    .map(|col| {
+                        let c = chars.get(col as usize).copied().unwrap_or(' ');
+                        let style = styles.get(col as usize);
+                        self.make_cell_from_style(c, style)
+                    })
+                    .collect();
+
+                Some(cells)
+            })
+            .collect()
+    }
+
+    fn get_screen_rows_batch(&self, start_row: u16, end_row: u16) -> Vec<Vec<Cell>> {
+        let cols = self.cols;
+
+        let cells_data = self.terminal.get_cells_batch(start_row, end_row, cols);
+
+        if start_row == 0 && !cells_data.is_empty() {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("/tmp/vtermrs-render.log")
+            {
+                use std::io::Write;
+                let _ = writeln!(
+                    f,
+                    "[get_cells_batch] screen rows {}-{}, cells_data.len()={}",
+                    start_row,
+                    end_row,
+                    cells_data.len()
+                );
+            }
+        }
 
         if cells_data.is_empty() {
             return (start_row..end_row)
@@ -540,7 +751,7 @@ impl VtBackend for GhosttyBackend {
         Ok(())
     }
 
-    fn get_cell(&self, _row: i32, _col: u16) -> Cell {
+    fn get_screen_cell(&self, _row: u16, _col: u16) -> Cell {
         Cell {
             char: ' ',
             width: 1,
@@ -560,7 +771,7 @@ impl VtBackend for GhosttyBackend {
         CursorPos { row: 0, col: 0 }
     }
 
-    fn is_eol(&self, _row: i32, _col: u16) -> bool {
+    fn is_screen_eol(&self, _row: u16, _col: u16) -> bool {
         false
     }
 

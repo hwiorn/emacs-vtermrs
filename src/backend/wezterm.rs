@@ -5,6 +5,9 @@ use anyhow::Result;
 use crate::event::{EventSender, TermEvent};
 
 #[cfg(feature = "backend-wezterm")]
+use crate::scrollback::ScrollbackLine;
+
+#[cfg(feature = "backend-wezterm")]
 use std::sync::Arc;
 
 #[cfg(feature = "backend-wezterm")]
@@ -38,6 +41,7 @@ pub struct WeztermBackend {
     prev_scrollback_len: usize,
     damage: DamageRegion,
     last_render_seqno: usize,
+    prev_alt_screen: bool,
 }
 
 #[cfg(not(feature = "backend-wezterm"))]
@@ -123,14 +127,16 @@ impl WeztermBackend {
         let screen = terminal.screen();
         let visible_range = 0..(self.rows as isize);
         let changed_rows = screen.get_changed_stable_rows(visible_range, self.last_render_seqno);
+        let cursor_row = terminal.cursor_pos().y as u16;
 
         drop(terminal);
         self.last_render_seqno = current_seqno;
 
         if changed_rows.is_empty() {
+            // Even if no rows changed, always include cursor row
             self.damage = DamageRegion {
-                start_row: self.rows,
-                end_row: 0,
+                start_row: cursor_row,
+                end_row: (cursor_row + 1).min(self.rows),
                 is_full_redraw: false,
             };
         } else if changed_rows.len() as u16 >= self.rows / 2 {
@@ -142,9 +148,12 @@ impl WeztermBackend {
         } else {
             let min_row = *changed_rows.iter().min().unwrap_or(&0) as u16;
             let max_row = (*changed_rows.iter().max().unwrap_or(&0) + 1) as u16;
+            // Always include cursor row in damage region
+            let min_with_cursor = min_row.min(cursor_row);
+            let max_with_cursor = max_row.max(cursor_row + 1);
             self.damage = DamageRegion {
-                start_row: min_row,
-                end_row: max_row.min(self.rows),
+                start_row: min_with_cursor,
+                end_row: max_with_cursor.min(self.rows),
                 is_full_redraw: false,
             };
         }
@@ -193,6 +202,7 @@ impl VtBackend for WeztermBackend {
                 is_full_redraw: true,
             },
             last_render_seqno: 0,
+            prev_alt_screen: false,
         })
     }
 
@@ -205,11 +215,105 @@ impl VtBackend for WeztermBackend {
             let visible_rows = terminal.get_size().rows;
             let actual_scrollback = current_scrollback.saturating_sub(visible_rows);
 
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("/tmp/vtermrs-render.log")
+            {
+                use std::io::Write;
+                let _ = writeln!(
+                    f,
+                    "[wezterm process_input] current_sb={}, visible={}, actual={}, prev={}",
+                    current_scrollback, visible_rows, actual_scrollback, self.prev_scrollback_len
+                );
+            }
+
             if actual_scrollback > self.prev_scrollback_len {
                 let delta = actual_scrollback - self.prev_scrollback_len;
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open("/tmp/vtermrs-render.log")
+                {
+                    use std::io::Write;
+                    let _ = writeln!(
+                        f,
+                        "[wezterm process_input] scrollback_delta={}, actual={}, prev={}, visible_rows={}",
+                        delta, actual_scrollback, self.prev_scrollback_len, visible_rows
+                    );
+                }
+
+                let screen = terminal.screen_mut();
+                let mut lines_to_send = Vec::with_capacity(delta);
+
+                for i in (0..delta).rev() {
+                    let row_index = -(i as i32 + 1);
+                    let phys_row = screen.scrollback_or_visible_row(row_index);
+                    let line = screen.line_mut(phys_row);
+
+                    // Debug: log first 40 chars of this line
+                    let first_chars: String = (0..40.min(line.len()))
+                        .filter_map(|col| line.get_cell(col).and_then(|c| c.str().chars().next()))
+                        .collect();
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open("/tmp/vtermrs-render.log")
+                    {
+                        use std::io::Write;
+                        let _ = writeln!(
+                            f,
+                            "[wezterm read] i={}, row_index={}, phys_row={}, content={:?}",
+                            i,
+                            row_index,
+                            phys_row,
+                            first_chars.trim()
+                        );
+                    }
+
+                    let cells: Vec<Cell> = (0..self.cols)
+                        .map(|col| {
+                            if col as usize >= line.len() {
+                                return Cell {
+                                    char: ' ',
+                                    width: 1,
+                                    fg: Color::Default,
+                                    bg: Color::Default,
+                                    attrs: CellAttrs::empty(),
+                                };
+                            }
+                            match line.get_cell(col as usize) {
+                                Some(c) => {
+                                    let ch = c.str().chars().next().unwrap_or(' ');
+                                    let attrs = c.attrs();
+                                    Cell {
+                                        char: ch,
+                                        width: c.width() as u8,
+                                        fg: Self::convert_color(attrs.foreground()),
+                                        bg: Self::convert_color(attrs.background()),
+                                        attrs: Self::convert_attrs(attrs),
+                                    }
+                                }
+                                None => Cell {
+                                    char: ' ',
+                                    width: 1,
+                                    fg: Color::Default,
+                                    bg: Color::Default,
+                                    attrs: CellAttrs::empty(),
+                                },
+                            }
+                        })
+                        .collect();
+
+                    lines_to_send.push(ScrollbackLine {
+                        cells,
+                        wrapped: false,
+                    });
+                }
+
                 drop(terminal);
-                for _ in 0..delta {
-                    self.send_event(TermEvent::ScrollbackPush);
+                for line in lines_to_send {
+                    self.send_event(TermEvent::ScrollbackPush(line));
                 }
                 self.prev_scrollback_len = actual_scrollback;
                 self.damage = DamageRegion {
@@ -222,38 +326,56 @@ impl VtBackend for WeztermBackend {
             }
         }
 
+        {
+            let terminal = self.terminal.read();
+            let current_alt_screen = terminal.is_alt_screen_active();
+            if current_alt_screen != self.prev_alt_screen {
+                drop(terminal);
+                self.send_event(TermEvent::AltScreenChanged(current_alt_screen));
+                self.prev_alt_screen = current_alt_screen;
+                self.damage = DamageRegion {
+                    start_row: 0,
+                    end_row: self.rows,
+                    is_full_redraw: true,
+                };
+            }
+        }
+
         self.compute_damage();
         self.is_invalidated = true;
         Ok(())
     }
 
     fn get_cell(&self, row: i32, col: u16) -> Cell {
+        if row < 0 {
+            return Cell {
+                char: ' ',
+                width: 1,
+                fg: Color::Default,
+                bg: Color::Default,
+                attrs: CellAttrs::empty(),
+            };
+        }
+
         let mut terminal = self.terminal.write();
-        let _visible_rows = terminal.get_size().rows;
-        let _total_rows = terminal.screen().scrollback_rows();
-
-        let visible_row_index: i64 = if row < 0 {
-            let sb_index = (-row - 1) as usize;
-            if sb_index >= self.prev_scrollback_len {
-                return Cell {
-                    char: ' ',
-                    width: 1,
-                    fg: Color::Default,
-                    bg: Color::Default,
-                    attrs: CellAttrs::empty(),
-                };
-            }
-            -((sb_index + 1) as i64)
-        } else {
-            row as i64
-        };
-
         let screen = terminal.screen_mut();
-        let cell = screen.get_cell(col as usize, visible_row_index);
+        let phys_row = screen.scrollback_or_visible_row(row);
+        let line = screen.line_mut(phys_row);
 
+        if col as usize >= line.len() {
+            return Cell {
+                char: ' ',
+                width: 1,
+                fg: Color::Default,
+                bg: Color::Default,
+                attrs: CellAttrs::empty(),
+            };
+        }
+
+        let cell = line.get_cell(col as usize);
         match cell {
             Some(c) => {
-                let ch = c.str().chars().next().unwrap_or(' ');
+                let ch: char = c.str().chars().next().unwrap_or(' ');
                 let attrs = c.attrs();
 
                 Cell {
@@ -446,46 +568,200 @@ impl VtBackend for WeztermBackend {
         self.cols
     }
 
-    fn supports_scrollback(&self) -> bool {
+    fn get_screen_cell(&self, row: u16, col: u16) -> Cell {
+        let mut terminal = self.terminal.write();
+        let screen = terminal.screen_mut();
+        let phys_row = screen.scrollback_or_visible_row(row as i32);
+        let line = screen.line_mut(phys_row);
+
+        if col as usize >= line.len() {
+            return Cell {
+                char: ' ',
+                width: 1,
+                fg: Color::Default,
+                bg: Color::Default,
+                attrs: CellAttrs::empty(),
+            };
+        }
+
+        let cell = line.get_cell(col as usize);
+        match cell {
+            Some(c) => {
+                let ch: char = c.str().chars().next().unwrap_or(' ');
+                let attrs = c.attrs();
+
+                Cell {
+                    char: ch,
+                    width: c.width() as u8,
+                    fg: Self::convert_color(attrs.foreground()),
+                    bg: Self::convert_color(attrs.background()),
+                    attrs: Self::convert_attrs(attrs),
+                }
+            }
+            None => Cell {
+                char: ' ',
+                width: 1,
+                fg: Color::Default,
+                bg: Color::Default,
+                attrs: CellAttrs::empty(),
+            },
+        }
+    }
+
+    fn is_screen_eol(&self, row: u16, col: u16) -> bool {
+        let mut terminal = self.terminal.write();
+        let screen = terminal.screen_mut();
+
+        for c in col as usize..self.cols as usize {
+            if let Some(cell) = screen.get_cell(c, row as i64) {
+                let ch = cell.str().chars().next().unwrap_or(' ');
+                if ch != ' ' && ch != '\0' {
+                    return false;
+                }
+            }
+        }
         true
+    }
+
+    fn is_alt_screen(&self) -> bool {
+        let terminal = self.terminal.read();
+        terminal.is_alt_screen_active()
     }
 
     fn scrollback_len(&self) -> usize {
         self.prev_scrollback_len
     }
 
-    fn get_rows_batch(&self, start_row: i32, end_row: i32) -> Vec<Vec<Cell>> {
+    fn get_scrollback_line(&self, index: usize) -> Option<Vec<Cell>> {
         let mut terminal = self.terminal.write();
         let screen = terminal.screen_mut();
+        let sb_len = self.prev_scrollback_len;
+
+        if index >= sb_len {
+            return None;
+        }
+
+        let row_index = -((sb_len - index) as i32);
+        let phys_row = screen.scrollback_or_visible_row(row_index);
+        let line = screen.line_mut(phys_row);
+
+        let cols = self.cols;
+        let cells: Vec<Cell> = (0..cols)
+            .map(|col| {
+                if col as usize >= line.len() {
+                    return Cell {
+                        char: ' ',
+                        width: 1,
+                        fg: Color::Default,
+                        bg: Color::Default,
+                        attrs: CellAttrs::empty(),
+                    };
+                }
+                match line.get_cell(col as usize) {
+                    Some(c) => {
+                        let ch: char = c.str().chars().next().unwrap_or(' ');
+                        let attrs = c.attrs();
+                        Cell {
+                            char: ch,
+                            width: c.width() as u8,
+                            fg: Self::convert_color(attrs.foreground()),
+                            bg: Self::convert_color(attrs.background()),
+                            attrs: Self::convert_attrs(attrs),
+                        }
+                    }
+                    None => Cell {
+                        char: ' ',
+                        width: 1,
+                        fg: Color::Default,
+                        bg: Color::Default,
+                        attrs: CellAttrs::empty(),
+                    },
+                }
+            })
+            .collect();
+
+        Some(cells)
+    }
+
+    fn get_scrollback_lines_batch(&self, start_index: usize, end_index: usize) -> Vec<Vec<Cell>> {
+        let mut terminal = self.terminal.write();
+        let screen = terminal.screen_mut();
+        let sb_len = self.prev_scrollback_len;
         let cols = self.cols;
 
-        (start_row..end_row)
-            .map(|row| {
-                let visible_row_index: i64 = if row < 0 {
-                    let sb_index = (-row - 1) as usize;
-                    if sb_index >= self.prev_scrollback_len {
-                        return vec![
-                            Cell {
+        (start_index..end_index)
+            .filter_map(|index| {
+                if index >= sb_len {
+                    return None;
+                }
+
+                let row_index = -((sb_len - index) as i32);
+                let phys_row = screen.scrollback_or_visible_row(row_index);
+                let line = screen.line_mut(phys_row);
+
+                let cells: Vec<Cell> = (0..cols)
+                    .map(|col| {
+                        if col as usize >= line.len() {
+                            return Cell {
                                 char: ' ',
                                 width: 1,
                                 fg: Color::Default,
                                 bg: Color::Default,
                                 attrs: CellAttrs::empty(),
                             };
-                            cols as usize
-                        ];
-                    }
-                    -((sb_index + 1) as i64)
-                } else {
-                    row as i64
-                };
+                        }
+                        match line.get_cell(col as usize) {
+                            Some(c) => {
+                                let ch: char = c.str().chars().next().unwrap_or(' ');
+                                let attrs = c.attrs();
+                                Cell {
+                                    char: ch,
+                                    width: c.width() as u8,
+                                    fg: Self::convert_color(attrs.foreground()),
+                                    bg: Self::convert_color(attrs.background()),
+                                    attrs: Self::convert_attrs(attrs),
+                                }
+                            }
+                            None => Cell {
+                                char: ' ',
+                                width: 1,
+                                fg: Color::Default,
+                                bg: Color::Default,
+                                attrs: CellAttrs::empty(),
+                            },
+                        }
+                    })
+                    .collect();
+
+                Some(cells)
+            })
+            .collect()
+    }
+
+    fn get_screen_rows_batch(&self, start_row: u16, end_row: u16) -> Vec<Vec<Cell>> {
+        let cols = self.cols;
+        let mut terminal = self.terminal.write();
+        let screen = terminal.screen_mut();
+
+        (start_row..end_row)
+            .map(|row| {
+                let phys_row = screen.scrollback_or_visible_row(row as i32);
+                let line = screen.line_mut(phys_row);
 
                 (0..cols)
                     .map(|col| {
-                        let cell = screen.get_cell(col as usize, visible_row_index);
-                        match cell {
+                        if col as usize >= line.len() {
+                            return Cell {
+                                char: ' ',
+                                width: 1,
+                                fg: Color::Default,
+                                bg: Color::Default,
+                                attrs: CellAttrs::empty(),
+                            };
+                        }
+                        match line.get_cell(col as usize) {
                             Some(c) => {
-                                let ch = c.str().chars().next().unwrap_or(' ');
+                                let ch: char = c.str().chars().next().unwrap_or(' ');
                                 let attrs = c.attrs();
                                 Cell {
                                     char: ch,
@@ -520,7 +796,7 @@ impl VtBackend for WeztermBackend {
         Ok(())
     }
 
-    fn get_cell(&self, _row: i32, _col: u16) -> Cell {
+    fn get_screen_cell(&self, _row: u16, _col: u16) -> Cell {
         Cell {
             char: ' ',
             width: 1,
@@ -540,7 +816,7 @@ impl VtBackend for WeztermBackend {
         CursorPos { row: 0, col: 0 }
     }
 
-    fn is_eol(&self, _row: i32, _col: u16) -> bool {
+    fn is_screen_eol(&self, _row: u16, _col: u16) -> bool {
         false
     }
 

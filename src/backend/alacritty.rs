@@ -54,7 +54,7 @@ impl VtBackend for AlacrittyBackend {
         Ok(())
     }
 
-    fn get_cell(&self, row: i32, col: u16) -> Cell {
+    fn get_screen_cell(&self, row: u16, col: u16) -> Cell {
         #[cfg(feature = "backend-alacritty")]
         {
             use alacritty_terminal::index::{Column, Line};
@@ -63,8 +63,7 @@ impl VtBackend for AlacrittyBackend {
             let term = self.term.read();
             let grid = term.grid();
 
-            // Convert to alacritty's coordinate system
-            let line = Line(row);
+            let line = Line(row as i32);
             let column = Column(col as usize);
 
             if let Some(cell) = grid.get(line).and_then(|row| row.get(column)) {
@@ -129,9 +128,7 @@ impl VtBackend for AlacrittyBackend {
         CursorPos { row: 0, col: 0 }
     }
 
-    fn is_eol(&self, row: i32, col: u16) -> bool {
-        // Alacritty doesn't have explicit EOL markers
-        // We can check if all cells after this position are spaces
+    fn is_screen_eol(&self, _row: u16, _col: u16) -> bool {
         false
     }
 
