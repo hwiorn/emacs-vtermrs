@@ -690,8 +690,14 @@ fn get_scrollback_slice<'a>(
             last_attrs = cell.attrs;
             first_cell = false;
 
-            let ch = if cell.char == '\0' { ' ' } else { cell.char };
-            text.push(ch);
+            for i in 0..cell.char_count as usize {
+                let ch = if cell.chars[i] == '\0' {
+                    ' '
+                } else {
+                    cell.chars[i]
+                };
+                text.push(ch);
+            }
         }
 
         let face = BatchRenderer::build_face_string_static(&last_fg, &last_bg, &last_attrs);

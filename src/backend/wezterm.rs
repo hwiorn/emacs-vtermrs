@@ -225,13 +225,7 @@ impl VtBackend for WeztermBackend {
                 let cols = self.cols as usize;
 
                 // Pre-allocate empty cell to avoid repeated construction
-                let empty_cell = Cell {
-                    char: ' ',
-                    width: 1,
-                    fg: Color::Default,
-                    bg: Color::Default,
-                    attrs: CellAttrs::empty(),
-                };
+                let empty_cell = Cell::new(' ');
 
                 for i in (0..delta).rev() {
                     let row_index = -(i as i32 + 1);
@@ -246,11 +240,17 @@ impl VtBackend for WeztermBackend {
                         if col >= cols {
                             break;
                         }
-                        let ch = cell_ref.str().chars().next().unwrap_or(' ');
+                        let mut chars = ['\0'; 6];
+                        let mut char_count = 0;
+                        for ch in cell_ref.str().chars().take(6) {
+                            chars[char_count] = ch;
+                            char_count += 1;
+                        }
                         let attrs = cell_ref.attrs();
                         let width = cell_ref.width() as u8;
                         cells.push(Cell {
-                            char: ch,
+                            chars,
+                            char_count: char_count as u8,
                             width,
                             fg: Self::convert_color(attrs.foreground()),
                             bg: Self::convert_color(attrs.background()),
@@ -304,13 +304,7 @@ impl VtBackend for WeztermBackend {
 
     fn get_cell(&self, row: i32, col: u16) -> Cell {
         if row < 0 {
-            return Cell {
-                char: ' ',
-                width: 1,
-                fg: Color::Default,
-                bg: Color::Default,
-                attrs: CellAttrs::empty(),
-            };
+            return Cell::new(' ');
         }
 
         let mut terminal = self.terminal.write();
@@ -319,36 +313,30 @@ impl VtBackend for WeztermBackend {
         let line = screen.line_mut(phys_row);
 
         if col as usize >= line.len() {
-            return Cell {
-                char: ' ',
-                width: 1,
-                fg: Color::Default,
-                bg: Color::Default,
-                attrs: CellAttrs::empty(),
-            };
+            return Cell::new(' ');
         }
 
         let cell = line.get_cell(col as usize);
         match cell {
             Some(c) => {
-                let ch: char = c.str().chars().next().unwrap_or(' ');
+                let mut chars = ['\0'; 6];
+                let mut char_count = 0;
+                for ch in c.str().chars().take(6) {
+                    chars[char_count] = ch;
+                    char_count += 1;
+                }
                 let attrs = c.attrs();
 
                 Cell {
-                    char: ch,
+                    chars,
+                    char_count: char_count as u8,
                     width: c.width() as u8,
                     fg: Self::convert_color(attrs.foreground()),
                     bg: Self::convert_color(attrs.background()),
                     attrs: Self::convert_attrs(attrs),
                 }
             }
-            None => Cell {
-                char: ' ',
-                width: 1,
-                fg: Color::Default,
-                bg: Color::Default,
-                attrs: CellAttrs::empty(),
-            },
+            None => Cell::new(' '),
         }
     }
 
@@ -531,36 +519,30 @@ impl VtBackend for WeztermBackend {
         let line = screen.line_mut(phys_row);
 
         if col as usize >= line.len() {
-            return Cell {
-                char: ' ',
-                width: 1,
-                fg: Color::Default,
-                bg: Color::Default,
-                attrs: CellAttrs::empty(),
-            };
+            return Cell::new(' ');
         }
 
         let cell = line.get_cell(col as usize);
         match cell {
             Some(c) => {
-                let ch: char = c.str().chars().next().unwrap_or(' ');
+                let mut chars = ['\0'; 6];
+                let mut char_count = 0;
+                for ch in c.str().chars().take(6) {
+                    chars[char_count] = ch;
+                    char_count += 1;
+                }
                 let attrs = c.attrs();
 
                 Cell {
-                    char: ch,
+                    chars,
+                    char_count: char_count as u8,
                     width: c.width() as u8,
                     fg: Self::convert_color(attrs.foreground()),
                     bg: Self::convert_color(attrs.background()),
                     attrs: Self::convert_attrs(attrs),
                 }
             }
-            None => Cell {
-                char: ' ',
-                width: 1,
-                fg: Color::Default,
-                bg: Color::Default,
-                attrs: CellAttrs::empty(),
-            },
+            None => Cell::new(' '),
         }
     }
 
@@ -597,33 +579,27 @@ impl VtBackend for WeztermBackend {
                 (0..cols)
                     .map(|col| {
                         if col as usize >= line.len() {
-                            return Cell {
-                                char: ' ',
-                                width: 1,
-                                fg: Color::Default,
-                                bg: Color::Default,
-                                attrs: CellAttrs::empty(),
-                            };
+                            return Cell::new(' ');
                         }
                         match line.get_cell(col as usize) {
                             Some(c) => {
-                                let ch: char = c.str().chars().next().unwrap_or(' ');
+                                let mut chars = ['\0'; 6];
+                                let mut char_count = 0;
+                                for ch in c.str().chars().take(6) {
+                                    chars[char_count] = ch;
+                                    char_count += 1;
+                                }
                                 let attrs = c.attrs();
                                 Cell {
-                                    char: ch,
+                                    chars,
+                                    char_count: char_count as u8,
                                     width: c.width() as u8,
                                     fg: Self::convert_color(attrs.foreground()),
                                     bg: Self::convert_color(attrs.background()),
                                     attrs: Self::convert_attrs(attrs),
                                 }
                             }
-                            None => Cell {
-                                char: ' ',
-                                width: 1,
-                                fg: Color::Default,
-                                bg: Color::Default,
-                                attrs: CellAttrs::empty(),
-                            },
+                            None => Cell::new(' '),
                         }
                     })
                     .collect()

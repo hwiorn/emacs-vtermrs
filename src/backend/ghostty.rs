@@ -137,7 +137,12 @@ impl GhosttyBackend {
         };
 
         Cell {
-            char: c,
+            chars: {
+                let mut chars = ['\0'; 6];
+                chars[0] = c;
+                chars
+            },
+            char_count: 1,
             width: 1,
             fg,
             bg,
@@ -150,16 +155,7 @@ impl GhosttyBackend {
         let cells_data = self.terminal.get_cells_batch(row, row + 1, cols);
 
         if cells_data.is_empty() {
-            return vec![
-                Cell {
-                    char: ' ',
-                    width: 1,
-                    fg: Color::Default,
-                    bg: Color::Default,
-                    attrs: CellAttrs::empty(),
-                };
-                cols as usize
-            ];
+            return vec![Cell::new(' '); cols as usize];
         }
 
         cells_data
@@ -186,8 +182,11 @@ impl GhosttyBackend {
                     attrs |= CellAttrs::STRIKE;
                 }
 
+                let mut chars = ['\0'; 6];
+                chars[0] = cell_data.char;
                 Cell {
-                    char: cell_data.char,
+                    chars,
+                    char_count: 1,
                     width: cell_data.width,
                     fg,
                     bg,
@@ -288,16 +287,8 @@ impl VtBackend for GhosttyBackend {
     }
 
     fn get_cell(&self, row: i32, col: u16) -> Cell {
-        let empty_cell = Cell {
-            char: ' ',
-            width: 1,
-            fg: Color::Default,
-            bg: Color::Default,
-            attrs: CellAttrs::empty(),
-        };
-
         if row < 0 || row >= self.rows as i32 {
-            return empty_cell;
+            return Cell::new(' ');
         }
 
         let cell_data = self.terminal.get_cell_at(row as u16, col);
@@ -322,8 +313,11 @@ impl VtBackend for GhosttyBackend {
             attrs |= CellAttrs::STRIKE;
         }
 
+        let mut chars = ['\0'; 6];
+        chars[0] = cell_data.char;
         Cell {
-            char: cell_data.char,
+            chars,
+            char_count: 1,
             width: cell_data.width,
             fg,
             bg,
@@ -523,16 +517,8 @@ impl VtBackend for GhosttyBackend {
     }
 
     fn get_screen_cell(&self, row: u16, col: u16) -> Cell {
-        let empty_cell = Cell {
-            char: ' ',
-            width: 1,
-            fg: Color::Default,
-            bg: Color::Default,
-            attrs: CellAttrs::empty(),
-        };
-
         if row >= self.rows {
-            return empty_cell;
+            return Cell::new(' ');
         }
 
         let cell_data = self.terminal.get_cell_at(row, col);
@@ -557,8 +543,11 @@ impl VtBackend for GhosttyBackend {
             attrs |= CellAttrs::STRIKE;
         }
 
+        let mut chars = ['\0'; 6];
+        chars[0] = cell_data.char;
         Cell {
-            char: cell_data.char,
+            chars,
+            char_count: 1,
             width: cell_data.width,
             fg,
             bg,
@@ -610,18 +599,7 @@ impl VtBackend for GhosttyBackend {
 
         if cells_data.is_empty() {
             return (start_row..end_row)
-                .map(|_| {
-                    vec![
-                        Cell {
-                            char: ' ',
-                            width: 1,
-                            fg: Color::Default,
-                            bg: Color::Default,
-                            attrs: CellAttrs::empty(),
-                        };
-                        cols as usize
-                    ]
-                })
+                .map(|_| vec![Cell::new(' '); cols as usize])
                 .collect();
         }
 
@@ -661,8 +639,11 @@ impl VtBackend for GhosttyBackend {
                             attrs |= CellAttrs::STRIKE;
                         }
 
+                        let mut chars = ['\0'; 6];
+                        chars[0] = cell_data.char;
                         Cell {
-                            char: cell_data.char,
+                            chars,
+                            char_count: 1,
                             width: cell_data.width,
                             fg,
                             bg,
@@ -686,13 +667,7 @@ impl VtBackend for GhosttyBackend {
     }
 
     fn get_screen_cell(&self, _row: u16, _col: u16) -> Cell {
-        Cell {
-            char: ' ',
-            width: 1,
-            fg: Color::Default,
-            bg: Color::Default,
-            attrs: CellAttrs::empty(),
-        }
+        Cell::new(' ')
     }
 
     fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {

@@ -415,12 +415,12 @@ impl VtBackend for LibvtermBackend {
             );
 
             let mut chars = ['\0'; 6];
-            let mut i = 0;
-            while i < 6 && cell.chars[i] != 0 {
-                if let Some(c) = std::char::from_u32(cell.chars[i]) {
-                    chars[i] = c;
+            let mut char_count = 0;
+            while char_count < 6 && cell.chars[char_count] != 0 {
+                if let Some(c) = std::char::from_u32(cell.chars[char_count]) {
+                    chars[char_count] = c;
                 }
-                i += 1;
+                char_count += 1;
             }
 
             let fg = self.convert_color_with_palette(&cell.fg);
@@ -428,7 +428,8 @@ impl VtBackend for LibvtermBackend {
             let attrs = convert_vterm_attrs(&cell.attrs);
 
             Cell {
-                char: chars[0],
+                chars,
+                char_count: char_count as u8,
                 width: cell.width as u8,
                 fg,
                 bg,
@@ -436,13 +437,7 @@ impl VtBackend for LibvtermBackend {
             }
         }
         #[cfg(not(feature = "backend-libvterm"))]
-        Cell {
-            char: ' ',
-            width: 1,
-            fg: Color::Default,
-            bg: Color::Default,
-            attrs: CellAttrs::empty(),
-        }
+        Cell::new(' ')
     }
 
     fn get_cell(&self, row: i32, col: u16) -> Cell {
@@ -457,24 +452,12 @@ impl VtBackend for LibvtermBackend {
                         return line.cells[col as usize].clone();
                     }
                 }
-                return Cell {
-                    char: ' ',
-                    width: 1,
-                    fg: Color::Default,
-                    bg: Color::Default,
-                    attrs: CellAttrs::empty(),
-                };
+                return Cell::new(' ');
             }
             self.get_screen_cell(row as u16, col)
         }
         #[cfg(not(feature = "backend-libvterm"))]
-        Cell {
-            char: ' ',
-            width: 1,
-            fg: Color::Default,
-            bg: Color::Default,
-            attrs: CellAttrs::empty(),
-        }
+        Cell::new(' ')
     }
 
     fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
@@ -526,7 +509,8 @@ impl VtBackend for LibvtermBackend {
                     // Actually is_eol means "rest of line is empty"
                     // We can check cells
                     for i in (col as usize)..line.cells.len() {
-                        if line.cells[i].char != ' ' && line.cells[i].char != '\0' {
+                        let ch = line.cells[i].char();
+                        if ch != ' ' && ch != '\0' {
                             return false;
                         }
                     }
@@ -676,12 +660,12 @@ impl VtBackend for LibvtermBackend {
                             );
 
                             let mut chars = ['\0'; 6];
-                            let mut i = 0;
-                            while i < 6 && cell.chars[i] != 0 {
-                                if let Some(c) = std::char::from_u32(cell.chars[i]) {
-                                    chars[i] = c;
+                            let mut char_count = 0;
+                            while char_count < 6 && cell.chars[char_count] != 0 {
+                                if let Some(c) = std::char::from_u32(cell.chars[char_count]) {
+                                    chars[char_count] = c;
                                 }
-                                i += 1;
+                                char_count += 1;
                             }
 
                             let fg = self.convert_color_with_palette(&cell.fg);
@@ -689,7 +673,8 @@ impl VtBackend for LibvtermBackend {
                             let attrs = convert_vterm_attrs(&cell.attrs);
 
                             Cell {
-                                char: chars[0],
+                                chars,
+                                char_count: char_count as u8,
                                 width: cell.width as u8,
                                 fg,
                                 bg,

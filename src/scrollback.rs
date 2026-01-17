@@ -14,16 +14,7 @@ pub struct ScrollbackLine {
 impl ScrollbackLine {
     pub fn new(cols: usize) -> Self {
         Self {
-            cells: vec![
-                Cell {
-                    char: ' ',
-                    width: 1,
-                    fg: Color::Default,
-                    bg: Color::Default,
-                    attrs: CellAttrs::empty(),
-                };
-                cols
-            ],
+            cells: vec![Cell::new(' '); cols],
             wrapped: false,
         }
     }
@@ -41,17 +32,21 @@ impl ScrollbackLine {
         let converted: Vec<Cell> = cells
             .iter()
             .map(|c| {
-                let ch = if c.chars[0] == 0 {
-                    ' '
-                } else {
-                    char::from_u32(c.chars[0]).unwrap_or(' ')
-                };
+                let mut chars = ['\0'; 6];
+                let mut char_count = 0;
+                while char_count < 6 && c.chars[char_count] != 0 {
+                    if let Some(ch) = char::from_u32(c.chars[char_count]) {
+                        chars[char_count] = ch;
+                    }
+                    char_count += 1;
+                }
 
                 let fg = convert_vterm_color_with_state(&c.fg, vterm_state);
                 let bg = convert_vterm_color_with_state(&c.bg, vterm_state);
 
                 Cell {
-                    char: ch,
+                    chars,
+                    char_count: char_count as u8,
                     width: c.width.max(1) as u8,
                     fg,
                     bg,
@@ -76,9 +71,8 @@ impl ScrollbackLine {
                 let cell = &self.cells[i];
                 let out = &mut *cells.add(i);
 
-                out.chars[0] = cell.char as u32;
-                for j in 1..6 {
-                    out.chars[j] = 0;
+                for j in 0..6 {
+                    out.chars[j] = cell.chars[j] as u32;
                 }
                 out.width = cell.width as i8;
                 out.fg = color_to_vterm(&cell.fg);
@@ -88,7 +82,9 @@ impl ScrollbackLine {
 
             for i in self.cells.len()..cols {
                 let out = &mut *cells.add(i);
-                out.chars[0] = 0;
+                for j in 0..6 {
+                    out.chars[j] = 0;
+                }
                 out.width = 1;
             }
         }
@@ -354,13 +350,13 @@ mod tests {
 
         for i in 0..5 {
             let mut line = ScrollbackLine::new(10);
-            line.cells[0].char = char::from_digit(i as u32, 10).unwrap();
+            line.cells[0].chars[0] = char::from_digit(i as u32, 10).unwrap();
             rb.push(line);
         }
 
-        assert_eq!(rb.get(0).unwrap().cells[0].char, '4');
-        assert_eq!(rb.get(1).unwrap().cells[0].char, '3');
-        assert_eq!(rb.get(4).unwrap().cells[0].char, '0');
+        assert_eq!(rb.get(0).unwrap().cells[0].chars[0], '4');
+        assert_eq!(rb.get(1).unwrap().cells[0].chars[0], '3');
+        assert_eq!(rb.get(4).unwrap().cells[0].chars[0], '0');
     }
 
     #[test]
@@ -368,12 +364,12 @@ mod tests {
         let mut rb = RingScrollback::new(5);
         for i in 0..5 {
             let mut line = ScrollbackLine::new(1);
-            line.cells[0].char = char::from_digit(i as u32, 10).unwrap();
+            line.cells[0].chars[0] = char::from_digit(i as u32, 10).unwrap();
             rb.push(line);
         }
 
         let slice = rb.get_oldest_range(1, 3);
-        let chars: Vec<char> = slice.iter().map(|l| l.cells[0].char).collect();
+        let chars: Vec<char> = slice.iter().map(|l| l.cells[0].chars[0]).collect();
         assert_eq!(chars, vec!['1', '2', '3']);
     }
 }

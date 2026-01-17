@@ -165,7 +165,7 @@ impl TerminalState {
             let sb_index = (-row - 1) as usize;
             if let Some(line) = self.scrollback.get(sb_index) {
                 for c in col as usize..line.cells.len() {
-                    let ch = line.cells[c].char;
+                    let ch = line.cells[c].char();
                     if ch != ' ' && ch != '\0' {
                         return false;
                     }
@@ -194,13 +194,7 @@ impl TerminalState {
     }
 
     fn empty_cell() -> Cell {
-        Cell {
-            char: ' ',
-            width: 1,
-            fg: Color::Default,
-            bg: Color::Default,
-            attrs: CellAttrs::empty(),
-        }
+        Cell::new(' ')
     }
 }
 
@@ -220,16 +214,12 @@ mod tests {
             let screen = (0..rows)
                 .map(|r| {
                     (0..cols)
-                        .map(|c| Cell {
-                            char: if r == 0 && c < 10 {
-                                ('A' as u8 + c as u8) as char
-                            } else {
-                                ' '
-                            },
-                            width: 1,
-                            fg: Color::Default,
-                            bg: Color::Default,
-                            attrs: CellAttrs::empty(),
+                        .map(|c| {
+                            let mut cell = Cell::new(' ');
+                            if r == 0 && c < 10 {
+                                cell.chars[0] = ('A' as u8 + c as u8) as char;
+                            }
+                            cell
                         })
                         .collect()
                 })
@@ -246,7 +236,7 @@ mod tests {
         fn set_line(&mut self, row: u16, text: &str) {
             for (col, ch) in text.chars().enumerate() {
                 if col < self.cols as usize && (row as usize) < self.screen.len() {
-                    self.screen[row as usize][col].char = ch;
+                    self.screen[row as usize][col].chars[0] = ch;
                 }
             }
         }
@@ -265,13 +255,7 @@ mod tests {
             if (row as usize) < self.screen.len() && (col as usize) < self.cols as usize {
                 self.screen[row as usize][col as usize].clone()
             } else {
-                Cell {
-                    char: ' ',
-                    width: 1,
-                    fg: Color::Default,
-                    bg: Color::Default,
-                    attrs: CellAttrs::empty(),
-                }
+                Cell::new(' ')
             }
         }
 
@@ -338,10 +322,10 @@ mod tests {
         let state = TerminalState::new(backend, 1000);
 
         let cell = state.get_cell(0, 0);
-        assert_eq!(cell.char, 'A');
+        assert_eq!(cell.char(), 'A');
 
         let cell = state.get_cell(0, 1);
-        assert_eq!(cell.char, 'B');
+        assert_eq!(cell.char(), 'B');
     }
 
     #[test]
@@ -350,16 +334,7 @@ mod tests {
         let mut state = TerminalState::new(backend, 1000);
 
         let line = ScrollbackLine {
-            cells: vec![
-                Cell {
-                    char: 'X',
-                    width: 1,
-                    fg: Color::Default,
-                    bg: Color::Default,
-                    attrs: CellAttrs::empty(),
-                };
-                80
-            ],
+            cells: vec![Cell::new('X'); 80],
             wrapped: false,
         };
 
@@ -369,7 +344,7 @@ mod tests {
         assert_eq!(state.total_lines(), 25);
 
         let cell = state.get_cell(-1, 0);
-        assert_eq!(cell.char, 'X');
+        assert_eq!(cell.char(), 'X');
     }
 
     #[test]
@@ -379,16 +354,7 @@ mod tests {
 
         for i in 0..5 {
             let line = ScrollbackLine {
-                cells: vec![
-                    Cell {
-                        char: ('0' as u8 + i) as char,
-                        width: 1,
-                        fg: Color::Default,
-                        bg: Color::Default,
-                        attrs: CellAttrs::empty(),
-                    };
-                    80
-                ],
+                cells: vec![Cell::new(('0' as u8 + i) as char); 80],
                 wrapped: false,
             };
             state.push_scrollback_line(line);
@@ -397,11 +363,11 @@ mod tests {
         assert_eq!(state.scrollback_len(), 5);
 
         // row=-1 is most recent (pushed last = '4')
-        assert_eq!(state.get_cell(-1, 0).char, '4');
+        assert_eq!(state.get_cell(-1, 0).char(), '4');
         // row=-2 is second most recent ('3')
-        assert_eq!(state.get_cell(-2, 0).char, '3');
+        assert_eq!(state.get_cell(-2, 0).char(), '3');
         // row=-5 is oldest ('0')
-        assert_eq!(state.get_cell(-5, 0).char, '0');
+        assert_eq!(state.get_cell(-5, 0).char(), '0');
     }
 
     #[test]
@@ -411,16 +377,7 @@ mod tests {
 
         for i in 0..10 {
             let line = ScrollbackLine {
-                cells: vec![
-                    Cell {
-                        char: ('A' as u8 + i) as char,
-                        width: 1,
-                        fg: Color::Default,
-                        bg: Color::Default,
-                        attrs: CellAttrs::empty(),
-                    };
-                    80
-                ],
+                cells: vec![Cell::new(('A' as u8 + i) as char); 80],
                 wrapped: false,
             };
             state.push_scrollback_line(line);
@@ -434,14 +391,14 @@ mod tests {
         // Screen: row 0 to row 4
 
         // Oldest scrollback line
-        assert_eq!(state.get_cell(-10, 0).char, 'A');
+        assert_eq!(state.get_cell(-10, 0).char(), 'A');
         // Newest scrollback line
-        assert_eq!(state.get_cell(-1, 0).char, 'J');
+        assert_eq!(state.get_cell(-1, 0).char(), 'J');
 
         // Read all lines in order (oldest to newest)
         let mut content = String::new();
         for row in -10..0 {
-            content.push(state.get_cell(row, 0).char);
+            content.push(state.get_cell(row, 0).char());
         }
         assert_eq!(content, "ABCDEFGHIJ");
     }
@@ -453,16 +410,7 @@ mod tests {
 
         for i in 0..3 {
             let line = ScrollbackLine {
-                cells: vec![
-                    Cell {
-                        char: ('X' as u8 + i) as char,
-                        width: 1,
-                        fg: Color::Default,
-                        bg: Color::Default,
-                        attrs: CellAttrs::empty(),
-                    };
-                    80
-                ],
+                cells: vec![Cell::new(('X' as u8 + i) as char); 80],
                 wrapped: false,
             };
             state.push_scrollback_line(line);
@@ -472,11 +420,11 @@ mod tests {
 
         // Pop returns most recent first
         let popped = state.pop_scrollback().unwrap();
-        assert_eq!(popped.cells[0].char, 'Z');
+        assert_eq!(popped.cells[0].char(), 'Z');
         assert_eq!(state.scrollback_len(), 2);
 
         let popped = state.pop_scrollback().unwrap();
-        assert_eq!(popped.cells[0].char, 'Y');
+        assert_eq!(popped.cells[0].char(), 'Y');
         assert_eq!(state.scrollback_len(), 1);
     }
 
@@ -487,16 +435,7 @@ mod tests {
 
         for _ in 0..5 {
             state.push_scrollback_line(ScrollbackLine {
-                cells: vec![
-                    Cell {
-                        char: 'X',
-                        width: 1,
-                        fg: Color::Default,
-                        bg: Color::Default,
-                        attrs: CellAttrs::empty(),
-                    };
-                    80
-                ],
+                cells: vec![Cell::new('X'); 80],
                 wrapped: false,
             });
         }
@@ -508,7 +447,7 @@ mod tests {
 
         // After clear, negative rows return empty cells
         let cell = state.get_cell(-1, 0);
-        assert_eq!(cell.char, ' ');
+        assert_eq!(cell.char(), ' ');
     }
 
     #[test]
@@ -517,28 +456,19 @@ mod tests {
         let mut state = TerminalState::new(backend, 100);
 
         let line = ScrollbackLine {
-            cells: "SCROLLBACK"
-                .chars()
-                .map(|c| Cell {
-                    char: c,
-                    width: 1,
-                    fg: Color::Default,
-                    bg: Color::Default,
-                    attrs: CellAttrs::empty(),
-                })
-                .collect(),
+            cells: "SCROLLBACK".chars().map(Cell::new).collect(),
             wrapped: false,
         };
         state.push_scrollback_line(line);
 
         // Get scrollback line
         let sb_line = state.get_line(-1);
-        let text: String = sb_line.iter().map(|c| c.char).collect();
+        let text: String = sb_line.iter().map(|c| c.char()).collect();
         assert_eq!(text, "SCROLLBACK");
 
         // Get screen line (from MockBackend, first row has 'ABCDEFGHIJ')
         let screen_line = state.get_line(0);
-        let text: String = screen_line.iter().take(10).map(|c| c.char).collect();
+        let text: String = screen_line.iter().take(10).map(|c| c.char()).collect();
         assert_eq!(text, "ABCDEFGHIJ");
     }
 
@@ -549,16 +479,7 @@ mod tests {
 
         for i in 0..3 {
             let line = ScrollbackLine {
-                cells: vec![
-                    Cell {
-                        char: ('1' as u8 + i) as char,
-                        width: 1,
-                        fg: Color::Default,
-                        bg: Color::Default,
-                        attrs: CellAttrs::empty(),
-                    };
-                    10
-                ],
+                cells: vec![Cell::new(('1' as u8 + i) as char); 10],
                 wrapped: false,
             };
             state.push_scrollback_line(line);
@@ -569,13 +490,13 @@ mod tests {
         assert_eq!(batch.len(), 5);
 
         // Scrollback rows
-        assert_eq!(batch[0][0].char, '1'); // row -3 (oldest)
-        assert_eq!(batch[1][0].char, '2'); // row -2
-        assert_eq!(batch[2][0].char, '3'); // row -1 (newest)
+        assert_eq!(batch[0][0].char(), '1'); // row -3 (oldest)
+        assert_eq!(batch[1][0].char(), '2'); // row -2
+        assert_eq!(batch[2][0].char(), '3'); // row -1 (newest)
 
         // Screen rows
-        assert_eq!(batch[3][0].char, 'A'); // row 0
-        assert_eq!(batch[4][0].char, ' '); // row 1
+        assert_eq!(batch[3][0].char(), 'A'); // row 0
+        assert_eq!(batch[4][0].char(), ' '); // row 1
     }
 
     #[test]
@@ -586,50 +507,32 @@ mod tests {
         // Push initial lines
         for i in 0..5 {
             let line = ScrollbackLine {
-                cells: vec![
-                    Cell {
-                        char: ('A' as u8 + i) as char,
-                        width: 1,
-                        fg: Color::Default,
-                        bg: Color::Default,
-                        attrs: CellAttrs::empty(),
-                    };
-                    10
-                ],
+                cells: vec![Cell::new(('A' as u8 + i) as char); 10],
                 wrapped: false,
             };
             state.push_scrollback_line(line);
         }
 
         // Record oldest line content
-        let oldest_before = state.get_cell(-(state.scrollback_len() as i32), 0).char;
+        let oldest_before = state.get_cell(-(state.scrollback_len() as i32), 0).char();
         assert_eq!(oldest_before, 'A');
 
         // Push more lines
         for i in 0..3 {
             let line = ScrollbackLine {
-                cells: vec![
-                    Cell {
-                        char: ('X' as u8 + i) as char,
-                        width: 1,
-                        fg: Color::Default,
-                        bg: Color::Default,
-                        attrs: CellAttrs::empty(),
-                    };
-                    10
-                ],
+                cells: vec![Cell::new(('X' as u8 + i) as char); 10],
                 wrapped: false,
             };
             state.push_scrollback_line(line);
         }
 
         // Oldest line should still be 'A' at the same relative position
-        let oldest_after = state.get_cell(-(state.scrollback_len() as i32), 0).char;
+        let oldest_after = state.get_cell(-(state.scrollback_len() as i32), 0).char();
         assert_eq!(oldest_after, 'A');
 
         // New lines should be at the end (most recent)
-        assert_eq!(state.get_cell(-1, 0).char, 'Z');
-        assert_eq!(state.get_cell(-2, 0).char, 'Y');
-        assert_eq!(state.get_cell(-3, 0).char, 'X');
+        assert_eq!(state.get_cell(-1, 0).char(), 'Z');
+        assert_eq!(state.get_cell(-2, 0).char(), 'Y');
+        assert_eq!(state.get_cell(-3, 0).char(), 'X');
     }
 }

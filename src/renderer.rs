@@ -539,9 +539,15 @@ impl BatchRenderer {
                 last_attrs = cell.attrs;
                 first_cell = false;
 
-                let ch = if cell.char == '\0' { ' ' } else { cell.char };
-                text.push(ch);
-                pos += ch.len_utf8();
+                for i in 0..cell.char_count as usize {
+                    let ch = if cell.chars[i] == '\0' {
+                        ' '
+                    } else {
+                        cell.chars[i]
+                    };
+                    text.push(ch);
+                    pos += ch.len_utf8();
+                }
 
                 col += cell.width.max(1) as usize;
             }
@@ -696,9 +702,15 @@ impl BatchRenderer {
             last_attrs = cell.attrs;
             first_cell = false;
 
-            let ch = if cell.char == '\0' { ' ' } else { cell.char };
-            text.push(ch);
-            pos += ch.len_utf8();
+            for i in 0..cell.char_count as usize {
+                let ch = if cell.chars[i] == '\0' {
+                    ' '
+                } else {
+                    cell.chars[i]
+                };
+                text.push(ch);
+                pos += ch.len_utf8();
+            }
 
             col += cell.width.max(1) as usize;
         }
@@ -864,9 +876,16 @@ impl BatchRenderer {
             last_attrs = cell.attrs;
             first_cell = false;
 
-            let ch = if cell.char == '\0' { ' ' } else { cell.char };
-            text.push(ch);
-            byte_pos += ch.len_utf8();
+            for i in 0..cell.char_count as usize {
+                let ch = if cell.chars[i] == '\0' {
+                    ' '
+                } else {
+                    cell.chars[i]
+                };
+                text.push(ch);
+            }
+            byte_pos = text.len();
+
             col += cell.width.max(1) as usize;
         }
 
@@ -918,7 +937,7 @@ impl BatchRenderer {
         let mut col = start_col;
         while col < cols {
             let cell = backend.get_cell(row, col);
-            if cell.char != '\0' {
+            if cell.char() != '\0' {
                 return false;
             }
             col += cell.width.max(1) as u16;
@@ -1101,8 +1120,14 @@ impl BatchRenderer {
             last_attrs = cell.attrs;
             first_cell = false;
 
-            let ch = if cell.char == '\0' { ' ' } else { cell.char };
-            content.push(ch);
+            for i in 0..cell.char_count as usize {
+                let ch = if cell.chars[i] == '\0' {
+                    ' '
+                } else {
+                    cell.chars[i]
+                };
+                content.push(ch);
+            }
 
             col += cell.width.max(1) as usize;
         }
@@ -1153,8 +1178,14 @@ impl BatchRenderer {
             last_attrs = cell.attrs;
             first_cell = false;
 
-            let ch = if cell.char == '\0' { ' ' } else { cell.char };
-            content.push(ch);
+            for i in 0..cell.char_count as usize {
+                let ch = if cell.chars[i] == '\0' {
+                    ' '
+                } else {
+                    cell.chars[i]
+                };
+                content.push(ch);
+            }
 
             col += cell.width.max(1) as usize;
         }

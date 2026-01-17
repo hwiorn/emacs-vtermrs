@@ -35,13 +35,7 @@ pub trait VtBackend: Send + Sync {
         if row >= 0 {
             self.get_screen_cell(row as u16, col)
         } else {
-            Cell {
-                char: ' ',
-                width: 1,
-                fg: Color::Default,
-                bg: Color::Default,
-                attrs: CellAttrs::empty(),
-            }
+            Cell::new(' ')
         }
     }
 
@@ -53,16 +47,7 @@ pub trait VtBackend: Send + Sync {
                 if row >= 0 {
                     self.get_screen_line(row as u16)
                 } else {
-                    vec![
-                        Cell {
-                            char: ' ',
-                            width: 1,
-                            fg: Color::Default,
-                            bg: Color::Default,
-                            attrs: CellAttrs::empty(),
-                        };
-                        cols as usize
-                    ]
+                    vec![Cell::new(' '); cols as usize]
                 }
             })
             .collect()
@@ -146,11 +131,31 @@ pub struct CursorPos {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cell {
-    pub char: char,
+    pub chars: [char; 6],
+    pub char_count: u8,
     pub width: u8,
     pub fg: Color,
     pub bg: Color,
     pub attrs: CellAttrs,
+}
+
+impl Cell {
+    pub fn new(c: char) -> Self {
+        let mut chars = ['\0'; 6];
+        chars[0] = c;
+        Self {
+            chars,
+            char_count: 1,
+            width: 1,
+            fg: Color::Default,
+            bg: Color::Default,
+            attrs: CellAttrs::empty(),
+        }
+    }
+
+    pub fn char(&self) -> char {
+        self.chars[0]
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,7 +204,8 @@ pub struct ScreenSnapshot {
 impl ScreenSnapshot {
     pub fn get_cell(&self, row: i32, col: u16) -> &Cell {
         static EMPTY_CELL: Cell = Cell {
-            char: ' ',
+            chars: [' ', '\0', '\0', '\0', '\0', '\0'],
+            char_count: 1,
             width: 1,
             fg: Color::Default,
             bg: Color::Default,

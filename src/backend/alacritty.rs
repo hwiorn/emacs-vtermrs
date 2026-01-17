@@ -72,8 +72,11 @@ impl VtBackend for AlacrittyBackend {
                 let bg = convert_color(&cell.bg);
                 let attrs = convert_attrs(&cell.flags);
 
+                let mut chars = ['\0'; 6];
+                chars[0] = c;
                 return Cell {
-                    char: c,
+                    chars,
+                    char_count: 1,
                     width: c.width().unwrap_or(1) as u8,
                     fg,
                     bg,
@@ -82,13 +85,7 @@ impl VtBackend for AlacrittyBackend {
             }
         }
 
-        Cell {
-            char: ' ',
-            width: 1,
-            fg: Color::Default,
-            bg: Color::Default,
-            attrs: CellAttrs::empty(),
-        }
+        Cell::new(' ')
     }
 
     fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
