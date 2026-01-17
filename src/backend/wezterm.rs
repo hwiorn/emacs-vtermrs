@@ -220,42 +220,36 @@ impl VtBackend for WeztermBackend {
 
                 let screen = terminal.screen_mut();
                 let mut lines_to_send = Vec::with_capacity(delta);
+                let cols = self.cols as usize;
 
                 for i in (0..delta).rev() {
                     let row_index = -(i as i32 + 1);
                     let phys_row = screen.scrollback_or_visible_row(row_index);
                     let line = screen.line_mut(phys_row);
+                    let wez_cells = line.cells_mut();
+                    let wez_len = wez_cells.len();
 
-                    let cells: Vec<Cell> = (0..self.cols)
+                    let cells: Vec<Cell> = (0..cols)
                         .map(|col| {
-                            if col as usize >= line.len() {
-                                return Cell {
+                            if col >= wez_len {
+                                Cell {
                                     char: ' ',
                                     width: 1,
                                     fg: Color::Default,
                                     bg: Color::Default,
                                     attrs: CellAttrs::empty(),
-                                };
-                            }
-                            match line.get_cell(col as usize) {
-                                Some(c) => {
-                                    let ch = c.str().chars().next().unwrap_or(' ');
-                                    let attrs = c.attrs();
-                                    Cell {
-                                        char: ch,
-                                        width: c.width() as u8,
-                                        fg: Self::convert_color(attrs.foreground()),
-                                        bg: Self::convert_color(attrs.background()),
-                                        attrs: Self::convert_attrs(attrs),
-                                    }
                                 }
-                                None => Cell {
-                                    char: ' ',
-                                    width: 1,
-                                    fg: Color::Default,
-                                    bg: Color::Default,
-                                    attrs: CellAttrs::empty(),
-                                },
+                            } else {
+                                let c = &wez_cells[col];
+                                let ch = c.str().chars().next().unwrap_or(' ');
+                                let attrs = c.attrs();
+                                Cell {
+                                    char: ch,
+                                    width: c.width() as u8,
+                                    fg: Self::convert_color(attrs.foreground()),
+                                    bg: Self::convert_color(attrs.background()),
+                                    attrs: Self::convert_attrs(attrs),
+                                }
                             }
                         })
                         .collect();
