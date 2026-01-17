@@ -74,6 +74,7 @@ impl WeztermBackend {
         }
     }
 
+    #[inline(always)]
     fn convert_color(attr: wezterm_term::color::ColorAttribute) -> Color {
         match attr {
             wezterm_term::color::ColorAttribute::Default => Color::Default,
@@ -86,6 +87,7 @@ impl WeztermBackend {
         }
     }
 
+    #[inline(always)]
     fn convert_attrs(attrs: &wezterm_term::CellAttributes) -> CellAttrs {
         use wezterm_term::{Blink, Intensity, Underline};
 
