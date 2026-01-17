@@ -283,6 +283,21 @@ impl RingScrollback {
         self.len == 0
     }
 
+    pub fn get_oldest_range(&self, start: usize, count: usize) -> Vec<ScrollbackLine> {
+        if start >= self.len {
+            return Vec::new();
+        }
+        let end = (start + count).min(self.len);
+        let mut result = Vec::with_capacity(end - start);
+        for idx in start..end {
+            let internal_idx = (self.tail + idx) % self.capacity;
+            if let Some(line) = self.buffer[internal_idx].as_ref() {
+                result.push(line.clone());
+            }
+        }
+        result
+    }
+
     pub fn clear(&mut self) {
         for item in &mut self.buffer {
             *item = None;
@@ -346,5 +361,19 @@ mod tests {
         assert_eq!(rb.get(0).unwrap().cells[0].char, '4');
         assert_eq!(rb.get(1).unwrap().cells[0].char, '3');
         assert_eq!(rb.get(4).unwrap().cells[0].char, '0');
+    }
+
+    #[test]
+    fn test_get_oldest_range_ordering() {
+        let mut rb = RingScrollback::new(5);
+        for i in 0..5 {
+            let mut line = ScrollbackLine::new(1);
+            line.cells[0].char = char::from_digit(i as u32, 10).unwrap();
+            rb.push(line);
+        }
+
+        let slice = rb.get_oldest_range(1, 3);
+        let chars: Vec<char> = slice.iter().map(|l| l.cells[0].char).collect();
+        assert_eq!(chars, vec!['1', '2', '3']);
     }
 }

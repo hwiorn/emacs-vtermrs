@@ -1,6 +1,7 @@
 ;;; vterm-test.el --- ERT tests for vtermrs -*- lexical-binding: t; -*-
 
 (require 'ert)
+(require 'cl-lib)
 
 (defvar vterm-test-dir (file-name-directory (or load-file-name buffer-file-name)))
 (add-to-list 'load-path (expand-file-name ".." vterm-test-dir))
@@ -39,6 +40,12 @@
      (unwind-protect
          (progn ,@body)
        (setq term nil))))
+
+(defun vterm-test--buffer-lines ()
+  (count-lines (point-min) (point-max)))
+
+(defun vterm-test--collect-lines ()
+  (split-string (buffer-string) "\n" t))
 
 (defmacro vterm-test-measure-time (&rest body)
   "Measure execution time of BODY, return (time . result)."
@@ -149,6 +156,73 @@ When a key is sent, the terminal should be invalidated (return 1)."
   (vterm-test-with-term 24 80
     (let ((large-string (make-string 10000 ?x)))
       (should (integerp (vterm--write-input term large-string))))))
+
+;;; Virtual scrollback tests
+
+(ert-deftest vtermrs-virtual-scrollback-lazy-load-and-trim ()
+  "Ensure virtual scrollback loads older lines and trims when returning to bottom."
+  (with-temp-buffer
+    (let ((inhibit-read-only t))
+      (vtermrs-mode)
+      ;; seed buffer with 100 visible lines
+      (dotimes (i 100)
+        (insert (format "L%03d\n" i)))
+      (setq vtermrs--sb-window-start 50)  ; pretend 50 lines are above buffer
+      (setq vtermrs--sb-window-limit 100)
+      ;; Fake module responses for slice/len
+      (cl-letf (((symbol-function 'vtermrs--get-scrollback-len) (lambda (_term) 150))
+                ((symbol-function 'vtermrs--get-scrollback-slice)
+                 (lambda (_term start count)
+                   (let (vec)
+                     (dotimes (j count)
+                       (let* ((n (+ start j))
+                              (txt (format "S%03d" n))
+                              (spans (vector)))
+                         (push (vector txt spans) vec)))
+                     (vconcat (nreverse vec)))))
+                ((symbol-function 'get-buffer-window) (lambda (&rest _) nil)))
+        ;; trigger load when near top
+        (goto-char (point-min))
+        (setq vtermrs--sb-pending-op nil)
+        (setq vtermrs--sb-debounce-timer nil)
+        (vtermrs--maybe-trigger-virtual-scroll)
+        ;; force run op
+        (setq vtermrs--sb-pending-op `(:action load :arg ,vtermrs--sb-chunk-size))
+        (vtermrs--run-virtual-scroll-op)
+        (should (> (vterm-test--buffer-lines) 100))
+        (should (= vtermrs--sb-window-start 0))
+        ;; now simulate being at bottom and enforce trim
+        (goto-char (point-max))
+        (setq vtermrs--sb-pending-op `(:action trim :arg 1200))
+        (vtermrs--run-virtual-scroll-op)
+        (should (<= (vterm-test--buffer-lines) vtermrs--sb-max-buffer-lines))))))
+
+(ert-deftest vtermrs-virtual-scrollback-window-state ()
+  "Validate window start/limit bookkeeping after load/trim."
+  (with-temp-buffer
+    (let ((inhibit-read-only t))
+      (vtermrs-mode)
+      (setq vtermrs--sb-window-start 20
+            vtermrs--sb-window-limit 80)
+      (cl-letf (((symbol-function 'vtermrs--get-scrollback-len) (lambda (_term) 200))
+                ((symbol-function 'vtermrs--get-scrollback-slice)
+                 (lambda (_term start count)
+                   (let (vec)
+                     (dotimes (j count)
+                       (let* ((n (+ start j))
+                              (txt (format "S%03d" n))
+                              (spans (vector)))
+                         (push (vector txt spans) vec)))
+                     (vconcat (nreverse vec)))))
+                ((symbol-function 'get-buffer-window) (lambda (&rest _) nil)))
+        (setq vtermrs--sb-pending-op `(:action load :arg 10))
+        (vtermrs--run-virtual-scroll-op)
+        (should (= vtermrs--sb-window-start 10))
+        (should (= vtermrs--sb-window-limit 90))
+        (setq vtermrs--sb-pending-op `(:action trim :arg 15))
+        (vtermrs--run-virtual-scroll-op)
+        (should (= vtermrs--sb-window-start 25))
+        (should (= vtermrs--sb-window-limit 75))))))
 
 (ert-deftest vterm-test-rapid-input ()
   "Test rapid sequential input."

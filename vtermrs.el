@@ -82,6 +82,8 @@ Returns the path to the module or nil if not found."
 (declare-function vtermrs--set-size "vtermrs-module")
 (declare-function vtermrs--set-channel "vtermrs-module")
 (declare-function vtermrs--get-prerendered-frame "vtermrs-module")
+(declare-function vtermrs--get-scrollback-slice "vtermrs-module")
+(declare-function vtermrs--get-scrollback-len "vtermrs-module")
 (declare-function vtermrs--poll-events "vtermrs-module")
 
 ;;; ============================================================
@@ -205,6 +207,15 @@ Currently only libvterm is fully supported."
 (defvar vtermrs--buffer-counter 0
   "Counter for unique buffer names.")
 
+;; Virtual scrollback window state
+(defvar-local vtermrs--sb-window-start 0)
+(defvar-local vtermrs--sb-window-limit 0)
+(defvar-local vtermrs--sb-max-buffer-lines 3000)
+(defvar-local vtermrs--sb-chunk-size 400)
+(defvar-local vtermrs--sb-scroll-guard 80)
+(defvar-local vtermrs--sb-pending-op nil) ; (:action load/trim :arg N)
+(defvar-local vtermrs--sb-debounce-timer nil)
+
 ;;; ============================================================
 ;;; Color Support
 ;;; ============================================================
@@ -260,6 +271,108 @@ ARGS is ignored (for compatibility)."
   (when (> vtermrs-frame-rate 0)
     (/ 1.0 vtermrs-frame-rate)))
 
+(defun vtermrs--schedule-virtual-scroll ()
+  "Debounce virtual scrollback operations."
+  (when vtermrs--sb-debounce-timer
+    (cancel-timer vtermrs--sb-debounce-timer)
+    (setq vtermrs--sb-debounce-timer nil))
+  (when vtermrs--sb-pending-op
+    (let ((buf (current-buffer)))
+      (setq vtermrs--sb-debounce-timer
+            (run-at-time 0.02 nil
+                         (lambda ()
+                           (when (buffer-live-p buf)
+                             (with-current-buffer buf
+                               (vtermrs--run-virtual-scroll-op)))))))))
+
+(defun vtermrs--run-virtual-scroll-op ()
+  "Execute pending virtual scrollback op (load/trim)."
+  (let ((op vtermrs--sb-pending-op))
+    (setq vtermrs--sb-pending-op nil)
+    (pcase op
+      (`(:action load :arg ,n) (vtermrs--load-scrollback-chunk n))
+      (`(:action trim :arg ,n) (vtermrs--trim-old-lines n))
+      (_ nil))))
+
+(defun vtermrs--sb-total-lines ()
+  (count-lines (point-min) (point-max)))
+
+(defun vtermrs--sb-window-range ()
+  (let ((win (get-buffer-window (current-buffer))))
+    (when win
+      (cons (line-number-at-pos (window-start win))
+            (line-number-at-pos (window-end win t))))))
+
+(defun vtermrs--load-scrollback-chunk (n)
+  "Load previous N lines from Rust scrollback into buffer start."
+  (let* ((sb-len (vtermrs--get-scrollback-len vtermrs--term))
+         (want (min n vtermrs--sb-window-start)))
+    (when (> want 0)
+      (let* ((start (max 0 (- vtermrs--sb-window-start want)))
+             (vec (vtermrs--get-scrollback-slice vtermrs--term start want))
+             (lines (append vec nil)))
+        (when lines
+          (save-excursion
+            (let ((inhibit-read-only t))
+              (goto-char (point-min))
+              (dolist (entry lines)
+                (let* ((text (aref entry 0))
+                       (spans (aref entry 1))
+                       (start-pos (point)))
+                  (insert text)
+                  (insert "\n")
+                  (dotimes (i (length spans))
+                    (let* ((span (aref spans i))
+                           (s (aref span 0))
+                           (e (aref span 1))
+                           (face (aref span 2)))
+                      (let ((ov (make-overlay (+ start-pos s) (+ start-pos e))))
+                        (overlay-put ov 'face face)
+                        (overlay-put ov 'vtermrs t)))))))))
+          (setq vtermrs--sb-window-start start)
+          (setq vtermrs--sb-window-limit (min sb-len (+ vtermrs--sb-window-limit (length lines)))))
+        (let ((win (get-buffer-window (current-buffer))))
+          (when win
+            (set-window-start win (point-min))
+            (set-window-point win (point-min)))))))
+
+
+
+(defun vtermrs--trim-old-lines (n)
+  "Trim N lines from buffer start to enforce max buffer size."
+  (when (> n 0)
+    (save-excursion
+      (let ((inhibit-read-only t))
+        (goto-char (point-min))
+        (forward-line n)
+        (let ((del-start (point-min))
+              (del-end (point)))
+          (delete-region del-start del-end)
+          (remove-overlays del-start del-end)
+          (setq vtermrs--sb-window-start (+ vtermrs--sb-window-start n))
+          (setq vtermrs--sb-window-limit (max vtermrs--sb-window-start (- vtermrs--sb-window-limit n))))))))
+
+(defun vtermrs--setup-virtual-scrollback ()
+  "Initialize virtual scrollback window tracking."
+  (setq vtermrs--sb-window-start 0
+        vtermrs--sb-window-limit 0
+        vtermrs--sb-pending-op nil)
+  (add-hook 'window-scroll-functions #'vtermrs--on-window-scroll nil t)
+  (vtermrs--schedule-virtual-scroll))
+
+(defun vtermrs--teardown-virtual-scrollback ()
+  "Cleanup virtual scrollback hooks/timers."
+  (remove-hook 'window-scroll-functions #'vtermrs--on-window-scroll t)
+  (when vtermrs--sb-debounce-timer
+    (cancel-timer vtermrs--sb-debounce-timer)
+    (setq vtermrs--sb-debounce-timer nil))
+  (setq vtermrs--sb-pending-op nil))
+
+(defun vtermrs--on-window-scroll (_win _start)
+  "Handle window scroll to trigger lazy load/trim."
+  (vtermrs--maybe-trigger-virtual-scroll)
+  (vtermrs--schedule-virtual-scroll))
+
 (defun vtermrs--do-render ()
   "Execute pending render."
   (setq vtermrs--render-timer nil)
@@ -273,7 +386,8 @@ ARGS is ignored (for compatibility)."
         ('normal (vtermrs--redraw vtermrs--term))
         ('row-diff (vtermrs--redraw-diff vtermrs--term))
         ('char-diff (vtermrs--redraw-char-diff vtermrs--term))))
-    (redisplay t)))
+    (redisplay t)
+    (vtermrs--maybe-trigger-virtual-scroll)))
 
 (defun vtermrs--schedule-render ()
   "Schedule a render with frame coalescing."
@@ -293,13 +407,34 @@ ARGS is ignored (for compatibility)."
                            (lambda ()
                              (when (buffer-live-p buf)
                                (with-current-buffer buf
-                                 (vtermrs--do-render)))))))))))
+                                 (vtermrs--do-render))))))))))
+  (vtermrs--schedule-virtual-scroll))
+
 
 (defun vtermrs--cancel-render-timer ()
   "Cancel pending render timer."
   (when vtermrs--render-timer
     (cancel-timer vtermrs--render-timer)
     (setq vtermrs--render-timer nil)))
+
+(defun vtermrs--maybe-trigger-virtual-scroll ()
+  "Trigger lazy load or trim around window position."
+  (when (and vtermrs--term (not vtermrs--render-pending))
+    (let* ((win (get-buffer-window (current-buffer)))
+           (start-line (when win (line-number-at-pos (window-start win))))
+           (end-line (when win (line-number-at-pos (window-end win t))))
+           (total-lines (count-lines (point-min) (point-max))))
+      (when (and start-line end-line)
+        (let ((need-load (and (> vtermrs--sb-window-start 0)
+                              (<= start-line (max 1 vtermrs--sb-scroll-guard))))
+              (need-trim (and (> end-line (- total-lines vtermrs--sb-scroll-guard))
+                              (> total-lines vtermrs--sb-max-buffer-lines))))
+          (cond
+           (need-load (setq vtermrs--sb-pending-op `(:action load :arg ,vtermrs--sb-chunk-size)))
+           (need-trim (setq vtermrs--sb-pending-op
+                            `(:action trim :arg ,(- total-lines vtermrs--sb-max-buffer-lines)))))
+          (when vtermrs--sb-pending-op
+            (vtermrs--schedule-virtual-scroll)))))))
 
 ;;; ============================================================
 ;;; Process Filter
@@ -544,6 +679,7 @@ These keys will not be sent to the terminal."
   (let ((display-table (or buffer-display-table (make-display-table))))
     (set-display-table-slot display-table 'truncation 32)
     (setq buffer-display-table display-table))
+  (vtermrs--setup-virtual-scrollback)
   (add-hook 'kill-buffer-hook #'vtermrs--cleanup nil t))
 
 ;;; ============================================================
@@ -553,6 +689,7 @@ These keys will not be sent to the terminal."
 (defun vtermrs--cleanup ()
   "Clean up vtermrs resources."
   (vtermrs--cancel-render-timer)
+  (vtermrs--teardown-virtual-scrollback)
   (when (and vtermrs--pipe-process (process-live-p vtermrs--pipe-process))
     (delete-process vtermrs--pipe-process))
   (when (and vtermrs--process (process-live-p vtermrs--process))

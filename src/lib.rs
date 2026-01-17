@@ -18,7 +18,8 @@ mod tests;
 mod utils;
 
 use crate::backend::libvterm::LibvtermBackend;
-use crate::backend::{Modifiers, TermKey, VtBackend};
+use crate::backend::{CellAttrs, Color, Modifiers, TermKey, VtBackend};
+use crate::renderer::BatchRenderer;
 use crate::term::{BackendExt, Term};
 
 #[cfg(feature = "backend-ghostty")]
@@ -621,6 +622,111 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
     }
 
     env.intern("nil")
+}
+
+#[defun]
+fn get_scrollback_slice<'a>(
+    env: &'a Env,
+    term_handle: Value<'a>,
+    start: i64,
+    count: i64,
+) -> Result<Value<'a>> {
+    let ptr = term_handle.get_user_ptr()?;
+    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+
+    let start_usize = if start < 0 { 0 } else { start as usize };
+    let count_usize = if count < 0 { 0 } else { count as usize };
+
+    let slice = match handle_enum {
+        TermHandleEnum::Libvterm(handle) => {
+            let term = handle.read();
+            let guard = term.scrollback.read();
+            guard.get_oldest_range(start_usize, count_usize)
+        }
+        #[cfg(feature = "backend-ghostty")]
+        TermHandleEnum::Ghostty(handle) => {
+            let term = handle.read();
+            let guard = term.scrollback.read();
+            guard.get_oldest_range(start_usize, count_usize)
+        }
+        #[cfg(feature = "backend-wezterm")]
+        TermHandleEnum::Wezterm(handle) => {
+            let term = handle.read();
+            let guard = term.scrollback.read();
+            guard.get_oldest_range(start_usize, count_usize)
+        }
+    };
+
+    let mut result_vec: Vec<Value<'a>> = Vec::with_capacity(slice.len());
+
+    for line in slice.iter() {
+        let mut spans_vec: Vec<Value> = Vec::new();
+        let mut text = String::with_capacity(line.cells.len());
+        let mut span_start = 0usize;
+        let mut last_fg = Color::Default;
+        let mut last_bg = Color::Default;
+        let mut last_attrs = CellAttrs::empty();
+        let mut first_cell = true;
+
+        for cell in &line.cells {
+            if !first_cell && (cell.fg != last_fg || cell.bg != last_bg || cell.attrs != last_attrs)
+            {
+                let face = BatchRenderer::build_face_string_static(&last_fg, &last_bg, &last_attrs);
+                if !face.is_empty() && text.len() > span_start {
+                    spans_vec.push(env.call(
+                        "vector",
+                        [
+                            (span_start as i64).into_lisp(env)?,
+                            (text.len() as i64).into_lisp(env)?,
+                            face.into_lisp(env)?,
+                        ],
+                    )?);
+                }
+                span_start = text.len();
+            }
+
+            last_fg = cell.fg.clone();
+            last_bg = cell.bg.clone();
+            last_attrs = cell.attrs;
+            first_cell = false;
+
+            let ch = if cell.char == '\0' { ' ' } else { cell.char };
+            text.push(ch);
+        }
+
+        let face = BatchRenderer::build_face_string_static(&last_fg, &last_bg, &last_attrs);
+        if !face.is_empty() && text.len() > span_start {
+            spans_vec.push(env.call(
+                "vector",
+                [
+                    (span_start as i64).into_lisp(env)?,
+                    (text.len() as i64).into_lisp(env)?,
+                    face.into_lisp(env)?,
+                ],
+            )?);
+        }
+
+        let spans_val = env.call("vector", &spans_vec)?;
+        let line_val = env.call("vector", [text.into_lisp(env)?, spans_val])?;
+        result_vec.push(line_val);
+    }
+
+    let result = env.call("vector", &result_vec)?;
+    Ok(result)
+}
+
+#[defun]
+fn get_scrollback_len<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
+    let ptr = term_handle.get_user_ptr()?;
+    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+    let len = match handle_enum {
+        TermHandleEnum::Libvterm(handle) => handle.read().scrollback_len(),
+        #[cfg(feature = "backend-ghostty")]
+        TermHandleEnum::Ghostty(handle) => handle.read().scrollback_len(),
+        #[cfg(feature = "backend-wezterm")]
+        TermHandleEnum::Wezterm(handle) => handle.read().scrollback_len(),
+    };
+    (len as i64).into_lisp(env)
 }
 
 #[defun]

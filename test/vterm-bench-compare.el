@@ -4,17 +4,27 @@
 
 ;;; Configuration
 (defvar vterm-bench-vterm-path "/Users/gglee/.config/emacs/.local/straight/build-30.2/vterm/")
-(defvar vterm-bench-vtermrs-path (file-name-directory (or load-file-name buffer-file-name "..")))
+(defvar vterm-bench-vtermrs-path (file-name-directory (or load-file-name buffer-file-name)))
 
 (defvar vterm-bench-iterations 100)
 (defvar vterm-bench-results nil)
 
-;;; Load original vterm (append to load-path to avoid shadowing vtermrs)
-(add-to-list 'load-path vterm-bench-vterm-path t)
-(require 'vterm)
+;;; Load original vterm first (from its own directory with its own module)
+(let ((default-directory vterm-bench-vterm-path))
+  (add-to-list 'load-path vterm-bench-vterm-path)
+  (require 'vterm))
 
-;;; Load vtermrs (ensure it's loaded from current directory)
-(add-to-list 'load-path vterm-bench-vtermrs-path)
+;;; Load vtermrs module directly (bypass vtermrs.el auto-detection)
+(let* ((module-dir (expand-file-name ".." vterm-bench-vtermrs-path))
+       (module-path (expand-file-name "target/release/libemacs_vtermrs.dylib" module-dir)))
+  (unless (file-exists-p module-path)
+    (error "vtermrs module not found at %s. Run `cargo build --release` first" module-path))
+  (message "Loading vtermrs module from %s" module-path)
+  (module-load module-path))
+
+;;; Load vtermrs elisp (module already loaded, skip auto-detection)
+(setq vtermrs--module-loaded t)
+(add-to-list 'load-path (expand-file-name ".." vterm-bench-vtermrs-path))
 (require 'vtermrs)
 
 ;;; Benchmark Helpers
@@ -139,6 +149,59 @@
                               (vtermrs--redraw term)))))
               (vterm-bench-record (symbol-name backend-type) "Full Redraw (Clear + Redraw)" elapsed (/ (float vterm-bench-iterations) elapsed) "fps")))))))))
 
+(defun vterm-bench-run-scenario-alt-screen (backend-type)
+  "Run alt screen (TUI app) benchmark for BACKEND-TYPE.
+This tests the pre-rendering optimization for full screen TUI apps like htop, vim."
+  (let ((rows 24) (cols 80))
+    (unless (eq backend-type 'original-vterm)
+      (message "Running alt screen test for %s..." backend-type)
+      (let ((vtermrs-backend backend-type))
+        (with-temp-buffer
+          (let ((term (vtermrs--new rows cols 1000 nil nil nil nil nil))
+                (inhibit-read-only t))
+            (vtermrs--write-input term "\e[?1049h")
+            (vtermrs--update term)
+            (vtermrs--redraw term)
+            (let ((elapsed (vterm-bench-measure-time
+                            (dotimes (i vterm-bench-iterations)
+                              (vtermrs--write-input term "\e[H")
+                              (dotimes (row rows)
+                                (vtermrs--write-input term
+                                  (format "\e[%d;1H\e[38;5;%dm%s"
+                                          (1+ row)
+                                          (mod (+ i row) 256)
+                                          (make-string cols (+ ?A (mod row 26))))))
+                              (vtermrs--update term)
+                              (vtermrs--redraw term)))))
+              (vterm-bench-record (symbol-name backend-type) "Alt Screen (TUI Full Redraw)" elapsed (/ (float vterm-bench-iterations) elapsed) "fps"))
+            (vtermrs--write-input term "\e[?1049l")
+            (vtermrs--update term)))))))
+
+(defun vterm-bench-run-scenario-alt-screen-partial (backend-type)
+  "Run alt screen partial update benchmark for BACKEND-TYPE.
+This tests partial updates in alt screen (e.g., status bar updates in TUI apps)."
+  (let ((rows 24) (cols 80))
+    (unless (eq backend-type 'original-vterm)
+      (message "Running alt screen partial test for %s..." backend-type)
+      (let ((vtermrs-backend backend-type))
+        (with-temp-buffer
+          (let ((term (vtermrs--new rows cols 1000 nil nil nil nil nil))
+                (inhibit-read-only t))
+            (vtermrs--write-input term "\e[?1049h")
+            (dotimes (row rows)
+              (vtermrs--write-input term (format "\e[%d;1H%s" (1+ row) (make-string cols ?X))))
+            (vtermrs--update term)
+            (vtermrs--redraw term)
+            (let ((elapsed (vterm-bench-measure-time
+                            (dotimes (i vterm-bench-iterations)
+                              (vtermrs--write-input term
+                                (format "\e[%d;1H\e[32mStatus: %04d\e[0m" rows i))
+                              (vtermrs--update term)
+                              (vtermrs--redraw term)))))
+              (vterm-bench-record (symbol-name backend-type) "Alt Screen (Partial Update)" elapsed (/ (float vterm-bench-iterations) elapsed) "fps"))
+            (vtermrs--write-input term "\e[?1049l")
+            (vtermrs--update term)))))))
+
 ;;; Main Runner
 
 (defun vterm-bench--backend-available-p (backend)
@@ -163,7 +226,9 @@
               (vterm-bench-run-scenario-throughput backend)
               (vterm-bench-run-scenario-redraw backend)
               (vterm-bench-run-scenario-redraw-diff backend)
-              (vterm-bench-run-scenario-full-redraw backend))
+              (vterm-bench-run-scenario-full-redraw backend)
+              (vterm-bench-run-scenario-alt-screen backend)
+              (vterm-bench-run-scenario-alt-screen-partial backend))
           (error (message "Skipping %s: %s" backend (error-message-string err)))))))
   (vterm-bench-generate-report))
 

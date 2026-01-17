@@ -977,20 +977,171 @@ pub struct PrerenderedFrame {
 | Progress bar | 17.8K ops/s | 291K ops/s | - |
 | Alt screen (ratatui) | - | 2,361 fps | - |
 
-### 9.6 사용 권장
+### 9.6 현재 적용된 최적화 전략 맵
+
+#### API별 렌더링 전략
+
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                         vtermrs--redraw (기본)                               │
+├─────────────────────────────────────────────────────────────────────────────┤
+│  Alt Screen?                                                                │
+│      ├── Full Redraw ──→ apply_prerendered_frame()                         │
+│      │                   • Pre-rendering (Rust에서 준비)                     │
+│      │                   • 1 insert (전체 텍스트) + N overlay               │
+│      │                   • Funcall: 3 + N (vs ~96 row-by-row)              │
+│      │                                                                      │
+│      └── Partial ──────→ refresh_damaged_rows_text_property()              │
+│                          • Text-property 방식, 변경된 행만                   │
+│                                                                             │
+│  Normal Screen?                                                             │
+│      ├── Full Redraw ──→ render_line_from_cells() (row-by-row)             │
+│      │                   • Overlay 방식, 스크롤백 포함                       │
+│      │                                                                      │
+│      └── Partial ──────→ refresh_damaged_rows_text_property()              │
+│                          • Text-property 방식                               │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                         vtermrs--redraw-diff (Row-diff)                     │
+├─────────────────────────────────────────────────────────────────────────────┤
+│  Alt Screen + Full ────→ render_and_flush_with_scrollback() (fallback)     │
+│  Otherwise ────────────→ render_diff_and_flush_with_scrollback()           │
+│                          • Row hash 비교, 변경된 행만 렌더링                 │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                         vtermrs--redraw-char-diff (Char-diff)               │
+├─────────────────────────────────────────────────────────────────────────────┤
+│  Alt Screen + Full ────→ render_and_flush_with_scrollback() (fallback)     │
+│  Otherwise ────────────→ render_char_diff_and_flush_with_scrollback()      │
+│                          • 문자 단위 diff (similar crate)                   │
+│                          • TextOp: Delete/Insert, OverlayOp: Remove/Add    │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
+
+#### 요약 테이블
+
+| API | Alt Screen Full | Alt Screen Partial | Normal Full | Normal Partial |
+|-----|-----------------|-------------------|-------------|----------------|
+| `vtermrs--redraw` | **Pre-rendering** | Text-property | Overlay row-by-row | Text-property |
+| `vtermrs--redraw-diff` | Fallback | **Row-diff** + Overlay | Fallback | **Row-diff** + Overlay |
+| `vtermrs--redraw-char-diff` | Fallback | **Char-diff** | Fallback | **Char-diff** |
+
+#### 최적화 기법 정리
+
+| 기법 | 설명 | 적용 위치 | 효과 |
+|------|------|----------|------|
+| **Pre-rendering** | Rust에서 전체 프레임 준비, 일괄 적용 | Alt screen full | Funcall 96 → 3+N |
+| **Text-property** | `put-text-property`로 face 적용 | Partial updates | Overlay보다 4x 빠름 |
+| **Overlay** | `make-overlay`로 face 적용 | Full redraw | 전체 갱신 시 2x 빠름 |
+| **Row-diff** | 행 해시 비교, 변경된 행만 렌더링 | `redraw-diff` API | 불필요한 렌더링 제거 |
+| **Char-diff** | 문자 단위 diff, 최소 변경만 적용 | `redraw-char-diff` API | 미세 변경 최적화 |
+| **Batch** | `get_screen_rows_batch()`로 행 일괄 수집 | 모든 렌더링 | FFI 호출 감소 |
+
+### 9.7 사용 권장
 
 | 사용 사례 | 권장 방식 | API |
 |----------|----------|-----|
-| 일반 터미널 | Overlay + Frame Coalescing | `vterm--redraw` |
-| TUI 앱 (htop, ratatui) | Text-property (자동) | `vterm--redraw` |
-| 부분 업데이트 최적화 | Diff rendering | `vterm--redraw-diff` |
-| 커스텀 렌더링 | Pre-rendering | `vterm--get-prerendered-frame` |
+| 일반 터미널 | Overlay + Frame Coalescing | `vtermrs--redraw` |
+| TUI 앱 (htop, ratatui) | Pre-rendering (자동) | `vtermrs--redraw` |
+| 부분 업데이트 최적화 | Row-diff rendering | `vtermrs--redraw-diff` |
+| 미세 변경 최적화 | Char-diff rendering | `vtermrs--redraw-char-diff` |
+| 커스텀 렌더링 | Pre-rendering API | `vtermrs--get-prerendered-frame` |
+
+### 9.8 Alt Screen 벤치마크 결과 (2026-01-17)
+
+| Backend | Alt Screen Full | Alt Screen Partial | 비고 |
+|---------|-----------------|-------------------|------|
+| libvterm | 7,841 fps | **122,105 fps** | Partial 15.6x 빠름 |
+| wezterm | 8,254 fps | **63,015 fps** | Partial 7.6x 빠름 |
+| ghostty | **9,966 fps** | 26,336 fps | Full에서 가장 빠름 |
 
 ---
 
-## 10. Backend 벤치마크 결과
+## 10. 스크롤백 구현 (2026-01-18 업데이트)
 
-### 10.1 테스트 환경
+- Rust `RingScrollback` + Elisp 버퍼 “전체 복사” 기본은 유지하지만, **가상 스크롤백** 슬라이딩 윈도우를 도입(Elisp):
+  - 상단 근접 시 `vtermrs--get-scrollback-slice`로 이전 라인 배치 로드 (lazy load)
+  - 바닥 복귀 시 `vtermrs--trim-old-lines`로 앞부분 삭제하여 버퍼 크기 유지
+  - 상태: `vtermrs--sb-window-start/limit`, `vtermrs--sb-max-buffer-lines`, `vtermrs--sb-chunk-size`, `vtermrs--sb-scroll-guard`
+  - 디바운스: `vtermrs--schedule-virtual-scroll`(20ms)
+- Rust API 추가: `get_scrollback_slice(start,count)`, `get_scrollback_len()`
+- ERT: 가상 스크롤백 lazy-load/trim 커버리지 추가 (107/107 통과)
+
+### 10.1 현재 구현 방식: 전체 복사 (Full Copy)
+
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                           스크롤백 데이터 흐름                                │
+├─────────────────────────────────────────────────────────────────────────────┤
+│                                                                             │
+│  Backend (libvterm/wezterm/ghostty)                                         │
+│      │                                                                      │
+│      │ sb_pushline 콜백                                                     │
+│      ▼                                                                      │
+│  RingScrollback (Rust)                 Emacs Buffer                         │
+│  ┌─────────────────────┐               ┌─────────────────────┐              │
+│  │ capacity: 1000      │               │ 스크롤백 행 1       │              │
+│  │ (vtermrs-max-       │   ──────→     │ 스크롤백 행 2       │              │
+│  │  scrollback)        │   전부 복사   │ ...                 │              │
+│  │                     │               │ 스크롤백 행 N       │              │
+│  │ O(1) push/pop       │               ├─────────────────────┤              │
+│  └─────────────────────┘               │ 화면 행 1 (row 0)   │              │
+│                                        │ ...                 │              │
+│                                        │ 화면 행 24          │              │
+│                                        └─────────────────────┘              │
+│                                                                             │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
+
+### 10.2 동작 방식
+
+| 이벤트 | 동작 | 코드 위치 |
+|--------|------|----------|
+| 새 스크롤백 행 발생 | Rust RingScrollback에 push + Emacs 버퍼에 insert | `refresh_scrollback_from_ring()` |
+| 위로 스크롤 | 이미 버퍼에 있음 (추가 작업 없음) | Emacs 네이티브 스크롤 |
+| 아래로 스크롤 | 이미 버퍼에 있음 (삭제 없음) | Emacs 네이티브 스크롤 |
+| 스크롤백 초기화 | Rust + Emacs 버퍼 모두 클리어 | `clear_scrollback()` |
+
+### 10.3 설정
+
+```elisp
+(setq vtermrs-max-scrollback 1000)  ; 기본값: 1000행
+```
+
+### 10.4 메모리 사용량
+
+| 컴포넌트 | 저장 위치 | 용량 |
+|----------|----------|------|
+| RingScrollback | Rust 힙 | `vtermrs-max-scrollback` 행 |
+| Emacs 버퍼 | Emacs 힙 | 스크롤백 + 화면 (전부) |
+| **총 메모리** | | **약 2배** (Rust + Emacs 중복) |
+
+### 10.5 제한사항 및 향후 개선 (업데이트)
+
+**현재 상태 (2026-01-18):**
+- **가상 스크롤백 지원**: 슬라이딩 윈도우 + lazy load + trim 구현 완료 (Elisp)
+- Rust RingScrollback + Elisp 버퍼 중복 저장은 동일 (메모리 2배 수준)
+- Alt screen에는 가상 스크롤 적용 안 함 (스크롤백 없음)
+
+**잔여 제한사항:**
+- 검색/조작은 “버퍼에 적재된 범위”에 한정 (버퍼 밖 scrollback 검색 미지원)
+- 매우 큰 scrollback 시 Elisp overlay 비용은 여전히 존재
+
+**향후 개선 후보:**
+
+| 방안 | 설명 | 복잡도 |
+|------|------|--------|
+| **Rust 전용 검색 API** | 버퍼 밖 scrollback을 검색/부분 로드 | 중간 |
+| **Overlay 최적화** | overlay batch/merge 또는 text-property 전환 | 중간 |
+| **메모리 트레이드오프 옵션** | 버퍼 보존 라인 수/슬라이딩 윈도우 크기 설정 노출 | 낮음 |
+
+---
+
+## 11. Backend 벤치마크 결과
+
+### 11.1 테스트 환경
 
 - **Hardware**: Apple Silicon (M-series)
 - **OS**: macOS

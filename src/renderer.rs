@@ -85,6 +85,8 @@ pub struct BatchRenderer {
     alt_screen: bool,
     saved_sb_current: i64,
     prev_rows: Vec<Option<RowHash>>,
+    sb_window_start: usize,
+    sb_window_limit: usize,
 }
 
 impl BatchRenderer {
@@ -98,6 +100,8 @@ impl BatchRenderer {
             alt_screen: false,
             saved_sb_current: 0,
             prev_rows: Vec::new(),
+            sb_window_start: 0,
+            sb_window_limit: 0,
         }
     }
 
@@ -157,6 +161,8 @@ impl BatchRenderer {
             env.call("remove-overlays", [])?;
             self.refresh_lines(env, backend, 0, height as i32, cols)?;
             self.initialized = true;
+            self.sb_window_start = 0;
+            self.sb_window_limit = 0;
         }
 
         if !self.alt_screen && self.sb_pending > 0 {
@@ -231,9 +237,8 @@ impl BatchRenderer {
             damage.is_full_redraw || (damage.start_row == 0 && damage.end_row >= height as u16);
 
         if self.alt_screen {
-            // Alt screen: overlay for full redraw (2x faster), text-property for partial
             if is_full {
-                self.refresh_screen_overlay(env, backend, height as i32, cols)?;
+                self.apply_prerendered_frame(env, backend)?;
             } else {
                 self.refresh_damaged_rows_text_property(env, backend, damage, cols)?;
             }
@@ -263,6 +268,8 @@ impl BatchRenderer {
             self.sb_current = sb_len as i64;
             self.linenum = self.sb_current + height;
             self.sb_pending = 0;
+            self.sb_window_start = 0;
+            self.sb_window_limit = sb_len;
 
             let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
             if win.is_not_nil() {
@@ -455,6 +462,35 @@ impl BatchRenderer {
                 env.call("insert", ["\n".into_lisp(env)?])?;
             }
         }
+
+        Ok(())
+    }
+
+    /// Batch pre-rendering for alt screen: 3 + N funcalls (vs ~96 for row-by-row)
+    pub fn apply_prerendered_frame(&self, env: &Env, backend: &dyn VtBackend) -> Result<()> {
+        let frame = self.prerender_frame(backend);
+
+        env.call("erase-buffer", [])?;
+        env.call("remove-overlays", [])?;
+        env.call("insert", [frame.text.as_str().into_lisp(env)?])?;
+
+        for (start, end, face_str) in &frame.spans {
+            if !face_str.is_empty() {
+                let face = self.parse_face_string(env, face_str)?;
+                if face.is_not_nil() {
+                    let overlay_start = (*start + 1) as i64;
+                    let overlay_end = (*end + 1) as i64;
+                    let overlay = env.call(
+                        "make-overlay",
+                        [overlay_start.into_lisp(env)?, overlay_end.into_lisp(env)?],
+                    )?;
+                    env.call("overlay-put", [overlay, env.intern("face")?, face])?;
+                }
+            }
+        }
+
+        let cursor = backend.get_cursor();
+        self.adjust_cursor(env, cursor)?;
 
         Ok(())
     }
@@ -966,20 +1002,16 @@ impl BatchRenderer {
     }
 
     fn color_to_string(&self, color: &Color) -> Option<String> {
-        match color {
-            Color::Default => None,
-            Color::Indexed(idx) => Some(format!("idx:{}", idx)),
-            Color::Rgb(r, g, b) => Some(format!("#{:02X}{:02X}{:02X}", r, g, b)),
-        }
+        Self::color_to_string_static(color)
     }
 
-    fn build_face_string(&self, fg: &Color, bg: &Color, attrs: &CellAttrs) -> String {
+    pub fn build_face_string_static(fg: &Color, bg: &Color, attrs: &CellAttrs) -> String {
         let mut parts = Vec::new();
 
-        if let Some(fg_str) = self.color_to_string(fg) {
+        if let Some(fg_str) = Self::color_to_string_static(fg) {
             parts.push(format!(":foreground \"{}\"", fg_str));
         }
-        if let Some(bg_str) = self.color_to_string(bg) {
+        if let Some(bg_str) = Self::color_to_string_static(bg) {
             parts.push(format!(":background \"{}\"", bg_str));
         }
         if attrs.contains(CellAttrs::BOLD) {
@@ -999,6 +1031,38 @@ impl BatchRenderer {
         }
 
         parts.join(" ")
+    }
+
+    fn color_to_string_static(color: &Color) -> Option<String> {
+        match color {
+            Color::Default => None,
+            Color::Indexed(idx) => {
+                let i = *idx as i32;
+                if i < 16 {
+                    const COLORS: [&str; 16] = [
+                        "#000000", "#E00000", "#00E000", "#E0E000", "#0000E0", "#E000E0",
+                        "#00E0E0", "#E0E0E0", "#808080", "#FF0000", "#00FF00", "#FFFF00",
+                        "#0000FF", "#FF00FF", "#00FFFF", "#FFFFFF",
+                    ];
+                    COLORS.get(i as usize).map(|s| s.to_string())
+                } else if i < 232 {
+                    let idx = i - 16;
+                    let r = idx / 36;
+                    let g = (idx % 36) / 6;
+                    let b = idx % 6;
+                    Some(format!(
+                        "#{:02X}{:02X}{:02X}",
+                        if r == 0 { 0 } else { 55 + r * 40 },
+                        if g == 0 { 0 } else { 55 + g * 40 },
+                        if b == 0 { 0 } else { 55 + b * 40 }
+                    ))
+                } else {
+                    let gray = 8 + (i - 232) * 10;
+                    Some(format!("#{:02X}{:02X}{:02X}", gray, gray, gray))
+                }
+            }
+            Color::Rgb(r, g, b) => Some(format!("#{:02X}{:02X}{:02X}", r, g, b)),
+        }
     }
 
     fn simple_hash(s: &str) -> u64 {
@@ -1025,7 +1089,7 @@ impl BatchRenderer {
 
             if !first_cell && (cell.fg != last_fg || cell.bg != last_bg || cell.attrs != last_attrs)
             {
-                let face_str = self.build_face_string(&last_fg, &last_bg, &last_attrs);
+                let face_str = Self::build_face_string_static(&last_fg, &last_bg, &last_attrs);
                 if !face_str.is_empty() && content.len() > span_start {
                     spans.push((span_start, content.len(), face_str));
                 }
@@ -1043,7 +1107,7 @@ impl BatchRenderer {
             col += cell.width.max(1) as usize;
         }
 
-        let face_str = self.build_face_string(&last_fg, &last_bg, &last_attrs);
+        let face_str = Self::build_face_string_static(&last_fg, &last_bg, &last_attrs);
         if !face_str.is_empty() && content.len() > span_start {
             spans.push((span_start, content.len(), face_str));
         }
@@ -1058,17 +1122,49 @@ impl BatchRenderer {
         }
     }
 
-    fn render_row_to_hash(&self, backend: &dyn VtBackend, row: i32, cols: u16) -> RowHash {
-        let cells = backend.get_rows_batch(row, row + 1);
-        if let Some(row_cells) = cells.into_iter().next() {
-            self.render_cells_to_hash(&row_cells)
-        } else {
-            RowHash {
-                hash: 0,
-                content: String::new(),
-                spans: Vec::new(),
+    pub fn prerender_scrollback_line(
+        &self,
+        cells: &[Cell],
+    ) -> (String, Vec<(usize, usize, String)>) {
+        let mut content = String::with_capacity(cells.len());
+        let mut spans: Vec<(usize, usize, String)> = Vec::new();
+
+        let mut col = 0usize;
+        let mut span_start = 0usize;
+        let mut last_fg = Color::Default;
+        let mut last_bg = Color::Default;
+        let mut last_attrs = CellAttrs::empty();
+        let mut first_cell = true;
+
+        while col < cells.len() {
+            let cell = &cells[col];
+
+            if !first_cell && (cell.fg != last_fg || cell.bg != last_bg || cell.attrs != last_attrs)
+            {
+                let face_str = Self::build_face_string_static(&last_fg, &last_bg, &last_attrs);
+                if !face_str.is_empty() && content.len() > span_start {
+                    spans.push((span_start, content.len(), face_str));
+                }
+                span_start = content.len();
             }
+
+            last_fg = cell.fg.clone();
+            last_bg = cell.bg.clone();
+            last_attrs = cell.attrs;
+            first_cell = false;
+
+            let ch = if cell.char == '\0' { ' ' } else { cell.char };
+            content.push(ch);
+
+            col += cell.width.max(1) as usize;
         }
+
+        let face_str = Self::build_face_string_static(&last_fg, &last_bg, &last_attrs);
+        if !face_str.is_empty() && content.len() > span_start {
+            spans.push((span_start, content.len(), face_str));
+        }
+
+        (content.trim_end().to_string(), spans)
     }
 
     pub fn prerender_frame(&self, backend: &dyn VtBackend) -> PrerenderedFrame {
@@ -1104,6 +1200,19 @@ impl BatchRenderer {
             cursor: (cursor.row, cursor.col),
             rows,
             cols,
+        }
+    }
+
+    fn render_row_to_hash(&self, backend: &dyn VtBackend, row: i32) -> RowHash {
+        let rows = backend.get_screen_rows_batch(row as u16, row as u16 + 1);
+        if let Some(row_cells) = rows.into_iter().next() {
+            self.render_cells_to_hash(&row_cells)
+        } else {
+            RowHash {
+                hash: 0,
+                content: String::new(),
+                spans: Vec::new(),
+            }
         }
     }
 
@@ -1514,7 +1623,7 @@ impl BatchRenderer {
         }
 
         for row in start_row..end_row {
-            let new_hash = self.render_row_to_hash(backend, row, cols);
+            let new_hash = self.render_row_to_hash(backend, row);
 
             let char_diff = match &self.prev_rows[row as usize] {
                 Some(prev) => Self::compute_char_diff(prev, &new_hash),
@@ -1526,7 +1635,7 @@ impl BatchRenderer {
                     overlay_ops: new_hash
                         .spans
                         .iter()
-                        .map(|(s, e, f)| OverlayOp::Add {
+                        .map(|(s, e, f): &(usize, usize, String)| OverlayOp::Add {
                             start: *s,
                             end: *e,
                             face: f.clone(),
