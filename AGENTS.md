@@ -337,27 +337,37 @@ tokio::spawn(async move {
 | RingScrollback → Renderer | Cell 읽기 | **낮음** | - O(1) 접근 |
 | **Renderer → Emacs** | **Elisp funcall** | **높음** | ⚠️ 주요 병목 |
 
-**주요 병목: Elisp funcall**
+**주요 병목: Elisp funcall (Overlay 생성)**
 
 ```elisp
-;; 현재: 행마다 insert + put-text-property 호출
+;; 현재 구현: overlay 기반 렌더링
 (insert text)
-(put-text-property start end 'face face-spec)
+(make-overlay start end)
+(overlay-put ov 'face face-spec)
 
 ;; 문제점:
 ;; • 각 funcall은 Rust → C → Elisp 컨텍스트 스위칭
 ;; • 대량 스크롤백 시 수천 번의 funcall 발생
 ;; • Emacs GC 트리거 가능성
+;; • Overlay 객체 생성/관리 오버헤드
 ```
+
+**Overlay vs Text-property 비교:**
+
+| 방식 | 장점 | 단점 |
+|------|------|------|
+| **Overlay** (현재) | 텍스트와 독립적, 동적 업데이트 용이 | 객체 생성 비용, 많아지면 느려짐 |
+| **Text-property** | 텍스트에 내장, 오버헤드 적음 | 텍스트 변경 시 속성도 영향받음 |
 
 **개선 방안:**
 
 | 방안 | 설명 | 효과 |
 |------|------|------|
 | 배치 삽입 | 여러 행을 하나의 문자열로 합쳐서 한 번에 insert | funcall 횟수 N → 1 |
-| text-property 배치 | 연속된 동일 속성을 하나의 범위로 병합 | funcall 횟수 감소 |
+| Overlay 병합 | 연속된 동일 속성을 하나의 overlay로 | overlay 객체 수 감소 |
 | 지연 렌더링 | 화면에 보이는 부분만 렌더링 | 불필요한 렌더링 제거 |
 | Pre-rendering | Rust에서 완전한 텍스트+속성 준비 | Elisp 처리 최소화 |
+| Alt screen: text-property | TUI 앱은 매 프레임 전체 교체 → text-property가 효율적 | 이미 구현됨 (Phase 3) |
 
 #### 현재 구현 상태
 
