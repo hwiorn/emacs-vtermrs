@@ -74,11 +74,6 @@ pub trait VtBackend: Send + Sync {
         false
     }
 
-    /// Returns true if this backend performs better or requires batch rendering.
-    fn prefers_batch_rendering(&self) -> bool {
-        false
-    }
-
     fn keyboard_unichar(&mut self, c: char, modifiers: Modifiers);
     fn keyboard_key(&mut self, key: TermKey, modifiers: Modifiers);
     fn keyboard_start_paste(&mut self);

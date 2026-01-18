@@ -331,9 +331,10 @@ impl BatchRenderer {
             self.linenum += new_lines;
             self.sb_pending = 0;
 
-            let screen_rows_to_update = (new_lines as u16).min(height as u16);
+            // After pushing scrollback, the screen rows have shifted.
+            // We need to update the entire screen to ensure consistency and avoid duplication.
             let adjusted_damage = DamageRegion {
-                start_row: (height as u16).saturating_sub(screen_rows_to_update),
+                start_row: 0,
                 end_row: height as u16,
                 is_full_redraw: false,
             };
@@ -1419,7 +1420,7 @@ impl BatchRenderer {
 
     pub fn render_row_to_hash(&self, backend: &dyn VtBackend, row: i32) -> RowHash {
         let cols = backend.get_cols();
-        let row_cells = if backend.prefers_batch_rendering() && row >= 0 {
+        let row_cells = if row >= 0 {
             let batch = backend.get_screen_rows_batch(row as u16, row as u16 + 1);
             if batch.is_empty() {
                 vec![Cell::new(' '); cols as usize]

@@ -563,50 +563,12 @@ impl VtBackend for GhosttyBackend {
             return vec![Cell::new(' '); self.cols as usize];
         }
 
-        let cols = self.cols;
-        let mut result = Vec::with_capacity(cols as usize);
-        let mut prev_width: u8 = 1;
-
-        for col in 0..cols {
-            let cell_data = self.terminal.get_cell_at(row, col);
-
-            let fg = self.normalize_color(cell_data.fg.r, cell_data.fg.g, cell_data.fg.b, true);
-            let bg = self.normalize_color(cell_data.bg.r, cell_data.bg.g, cell_data.bg.b, false);
-
-            let mut attrs = CellAttrs::empty();
-            if cell_data.flags & 0x02 != 0 {
-                attrs |= CellAttrs::BOLD;
-            }
-            if cell_data.flags & 0x04 != 0 {
-                attrs |= CellAttrs::ITALIC;
-            }
-            if cell_data.flags & 0x08 != 0 {
-                attrs |= CellAttrs::UNDERLINE;
-            }
-            if cell_data.flags & 0x01 != 0 {
-                attrs |= CellAttrs::REVERSE;
-            }
-            if cell_data.flags & 0x40 != 0 {
-                attrs |= CellAttrs::STRIKE;
-            }
-
-            let mut chars = ['\0'; 6];
-            chars[0] = cell_data.char;
-
-            let width = if prev_width > 1 { 0 } else { cell_data.width };
-
-            result.push(Cell {
-                chars,
-                char_count: if width == 0 { 0 } else { 1 },
-                width,
-                fg,
-                bg,
-                attrs,
-            });
-
-            prev_width = cell_data.width;
+        let batch = self.get_screen_rows_batch(row, row + 1);
+        if batch.is_empty() {
+            vec![Cell::new(' '); self.cols as usize]
+        } else {
+            batch[0].clone()
         }
-        result
     }
 
     fn is_screen_eol(&self, row: u16, col: u16) -> bool {
@@ -627,10 +589,6 @@ impl VtBackend for GhosttyBackend {
 
     fn is_alt_screen(&self) -> bool {
         self.terminal.is_alt_screen()
-    }
-
-    fn prefers_batch_rendering(&self) -> bool {
-        true
     }
 
     fn get_screen_rows_batch(&self, start_row: u16, end_row: u16) -> Vec<Vec<Cell>> {
