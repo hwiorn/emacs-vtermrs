@@ -5,7 +5,6 @@ use crate::scrollback::RingScrollback;
 use anyhow::Result;
 use emacs::{Env, IntoLisp, Value};
 use similar::{ChangeTag, TextDiff};
-use unicode_width::UnicodeWidthChar;
 
 use unicode_normalization::UnicodeNormalization;
 
@@ -208,6 +207,14 @@ fn normalize_text_with_string_spans(
         .collect();
 
     (normalized, adjusted_spans)
+}
+
+fn is_hangul_jamo(c: char) -> bool {
+    // Hangul Jamo: U+1100 - U+11FF
+    // Hangul Compatibility Jamo: U+3130 - U+318F
+    // Hangul Jamo Extended-A: U+A960 - U+A97F
+    // Hangul Jamo Extended-B: U+D7B0 - U+D7FF
+    matches!(c, '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' | '\u{A960}'..='\u{A97F}' | '\u{D7B0}'..='\u{D7FF}')
 }
 
 impl BatchRenderer {
@@ -1034,27 +1041,29 @@ impl BatchRenderer {
             last_attrs = cell.attrs;
             first_cell = false;
 
-            let mut actual_width = 0usize;
             if cell.char_count == 0 {
                 text.push(' ');
-                actual_width = 1;
             } else {
                 for i in 0..cell.char_count as usize {
                     if cell.chars[i] != '\0' {
                         text.push(cell.chars[i]);
-                        if i == 0 {
-                            // Use unicode_width to determine how many terminal columns to skip
-                            use unicode_width::UnicodeWidthChar;
-                            actual_width = cell.chars[i].width().unwrap_or(1);
-                        }
                     }
                 }
             }
             byte_pos = text.len();
 
-            // Move to the next cell. If the character was wide, we skip the next column
-            // by incrementing col by actual_width.
-            col += actual_width.max(1);
+            // If the cell contains Hangul Jamo, force step to 1 to collect all jamos.
+            // Otherwise, use the cell's width (skipping continuation cells).
+            let is_jamo = cell.char_count > 0 && is_hangul_jamo(cell.chars[0]);
+            let step = if is_jamo { 1 } else { cell.width.max(1) as usize };
+            col += step;
+        }
+
+                }
+            }
+            byte_pos = text.len();
+
+            col += 1;
         }
 
         if byte_pos > span_start {
@@ -1363,26 +1372,25 @@ impl BatchRenderer {
             last_attrs = cell.attrs;
             first_cell = false;
 
-            let mut actual_width = 0usize;
             if cell.char_count == 0 {
                 content.push(' ');
-                actual_width = 1;
             } else {
                 for i in 0..cell.char_count as usize {
                     if cell.chars[i] != '\0' {
                         content.push(cell.chars[i]);
-                        if i == 0 {
-                            // Use unicode_width to determine how many terminal columns to skip
-                            use unicode_width::UnicodeWidthChar;
-                            actual_width = cell.chars[i].width().unwrap_or(1);
-                        }
                     }
                 }
             }
 
-            // Move to the next cell. If the character was wide, we skip the next column
-            // by incrementing col by actual_width.
-            col += actual_width.max(1);
+            // If the cell contains Hangul Jamo, force step to 1 to collect all jamos.
+            // Otherwise, use the cell's width (skipping continuation cells).
+            let is_jamo = cell.char_count > 0 && is_hangul_jamo(cell.chars[0]);
+            let step = if is_jamo {
+                1
+            } else {
+                cell.width.max(1) as usize
+            };
+            col += step;
         }
 
         let face_str = Self::build_face_string_static(&last_fg, &last_bg, &last_attrs);
