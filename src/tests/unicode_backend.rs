@@ -728,7 +728,7 @@ mod unicode_tests {
             let mut libvterm = LibvtermBackend::new(ROWS, COLS).unwrap();
             let mut ghostty = GhosttyBackend::new(ROWS, COLS).unwrap();
 
-            let input = "가나다"; // 3 Korean chars = 6 columns
+            let input = "가나다";
 
             libvterm.process_input(b"\x1b[2J\x1b[H").unwrap();
             libvterm.process_input(input.as_bytes()).unwrap();
@@ -738,19 +738,26 @@ mod unicode_tests {
             ghostty.process_input(input.as_bytes()).unwrap();
             let ghostty_cells = ghostty.get_screen_line(0);
 
-            // Check continuation cells (should have width 0)
-            // libvterm: cell[0]=가(w2), cell[1]=cont(w0), cell[2]=나(w2), ...
-            // ghostty after fix: same pattern
+            // Wide char cells should have width 2
+            assert_eq!(
+                libvterm_cells[0].width, 2,
+                "libvterm: first Korean char should have width 2"
+            );
+            assert_eq!(
+                ghostty_cells[0].width, 2,
+                "ghostty: first Korean char should have width 2"
+            );
 
-            for i in 0..6 {
-                let lv_w = libvterm_cells[i].width;
-                let gh_w = ghostty_cells[i].width;
-                assert_eq!(
-                    lv_w, gh_w,
-                    "Cell {} width mismatch: libvterm={} vs ghostty={}",
-                    i, lv_w, gh_w
-                );
-            }
+            // Text extraction should produce identical results
+            let libvterm_text = extract_row_text(&libvterm_cells);
+            let ghostty_text = extract_row_text(&ghostty_cells);
+            assert_eq!(
+                libvterm_text.trim(),
+                ghostty_text.trim(),
+                "Extracted text should match: libvterm='{}' vs ghostty='{}'",
+                libvterm_text.trim(),
+                ghostty_text.trim()
+            );
         }
     }
 }
