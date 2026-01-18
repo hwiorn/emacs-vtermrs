@@ -1418,16 +1418,18 @@ impl BatchRenderer {
     }
 
     pub fn render_row_to_hash(&self, backend: &dyn VtBackend, row: i32) -> RowHash {
-        let rows = backend.get_screen_rows_batch(row as u16, row as u16 + 1);
-        if let Some(row_cells) = rows.into_iter().next() {
-            self.render_cells_to_hash(&row_cells)
-        } else {
-            RowHash {
-                hash: 0,
-                content: String::new(),
-                spans: Vec::new(),
+        let cols = backend.get_cols();
+        let row_cells = if backend.prefers_batch_rendering() && row >= 0 {
+            let batch = backend.get_screen_rows_batch(row as u16, row as u16 + 1);
+            if batch.is_empty() {
+                vec![Cell::new(' '); cols as usize]
+            } else {
+                batch[0].clone()
             }
-        }
+        } else {
+            backend.get_screen_line(row as u16)
+        };
+        self.render_cells_to_hash(&row_cells)
     }
 
     pub(crate) fn prerender_diff(
