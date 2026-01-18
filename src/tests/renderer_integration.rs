@@ -195,4 +195,67 @@ mod renderer_integration_tests {
             "ghostty: Row 2 should contain CPU bar"
         );
     }
+
+    /// Robustness tests for renderer's cell-to-string logic
+    #[test]
+    fn test_renderer_wide_char_robustness() {
+        let renderer = BatchRenderer::new();
+        let mut cells = vec![Cell::new(' '); 10];
+
+        // Case 1: Libvterm style (Wide char + Width 0)
+        // [('무', w2), ('\0', w0), ('제', w2), ('\0', w0)]
+        cells[0] = Cell {
+            chars: ['무', '\0', '\0', '\0', '\0', '\0'],
+            char_count: 1,
+            width: 2,
+            ..Cell::new(' ')
+        };
+        cells[1] = Cell {
+            chars: ['\0'; 6],
+            char_count: 0,
+            width: 0,
+            ..Cell::new(' ')
+        };
+        cells[2] = Cell {
+            chars: ['제', '\0', '\0', '\0', '\0', '\0'],
+            char_count: 1,
+            width: 2,
+            ..Cell::new(' ')
+        };
+        cells[3] = Cell {
+            chars: ['\0'; 6],
+            char_count: 0,
+            width: 0,
+            ..Cell::new(' ')
+        };
+
+        let hash = renderer.render_cells_to_hash(&cells);
+        assert_eq!(
+            hash.content.trim(),
+            "무제",
+            "Renderer should handle Libvterm style wide chars"
+        );
+
+        // Case 2: Normalized style (Wide char + Width 0 with space)
+        let mut cells2 = vec![Cell::new(' '); 10];
+        cells2[0] = Cell {
+            chars: ['무', '\0', '\0', '\0', '\0', '\0'],
+            char_count: 1,
+            width: 2,
+            ..Cell::new(' ')
+        };
+        cells2[1] = Cell {
+            chars: [' ', '\0', '\0', '\0', '\0', '\0'],
+            char_count: 0,
+            width: 0,
+            ..Cell::new(' ')
+        };
+
+        let hash2 = renderer.render_cells_to_hash(&cells2);
+        assert_eq!(
+            hash2.content.trim(),
+            "무",
+            "Renderer should handle normalized wide chars"
+        );
+    }
 }

@@ -1034,10 +1034,8 @@ impl BatchRenderer {
             last_attrs = cell.attrs;
             first_cell = false;
 
-            let mut actual_width = 0usize;
             if cell.char_count == 0 {
                 text.push(' ');
-                actual_width = 1;
             } else {
                 for i in 0..cell.char_count as usize {
                     let ch = if cell.chars[i] == '\0' {
@@ -1046,14 +1044,11 @@ impl BatchRenderer {
                         cell.chars[i]
                     };
                     text.push(ch);
-                    if i == 0 {
-                        actual_width = ch.width().unwrap_or(1);
-                    }
                 }
             }
             byte_pos = text.len();
 
-            col += actual_width.max(1);
+            col += cell.width.max(1) as usize;
         }
 
         if byte_pos > span_start {
@@ -1296,10 +1291,8 @@ impl BatchRenderer {
             last_attrs = cell.attrs;
             first_cell = false;
 
-            let mut actual_width = 0usize;
             if cell.char_count == 0 {
                 content.push(' ');
-                actual_width = 1;
             } else {
                 for i in 0..cell.char_count as usize {
                     let ch = if cell.chars[i] == '\0' {
@@ -1308,15 +1301,10 @@ impl BatchRenderer {
                         cell.chars[i]
                     };
                     content.push(ch);
-                    if i == 0 {
-                        actual_width = ch.width().unwrap_or(1);
-                    }
                 }
             }
 
-            // Move to the next actual character position.
-            // If the character is wide (width 2), we skip the next column.
-            col += actual_width.max(1);
+            col += cell.width.max(1) as usize;
         }
 
         let face_str = Self::build_face_string_static(&last_fg, &last_bg, &last_attrs);
