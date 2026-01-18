@@ -1045,24 +1045,28 @@ impl BatchRenderer {
             last_attrs = cell.attrs;
             first_cell = false;
 
+            let mut actual_width = 0usize;
             if cell.char_count == 0 {
                 text.push(' ');
+                actual_width = 1;
             } else {
                 for i in 0..cell.char_count as usize {
                     if cell.chars[i] != '\0' {
                         text.push(cell.chars[i]);
+                        if i == 0 {
+                            // Use unicode_width to determine how many terminal columns to skip
+                            use unicode_width::UnicodeWidthChar;
+                            actual_width = cell.chars[i].width().unwrap_or(1);
+                        }
                     }
                 }
             }
             byte_pos = text.len();
 
-            // Always step 1 for Jamo, otherwise use width
-            let step = if is_jamo {
-                1
-            } else {
-                cell.width.max(1) as usize
-            };
-            col += step;
+            // Ensure we skip the correct number of columns based on the character's display width.
+            // This prevents the "spaced out" (한 글자씩 띄어짐) issue by skipping the
+            // backend's placeholder/continuation cells.
+            col += actual_width.max(cell.width as usize).max(1);
         }
 
         if byte_pos > span_start {
