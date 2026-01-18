@@ -1016,12 +1016,15 @@ impl BatchRenderer {
             spans.push((span_start, byte_pos, last_fg, last_bg, last_attrs));
         }
 
-        // Phase 2: Single insert for entire line text
-        let start_pos: i64 = env.call("point", [])?.into_rust()?;
-        env.call("insert", [text.as_str().into_lisp(env)?])?;
+        // Phase 2: NFC normalize text and adjust spans (for macOS Korean filenames)
+        let (normalized_text, normalized_spans) = normalize_text_with_spans(&text, spans);
 
-        // Phase 3: Create overlays for non-default spans
-        for (span_start, span_end, fg, bg, attrs) in spans {
+        // Phase 3: Single insert for entire line text
+        let start_pos: i64 = env.call("point", [])?.into_rust()?;
+        env.call("insert", [normalized_text.as_str().into_lisp(env)?])?;
+
+        // Phase 4: Create overlays for non-default spans
+        for (span_start, span_end, fg, bg, attrs) in normalized_spans {
             let face = self.build_face(env, &fg, &bg, &attrs)?;
             if face.is_not_nil() {
                 let overlay_start = start_pos + span_start as i64;
