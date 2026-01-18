@@ -1,0 +1,756 @@
+//! Unicode handling tests for all backends
+//!
+//! Tests cover:
+//! 1. Korean (Hangul) - Wide characters, NFD/NFC normalization
+//! 2. Emoji - Various widths, ZWJ sequences, skin tones
+//! 3. RTL (Right-to-Left) - Arabic, Hebrew
+//! 4. Combining characters - Accents, diacritics
+//! 5. Special Unicode - Mathematical symbols, box drawing
+//! 6. Column truncation - Wide chars at line boundaries
+//! 7. Escape sequence handling with Unicode
+
+#![allow(dead_code)]
+
+#[cfg(test)]
+mod unicode_tests {
+    use crate::backend::{Cell, VtBackend};
+
+    const ROWS: u16 = 24;
+    const COLS: u16 = 80;
+
+    fn extract_row_text(cells: &[Cell]) -> String {
+        let mut result = String::new();
+        let mut prev_width = 0u8;
+        for cell in cells {
+            // Skip continuation cells:
+            // 1. width=0 (libvterm style)
+            // 2. After a wide char (width>1), skip the next cell if it's a space
+            if cell.width == 0 {
+                continue;
+            }
+            if prev_width > 1 && cell.char_count == 1 && cell.chars[0] == ' ' {
+                prev_width = cell.width;
+                continue;
+            }
+            for i in 0..cell.char_count as usize {
+                if cell.chars[i] != '\0' {
+                    result.push(cell.chars[i]);
+                }
+            }
+            prev_width = cell.width;
+        }
+        result
+    }
+
+    /// Helper to get cell widths for a row
+    fn get_cell_widths(cells: &[Cell]) -> Vec<u8> {
+        cells.iter().map(|c| c.width).collect()
+    }
+
+    /// Helper to count non-empty cells
+    fn count_non_empty_cells(cells: &[Cell]) -> usize {
+        cells
+            .iter()
+            .filter(|c| c.char_count > 0 && c.chars[0] != ' ')
+            .count()
+    }
+
+    /// Test data for various Unicode categories
+    mod test_data {
+        // Korean (Hangul) - each character is width 2
+        pub const KOREAN_SIMPLE: &str = "한글";
+        pub const KOREAN_SENTENCE: &str = "안녕하세요";
+        pub const KOREAN_MIXED: &str = "Hello 한글 World";
+
+        // NFD form of Korean (decomposed jamo)
+        // "가" in NFD = U+1100 (ᄀ) + U+1161 (ᅡ)
+        pub const KOREAN_NFD: &str = "\u{1100}\u{1161}"; // "가" decomposed
+        pub const KOREAN_NFC: &str = "가"; // "가" composed
+
+        // Emoji - various types
+        pub const EMOJI_SIMPLE: &str = "😀"; // width 2
+        pub const EMOJI_SEQUENCE: &str = "👨‍👩‍👧‍👦"; // ZWJ family
+        pub const EMOJI_SKIN_TONE: &str = "👋🏻"; // wave + skin tone
+        pub const EMOJI_FLAG: &str = "🇰🇷"; // Korean flag (regional indicators)
+        pub const EMOJI_MIXED: &str = "Hello 😀 World 🎉";
+
+        // RTL (Right-to-Left) characters
+        pub const ARABIC_SIMPLE: &str = "مرحبا"; // "Hello" in Arabic
+        pub const HEBREW_SIMPLE: &str = "שלום"; // "Hello" in Hebrew
+        pub const RTL_MIXED: &str = "Hello مرحبا World";
+
+        // Combining characters (accents, diacritics)
+        pub const COMBINING_ACUTE: &str = "e\u{0301}"; // é (e + combining acute)
+        pub const COMBINING_MULTIPLE: &str = "o\u{0302}\u{0323}"; // ộ (o + circumflex + dot below)
+        pub const PRECOMPOSED_ACUTE: &str = "é"; // precomposed é
+
+        // Special Unicode
+        pub const BOX_DRAWING: &str = "┌─┐│ │└─┘";
+        pub const MATH_SYMBOLS: &str = "∑∏∫∂∇";
+        pub const CURRENCY: &str = "€£¥₩";
+
+        // Edge cases
+        pub const ZERO_WIDTH_JOINER: &str = "\u{200D}"; // ZWJ
+        pub const ZERO_WIDTH_SPACE: &str = "\u{200B}"; // ZWSP
+        pub const SOFT_HYPHEN: &str = "\u{00AD}"; // Soft hyphen
+
+        // Potentially problematic sequences
+        pub const OVERLONG_COMBINING: &str = "a\u{0300}\u{0301}\u{0302}\u{0303}\u{0304}"; // a with 5 combining marks
+        pub const BIDIRECTIONAL_OVERRIDE: &str = "\u{202E}ABC\u{202C}"; // RLO + text + PDF
+    }
+
+    /// Macro to generate backend-specific test modules
+    macro_rules! backend_unicode_tests {
+        ($backend_name:ident, $backend_type:ty, $feature:literal) => {
+            #[cfg(feature = $feature)]
+            mod $backend_name {
+                use super::test_data::*;
+                use super::*;
+
+                fn create_backend() -> $backend_type {
+                    <$backend_type>::new(ROWS, COLS).expect("Failed to create backend")
+                }
+
+                fn process_and_get_row(
+                    backend: &mut $backend_type,
+                    input: &str,
+                    row: u16,
+                ) -> Vec<Cell> {
+                    // Clear screen and move to home
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    // Write the input
+                    backend.process_input(input.as_bytes()).unwrap();
+                    // Get the row
+                    backend.get_screen_line(row)
+                }
+
+                // ==================== Korean Tests ====================
+
+                #[test]
+                fn test_korean_simple() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, KOREAN_SIMPLE, 0);
+                    let text = extract_row_text(&cells);
+
+                    assert!(
+                        text.starts_with(KOREAN_SIMPLE),
+                        "{}: Korean '{}' should be preserved, got '{}'",
+                        stringify!($backend_name),
+                        KOREAN_SIMPLE,
+                        text.trim()
+                    );
+                }
+
+                #[test]
+                fn test_korean_width() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, KOREAN_SIMPLE, 0);
+
+                    // "한글" = 2 wide chars = 4 columns
+                    // First char should have width 2
+                    assert_eq!(
+                        cells[0].width,
+                        2,
+                        "{}: First Korean char should have width 2, got {}",
+                        stringify!($backend_name),
+                        cells[0].width
+                    );
+
+                    // Second cell should be continuation (width 0) or next char
+                    // Different backends handle this differently
+                    let total_width: u8 = cells[0..4].iter().map(|c| c.width).sum();
+                    assert!(
+                        total_width >= 4,
+                        "{}: Korean '한글' should occupy at least 4 columns, got {}",
+                        stringify!($backend_name),
+                        total_width
+                    );
+                }
+
+                #[test]
+                fn test_korean_sentence() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, KOREAN_SENTENCE, 0);
+                    let text = extract_row_text(&cells);
+
+                    assert!(
+                        text.starts_with(KOREAN_SENTENCE),
+                        "{}: Korean sentence should be preserved, got '{}'",
+                        stringify!($backend_name),
+                        text.trim()
+                    );
+                }
+
+                #[test]
+                fn test_korean_mixed_with_ascii() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, KOREAN_MIXED, 0);
+                    let text = extract_row_text(&cells);
+
+                    assert!(
+                        text.contains("Hello") && text.contains("한글") && text.contains("World"),
+                        "{}: Mixed Korean/ASCII should be preserved, got '{}'",
+                        stringify!($backend_name),
+                        text.trim()
+                    );
+                }
+
+                // ==================== Emoji Tests ====================
+
+                #[test]
+                fn test_emoji_simple() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, EMOJI_SIMPLE, 0);
+                    let text = extract_row_text(&cells);
+
+                    // Emoji should be present (may be rendered differently by backends)
+                    assert!(
+                        !text.trim().is_empty(),
+                        "{}: Emoji should produce some output",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_emoji_width() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, EMOJI_SIMPLE, 0);
+
+                    // Simple emoji should have width 2
+                    assert!(
+                        cells[0].width >= 1,
+                        "{}: Emoji should have width >= 1, got {}",
+                        stringify!($backend_name),
+                        cells[0].width
+                    );
+                }
+
+                #[test]
+                fn test_emoji_mixed_with_text() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, EMOJI_MIXED, 0);
+                    let text = extract_row_text(&cells);
+
+                    assert!(
+                        text.contains("Hello") && text.contains("World"),
+                        "{}: Text around emoji should be preserved, got '{}'",
+                        stringify!($backend_name),
+                        text.trim()
+                    );
+                }
+
+                #[test]
+                fn test_emoji_zwj_sequence() {
+                    let mut backend = create_backend();
+                    // ZWJ sequences may be rendered as single glyph or multiple
+                    let cells = process_and_get_row(&mut backend, EMOJI_SEQUENCE, 0);
+
+                    // Should not crash and should produce some output
+                    let non_empty = count_non_empty_cells(&cells);
+                    assert!(
+                        non_empty >= 1,
+                        "{}: ZWJ emoji sequence should produce output",
+                        stringify!($backend_name)
+                    );
+                }
+
+                // ==================== RTL Tests ====================
+
+                #[test]
+                fn test_rtl_arabic() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, ARABIC_SIMPLE, 0);
+
+                    // Should not crash - RTL handling varies by backend
+                    let non_empty = count_non_empty_cells(&cells);
+                    assert!(
+                        non_empty >= 1,
+                        "{}: Arabic text should produce output without crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_rtl_hebrew() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, HEBREW_SIMPLE, 0);
+
+                    let non_empty = count_non_empty_cells(&cells);
+                    assert!(
+                        non_empty >= 1,
+                        "{}: Hebrew text should produce output without crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_rtl_mixed() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, RTL_MIXED, 0);
+                    let text = extract_row_text(&cells);
+
+                    // ASCII parts should be preserved
+                    assert!(
+                        text.contains("Hello") && text.contains("World"),
+                        "{}: ASCII in RTL mixed text should be preserved, got '{}'",
+                        stringify!($backend_name),
+                        text.trim()
+                    );
+                }
+
+                #[test]
+                fn test_rtl_bidi_override() {
+                    let mut backend = create_backend();
+                    // This tests bidirectional override characters
+                    // Should not crash or cause segfault
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let cells = process_and_get_row(&mut backend, BIDIRECTIONAL_OVERRIDE, 0);
+                        let _ = extract_row_text(&cells);
+                    }));
+
+                    assert!(
+                        result.is_ok(),
+                        "{}: Bidirectional override should not panic",
+                        stringify!($backend_name)
+                    );
+                }
+
+                // ==================== Combining Character Tests ====================
+
+                #[test]
+                fn test_combining_acute() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, COMBINING_ACUTE, 0);
+
+                    // e + combining acute should be in one cell or two
+                    // The important thing is it doesn't crash
+                    let non_empty = count_non_empty_cells(&cells);
+                    assert!(
+                        non_empty >= 1,
+                        "{}: Combining acute should produce output",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_combining_multiple() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, COMBINING_MULTIPLE, 0);
+
+                    let non_empty = count_non_empty_cells(&cells);
+                    assert!(
+                        non_empty >= 1,
+                        "{}: Multiple combining marks should produce output",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_overlong_combining() {
+                    let mut backend = create_backend();
+                    // Test with many combining marks - should not overflow Cell.chars[6]
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let cells = process_and_get_row(&mut backend, OVERLONG_COMBINING, 0);
+                        let _ = extract_row_text(&cells);
+                    }));
+
+                    assert!(
+                        result.is_ok(),
+                        "{}: Overlong combining sequence should not panic",
+                        stringify!($backend_name)
+                    );
+                }
+
+                // ==================== Special Unicode Tests ====================
+
+                #[test]
+                fn test_box_drawing() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, BOX_DRAWING, 0);
+                    let text = extract_row_text(&cells);
+
+                    assert!(
+                        text.contains('┌') || text.contains('─'),
+                        "{}: Box drawing characters should be preserved, got '{}'",
+                        stringify!($backend_name),
+                        text.trim()
+                    );
+                }
+
+                #[test]
+                fn test_math_symbols() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, MATH_SYMBOLS, 0);
+                    let text = extract_row_text(&cells);
+
+                    assert!(
+                        text.contains('∑') || text.contains('∫'),
+                        "{}: Math symbols should be preserved, got '{}'",
+                        stringify!($backend_name),
+                        text.trim()
+                    );
+                }
+
+                #[test]
+                fn test_currency_symbols() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, CURRENCY, 0);
+                    let text = extract_row_text(&cells);
+
+                    assert!(
+                        text.contains('€') || text.contains('£'),
+                        "{}: Currency symbols should be preserved, got '{}'",
+                        stringify!($backend_name),
+                        text.trim()
+                    );
+                }
+
+                // ==================== Zero-Width Character Tests ====================
+
+                #[test]
+                fn test_zero_width_space() {
+                    let mut backend = create_backend();
+                    let input = format!("A{}B", ZERO_WIDTH_SPACE);
+                    let cells = process_and_get_row(&mut backend, &input, 0);
+                    let text = extract_row_text(&cells);
+
+                    // A and B should both be present
+                    assert!(
+                        text.contains('A') && text.contains('B'),
+                        "{}: Text around ZWSP should be preserved, got '{}'",
+                        stringify!($backend_name),
+                        text.trim()
+                    );
+                }
+
+                #[test]
+                fn test_zero_width_joiner() {
+                    let mut backend = create_backend();
+                    let input = format!("A{}B", ZERO_WIDTH_JOINER);
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let cells = process_and_get_row(&mut backend, &input, 0);
+                        let _ = extract_row_text(&cells);
+                    }));
+
+                    assert!(
+                        result.is_ok(),
+                        "{}: ZWJ should not cause panic",
+                        stringify!($backend_name)
+                    );
+                }
+
+                // ==================== Column Truncation Tests ====================
+
+                #[test]
+                fn test_wide_char_at_line_end() {
+                    let mut backend = create_backend();
+                    // Fill line with spaces up to column 79, then try to add wide char
+                    let padding = " ".repeat(79);
+                    let input = format!("{}가", padding); // 가 is width 2
+
+                    let cells = process_and_get_row(&mut backend, &input, 0);
+
+                    // Should not crash, wide char may wrap or be truncated
+                    assert!(
+                        cells.len() >= 80,
+                        "{}: Row should have at least 80 cells",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_wide_char_exactly_at_boundary() {
+                    let mut backend = create_backend();
+                    // Fill exactly to column 78 (0-indexed), then wide char fits exactly
+                    let padding = " ".repeat(78);
+                    let input = format!("{}한", padding); // 한 is width 2, fits in cols 78-79
+
+                    let cells = process_and_get_row(&mut backend, &input, 0);
+                    let text = extract_row_text(&cells);
+
+                    // Wide char should be present
+                    assert!(
+                        text.contains('한'),
+                        "{}: Wide char at boundary should be preserved, got '{}'",
+                        stringify!($backend_name),
+                        text.trim()
+                    );
+                }
+
+                #[test]
+                fn test_many_wide_chars_fill_line() {
+                    let mut backend = create_backend();
+                    // 40 Korean chars = 80 columns exactly
+                    let input = "가".repeat(40);
+
+                    let cells = process_and_get_row(&mut backend, &input, 0);
+                    let text = extract_row_text(&cells);
+
+                    // Count Korean chars
+                    let korean_count = text.chars().filter(|c| *c == '가').count();
+                    assert!(
+                        korean_count >= 38, // Allow some tolerance
+                        "{}: Should have ~40 Korean chars, got {}",
+                        stringify!($backend_name),
+                        korean_count
+                    );
+                }
+
+                // ==================== Escape Sequence with Unicode Tests ====================
+
+                #[test]
+                fn test_colored_korean() {
+                    let mut backend = create_backend();
+                    // Red foreground + Korean text + reset
+                    let input = "\x1b[31m한글\x1b[0m";
+
+                    let cells = process_and_get_row(&mut backend, input, 0);
+                    let text = extract_row_text(&cells);
+
+                    assert!(
+                        text.contains("한글"),
+                        "{}: Colored Korean should be preserved, got '{}'",
+                        stringify!($backend_name),
+                        text.trim()
+                    );
+                }
+
+                #[test]
+                fn test_cursor_movement_with_unicode() {
+                    let mut backend = create_backend();
+                    // Write Korean, move cursor back, write more
+                    let input = "한글\x1b[2D영어"; // Write 한글, move back 2, write 영어
+
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let cells = process_and_get_row(&mut backend, input, 0);
+                        let _ = extract_row_text(&cells);
+                    }));
+
+                    assert!(
+                        result.is_ok(),
+                        "{}: Cursor movement with Unicode should not panic",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_erase_with_unicode() {
+                    let mut backend = create_backend();
+                    // Write Korean, erase to end of line
+                    let input = "한글테스트\x1b[K";
+
+                    let cells = process_and_get_row(&mut backend, input, 0);
+                    let text = extract_row_text(&cells);
+
+                    // Text should be present (erase to EOL doesn't erase what's already there)
+                    assert!(
+                        text.contains("한글"),
+                        "{}: Korean before erase should be preserved, got '{}'",
+                        stringify!($backend_name),
+                        text.trim()
+                    );
+                }
+
+                #[test]
+                fn test_scroll_with_unicode() {
+                    let mut backend = create_backend();
+                    // Fill screen with Korean and scroll
+                    let mut input = String::new();
+                    for i in 0..30 {
+                        input.push_str(&format!("라인{:02}한글테스트\r\n", i));
+                    }
+
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(input.as_bytes()).unwrap();
+                    }));
+
+                    assert!(
+                        result.is_ok(),
+                        "{}: Scrolling with Unicode should not panic",
+                        stringify!($backend_name)
+                    );
+                }
+
+                // ==================== Stress Tests ====================
+
+                #[test]
+                fn test_rapid_unicode_output() {
+                    let mut backend = create_backend();
+                    // Rapid alternation between ASCII and Unicode
+                    let mut input = String::new();
+                    for i in 0..100 {
+                        input.push_str(&format!("Line{} 한글 emoji😀 عربي\r\n", i));
+                    }
+
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(input.as_bytes()).unwrap();
+                    }));
+
+                    assert!(
+                        result.is_ok(),
+                        "{}: Rapid Unicode output should not panic",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_all_unicode_categories_mixed() {
+                    let mut backend = create_backend();
+                    // Mix all categories in one line
+                    let input = "ASCII한글😀مرحباé∑€";
+
+                    let cells = process_and_get_row(&mut backend, input, 0);
+                    let text = extract_row_text(&cells);
+
+                    assert!(
+                        text.contains("ASCII"),
+                        "{}: ASCII in mixed Unicode should be preserved, got '{}'",
+                        stringify!($backend_name),
+                        text.trim()
+                    );
+                }
+            }
+        };
+    }
+
+    // Generate tests for each backend
+    backend_unicode_tests!(
+        libvterm,
+        crate::backend::libvterm::LibvtermBackend,
+        "backend-libvterm"
+    );
+    backend_unicode_tests!(
+        wezterm,
+        crate::backend::wezterm::WeztermBackend,
+        "backend-wezterm"
+    );
+    backend_unicode_tests!(
+        ghostty,
+        crate::backend::ghostty::GhosttyBackend,
+        "backend-ghostty"
+    );
+
+    // ==================== Cross-Backend Comparison Tests ====================
+
+    #[cfg(all(feature = "backend-libvterm", feature = "backend-wezterm"))]
+    mod cross_backend_tests {
+        use super::*;
+        use crate::backend::libvterm::LibvtermBackend;
+        use crate::backend::wezterm::WeztermBackend;
+
+        #[test]
+        fn test_korean_consistency_libvterm_wezterm() {
+            let mut libvterm = LibvtermBackend::new(ROWS, COLS).unwrap();
+            let mut wezterm = WeztermBackend::new(ROWS, COLS).unwrap();
+
+            let input = "한글테스트";
+
+            libvterm.process_input(b"\x1b[2J\x1b[H").unwrap();
+            libvterm.process_input(input.as_bytes()).unwrap();
+            let libvterm_cells = libvterm.get_screen_line(0);
+            let libvterm_text = extract_row_text(&libvterm_cells);
+
+            wezterm.process_input(b"\x1b[2J\x1b[H").unwrap();
+            wezterm.process_input(input.as_bytes()).unwrap();
+            let wezterm_cells = wezterm.get_screen_line(0);
+            let wezterm_text = extract_row_text(&wezterm_cells);
+
+            assert_eq!(
+                libvterm_text.trim(),
+                wezterm_text.trim(),
+                "Korean text should be consistent: libvterm='{}' vs wezterm='{}'",
+                libvterm_text.trim(),
+                wezterm_text.trim()
+            );
+        }
+
+        #[test]
+        fn test_wide_char_width_consistency() {
+            let mut libvterm = LibvtermBackend::new(ROWS, COLS).unwrap();
+            let mut wezterm = WeztermBackend::new(ROWS, COLS).unwrap();
+
+            let input = "가"; // Single Korean char
+
+            libvterm.process_input(b"\x1b[2J\x1b[H").unwrap();
+            libvterm.process_input(input.as_bytes()).unwrap();
+            let libvterm_cells = libvterm.get_screen_line(0);
+
+            wezterm.process_input(b"\x1b[2J\x1b[H").unwrap();
+            wezterm.process_input(input.as_bytes()).unwrap();
+            let wezterm_cells = wezterm.get_screen_line(0);
+
+            // Both should report width 2 for the first cell
+            assert_eq!(
+                libvterm_cells[0].width, 2,
+                "libvterm: Korean char should have width 2"
+            );
+            assert_eq!(
+                wezterm_cells[0].width, 2,
+                "wezterm: Korean char should have width 2"
+            );
+        }
+    }
+
+    #[cfg(all(feature = "backend-libvterm", feature = "backend-ghostty"))]
+    mod libvterm_ghostty_tests {
+        use super::*;
+        use crate::backend::ghostty::GhosttyBackend;
+        use crate::backend::libvterm::LibvtermBackend;
+
+        #[test]
+        fn test_korean_consistency_libvterm_ghostty() {
+            let mut libvterm = LibvtermBackend::new(ROWS, COLS).unwrap();
+            let mut ghostty = GhosttyBackend::new(ROWS, COLS).unwrap();
+
+            let input = "한글테스트";
+
+            libvterm.process_input(b"\x1b[2J\x1b[H").unwrap();
+            libvterm.process_input(input.as_bytes()).unwrap();
+            let libvterm_cells = libvterm.get_screen_line(0);
+            let libvterm_text = extract_row_text(&libvterm_cells);
+
+            ghostty.process_input(b"\x1b[2J\x1b[H").unwrap();
+            ghostty.process_input(input.as_bytes()).unwrap();
+            let ghostty_cells = ghostty.get_screen_line(0);
+            let ghostty_text = extract_row_text(&ghostty_cells);
+
+            assert_eq!(
+                libvterm_text.trim(),
+                ghostty_text.trim(),
+                "Korean text should be consistent: libvterm='{}' vs ghostty='{}'",
+                libvterm_text.trim(),
+                ghostty_text.trim()
+            );
+        }
+
+        #[test]
+        fn test_continuation_cell_handling() {
+            let mut libvterm = LibvtermBackend::new(ROWS, COLS).unwrap();
+            let mut ghostty = GhosttyBackend::new(ROWS, COLS).unwrap();
+
+            let input = "가나다"; // 3 Korean chars = 6 columns
+
+            libvterm.process_input(b"\x1b[2J\x1b[H").unwrap();
+            libvterm.process_input(input.as_bytes()).unwrap();
+            let libvterm_cells = libvterm.get_screen_line(0);
+
+            ghostty.process_input(b"\x1b[2J\x1b[H").unwrap();
+            ghostty.process_input(input.as_bytes()).unwrap();
+            let ghostty_cells = ghostty.get_screen_line(0);
+
+            // Check continuation cells (should have width 0)
+            // libvterm: cell[0]=가(w2), cell[1]=cont(w0), cell[2]=나(w2), ...
+            // ghostty after fix: same pattern
+
+            for i in 0..6 {
+                let lv_w = libvterm_cells[i].width;
+                let gh_w = ghostty_cells[i].width;
+                assert_eq!(
+                    lv_w, gh_w,
+                    "Cell {} width mismatch: libvterm={} vs ghostty={}",
+                    i, lv_w, gh_w
+                );
+            }
+        }
+    }
+}
