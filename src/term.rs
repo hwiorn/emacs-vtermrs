@@ -179,20 +179,32 @@ fn normalize_input_to_nfc(data: &[u8]) -> Vec<u8> {
     };
 
     let mut result = Vec::with_capacity(data.len());
-    let mut i = 0;
-    let bytes = text.as_bytes();
+    let mut chars = text.chars().peekable();
 
-    while i < bytes.len() {
-        if bytes[i] == 0x1b {
-            let seq_end = find_escape_sequence_end(bytes, i);
-            result.extend_from_slice(&bytes[i..seq_end]);
-            i = seq_end;
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            // Escape sequence starts
+            result.push(b'\x1b');
+            // We need to collect the rest of the escape sequence without normalization
+            while let Some(&next_c) = chars.peek() {
+                if next_c.is_ascii_alphabetic() || next_c == '\\' || next_c == '\x07' {
+                    result.extend(chars.next().unwrap().to_string().as_bytes());
+                    break;
+                }
+                result.extend(chars.next().unwrap().to_string().as_bytes());
+            }
         } else {
-            let text_end = find_next_escape_or_end(bytes, i);
-            let text_slice = &text[i..text_end];
-            let normalized: String = text_slice.nfc().collect();
+            // Normal text - collect until next escape and normalize
+            let mut chunk = String::new();
+            chunk.push(c);
+            while let Some(&next_c) = chars.peek() {
+                if next_c == '\x1b' {
+                    break;
+                }
+                chunk.push(chars.next().unwrap());
+            }
+            let normalized: String = chunk.nfc().collect();
             result.extend_from_slice(normalized.as_bytes());
-            i = text_end;
         }
     }
 

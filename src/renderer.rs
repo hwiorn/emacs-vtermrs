@@ -1378,7 +1378,11 @@ impl BatchRenderer {
             spans.push((span_start, content.len(), face_str));
         }
 
-        (content.trim_end().to_string(), spans)
+        // Final NFC normalization to handle any remaining NFD characters from backends
+        use unicode_normalization::UnicodeNormalization;
+        let normalized_content: String = content.nfc().collect();
+
+        (normalized_content.trim_end().to_string(), spans)
     }
 
     pub fn prerender_frame(&self, backend: &dyn VtBackend) -> PrerenderedFrame {
