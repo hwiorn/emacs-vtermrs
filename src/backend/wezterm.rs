@@ -653,19 +653,19 @@ impl VtBackend for WeztermBackend {
                             let attrs = c.attrs();
                             let raw_width = c.width() as u8;
 
-                            let width = if skip_next {
+                            let (width, char_count) = if skip_next {
                                 skip_next = false;
-                                0
+                                (0, 0)
                             } else {
                                 if raw_width > 1 {
                                     skip_next = true;
                                 }
-                                raw_width
+                                (raw_width, char_count as u8)
                             };
 
                             result.push(Cell {
                                 chars,
-                                char_count: if width == 0 { 0 } else { char_count as u8 },
+                                char_count,
                                 width,
                                 fg: Self::convert_color(attrs.foreground()),
                                 bg: Self::convert_color(attrs.background()),
