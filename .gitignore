@@ -21,5 +21,8 @@ emacs-vtermrs.dylib
 .zig-cache/
 zig-out/
 
+*.txt
+*.log
+
 # Local vendor builds (not used - libvterm from Homebrew)
 vendor/libvterm/

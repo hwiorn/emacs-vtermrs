@@ -1052,10 +1052,9 @@ impl BatchRenderer {
             }
             byte_pos = text.len();
 
-            // Ensure we skip the correct number of columns based on the character's display width.
-            // This prevents the "spaced out" (한 글자씩 띄어짐) issue by skipping the
-            // backend's placeholder/continuation cells.
-            col += actual_width.max(cell.width as usize).max(1);
+            // Move to the next cell. If the character was wide, we skip the next column
+            // by incrementing col by actual_width.
+            col += actual_width.max(1);
         }
 
         if byte_pos > span_start {
@@ -1381,10 +1380,9 @@ impl BatchRenderer {
                 }
             }
 
-            // Ensure we skip the correct number of columns based on the character's display width.
-            // This prevents the "spaced out" (한 글자씩 띄어짐) issue by skipping the
-            // backend's placeholder/continuation cells.
-            col += actual_width.max(cell.width as usize).max(1);
+            // Move to the next cell. If the character was wide, we skip the next column
+            // by incrementing col by actual_width.
+            col += actual_width.max(1);
         }
 
         let face_str = Self::build_face_string_static(&last_fg, &last_bg, &last_attrs);
