@@ -430,7 +430,7 @@ impl VtBackend for LibvtermBackend {
             Cell {
                 chars,
                 char_count: char_count as u8,
-                width: if cell.width == 0 { 1 } else { cell.width as u8 },
+                width: cell.width as u8,
                 fg,
                 bg,
                 attrs,

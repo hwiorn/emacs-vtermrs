@@ -634,34 +634,51 @@ impl VtBackend for WeztermBackend {
             .map(|row| {
                 let phys_row = screen.scrollback_or_visible_row(row as i32);
                 let line = screen.line_mut(phys_row);
+                let mut result = Vec::with_capacity(cols as usize);
+                let mut skip_next = false;
 
-                (0..cols)
-                    .map(|col| {
-                        if col as usize >= line.len() {
-                            return Cell::new(' ');
-                        }
-                        match line.get_cell(col as usize) {
-                            Some(c) => {
-                                let mut chars = ['\0'; 6];
-                                let mut char_count = 0;
-                                for ch in c.str().chars().take(6) {
-                                    chars[char_count] = ch;
-                                    char_count += 1;
-                                }
-                                let attrs = c.attrs();
-                                Cell {
-                                    chars,
-                                    char_count: char_count as u8,
-                                    width: c.width() as u8,
-                                    fg: Self::convert_color(attrs.foreground()),
-                                    bg: Self::convert_color(attrs.background()),
-                                    attrs: Self::convert_attrs(attrs),
-                                }
+                for col in 0..cols {
+                    if col as usize >= line.len() {
+                        result.push(Cell::new(' '));
+                        continue;
+                    }
+                    match line.get_cell(col as usize) {
+                        Some(c) => {
+                            let mut chars = ['\0'; 6];
+                            let mut char_count = 0;
+                            for ch in c.str().chars().take(6) {
+                                chars[char_count] = ch;
+                                char_count += 1;
                             }
-                            None => Cell::new(' '),
+                            let attrs = c.attrs();
+                            let raw_width = c.width() as u8;
+
+                            let width = if skip_next {
+                                skip_next = false;
+                                0
+                            } else {
+                                if raw_width > 1 {
+                                    skip_next = true;
+                                }
+                                raw_width
+                            };
+
+                            result.push(Cell {
+                                chars,
+                                char_count: if width == 0 { 0 } else { char_count as u8 },
+                                width,
+                                fg: Self::convert_color(attrs.foreground()),
+                                bg: Self::convert_color(attrs.background()),
+                                attrs: Self::convert_attrs(attrs),
+                            });
                         }
-                    })
-                    .collect()
+                        None => {
+                            result.push(Cell::new(' '));
+                            skip_next = false;
+                        }
+                    }
+                }
+                result
             })
             .collect()
     }
