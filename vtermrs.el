@@ -41,7 +41,11 @@
 (defun vtermrs--find-module ()
   "Find the vtermrs dynamic module file.
 Returns the path to the module or nil if not found."
-  (let* ((module-dir (file-name-directory (or load-file-name buffer-file-name)))
+  (let* ((module-dir
+          (or (when (or load-file-name buffer-file-name)
+                (file-name-directory (or load-file-name buffer-file-name)))
+              default-directory
+              (expand-file-name ".")))
          (candidates (list
                       ;; Development: symlink or direct dylib/so
                       (expand-file-name "vtermrs-module.so" module-dir)

@@ -520,42 +520,61 @@ impl VtBackend for GhosttyBackend {
     }
 
     fn get_screen_cell(&self, row: u16, col: u16) -> Cell {
-        if row >= self.rows {
+        if row >= self.rows || col >= self.cols {
             return Cell::new(' ');
         }
 
-        let cell_data = self.terminal.get_cell_at(row, col);
-
-        let fg = self.normalize_color(cell_data.fg.r, cell_data.fg.g, cell_data.fg.b, true);
-        let bg = self.normalize_color(cell_data.bg.r, cell_data.bg.g, cell_data.bg.b, false);
-
-        let mut attrs = CellAttrs::empty();
-        if cell_data.flags & 0x02 != 0 {
-            attrs |= CellAttrs::BOLD;
-        }
-        if cell_data.flags & 0x04 != 0 {
-            attrs |= CellAttrs::ITALIC;
-        }
-        if cell_data.flags & 0x08 != 0 {
-            attrs |= CellAttrs::UNDERLINE;
-        }
-        if cell_data.flags & 0x01 != 0 {
-            attrs |= CellAttrs::REVERSE;
-        }
-        if cell_data.flags & 0x40 != 0 {
-            attrs |= CellAttrs::STRIKE;
+        // Build the row via get_cells_batch so we can apply continuation-cell logic
+        let cells_data = self.terminal.get_cells_batch(row, row + 1, self.cols);
+        if cells_data.is_empty() {
+            return Cell::new(' ');
         }
 
-        let mut chars = ['\0'; 6];
-        chars[0] = cell_data.char;
-        Cell {
-            chars,
-            char_count: 1,
-            width: cell_data.width,
-            fg,
-            bg,
-            attrs,
+        let mut prev_width: u8 = 1;
+        let mut target: Option<Cell> = None;
+
+        for (idx, cell_data) in cells_data.iter().enumerate() {
+            let fg = self.normalize_color(cell_data.fg.r, cell_data.fg.g, cell_data.fg.b, true);
+            let bg = self.normalize_color(cell_data.bg.r, cell_data.bg.g, cell_data.bg.b, false);
+
+            let mut attrs = CellAttrs::empty();
+            if cell_data.flags & 0x02 != 0 {
+                attrs |= CellAttrs::BOLD;
+            }
+            if cell_data.flags & 0x04 != 0 {
+                attrs |= CellAttrs::ITALIC;
+            }
+            if cell_data.flags & 0x08 != 0 {
+                attrs |= CellAttrs::UNDERLINE;
+            }
+            if cell_data.flags & 0x01 != 0 {
+                attrs |= CellAttrs::REVERSE;
+            }
+            if cell_data.flags & 0x40 != 0 {
+                attrs |= CellAttrs::STRIKE;
+            }
+
+            let mut chars = ['\0'; 6];
+            chars[0] = cell_data.char;
+
+            let width = if prev_width > 1 { 0 } else { cell_data.width };
+            let cell = Cell {
+                chars,
+                char_count: if width == 0 { 0 } else { 1 },
+                width,
+                fg,
+                bg,
+                attrs,
+            };
+
+            if idx == col as usize {
+                target = Some(cell.clone());
+            }
+
+            prev_width = cell_data.width;
         }
+
+        target.unwrap_or_else(|| Cell::new(' '))
     }
 
     fn get_screen_line(&self, row: u16) -> Vec<Cell> {

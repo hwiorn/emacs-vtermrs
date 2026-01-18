@@ -25,12 +25,9 @@ pub struct PrerenderedFrame {
 /// Row hash for diff-based rendering
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RowHash {
-    /// Simple hash of row content for quick comparison
-    hash: u64,
-    /// Actual content for verification
-    content: String,
-    /// Face spans for this row: (byte_start, byte_end, face_spec)
-    spans: Vec<(usize, usize, String)>,
+    pub hash: u64,
+    pub content: String,
+    pub spans: Vec<(usize, usize, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1256,7 +1253,7 @@ impl BatchRenderer {
         hash
     }
 
-    fn render_cells_to_hash(&self, cells: &[Cell]) -> RowHash {
+    pub fn render_cells_to_hash(&self, cells: &[Cell]) -> RowHash {
         let mut content = String::with_capacity(cells.len());
         let mut spans: Vec<(usize, usize, String)> = Vec::new();
 
@@ -1420,7 +1417,7 @@ impl BatchRenderer {
         }
     }
 
-    fn render_row_to_hash(&self, backend: &dyn VtBackend, row: i32) -> RowHash {
+    pub fn render_row_to_hash(&self, backend: &dyn VtBackend, row: i32) -> RowHash {
         let rows = backend.get_screen_rows_batch(row as u16, row as u16 + 1);
         if let Some(row_cells) = rows.into_iter().next() {
             self.render_cells_to_hash(&row_cells)
