@@ -2,8 +2,12 @@
 
 use crate::backend::{Cell, CellAttrs, Color, CursorPos, DamageRegion, VtBackend};
 use crate::scrollback::RingScrollback;
-use emacs::{Env, IntoLisp, Result, Value};
+use crate::utils::utf8::{normalize_text_with_spans, normalize_text_with_string_spans};
+use anyhow::Result;
+use emacs::{Env, IntoLisp, Value};
 use similar::{ChangeTag, TextDiff};
+use unicode_width::UnicodeWidthChar;
+
 use unicode_normalization::UnicodeNormalization;
 
 /// Pre-rendered frame data for efficient Elisp application
@@ -1031,8 +1035,10 @@ impl BatchRenderer {
             last_attrs = cell.attrs;
             first_cell = false;
 
+            let mut actual_width = 0usize;
             if cell.char_count == 0 {
                 text.push(' ');
+                actual_width = 1;
             } else {
                 for i in 0..cell.char_count as usize {
                     let ch = if cell.chars[i] == '\0' {
@@ -1041,11 +1047,14 @@ impl BatchRenderer {
                         cell.chars[i]
                     };
                     text.push(ch);
+                    if i == 0 {
+                        actual_width = ch.width().unwrap_or(1);
+                    }
                 }
             }
             byte_pos = text.len();
 
-            col += cell.width as usize;
+            col += actual_width.max(1);
         }
 
         if byte_pos > span_start {
@@ -1268,6 +1277,7 @@ impl BatchRenderer {
         while col < cells.len() {
             let cell = &cells[col];
 
+            // Skip continuation cells (width=0)
             if cell.width == 0 {
                 col += 1;
                 continue;
@@ -1287,8 +1297,10 @@ impl BatchRenderer {
             last_attrs = cell.attrs;
             first_cell = false;
 
+            let mut actual_width = 0usize;
             if cell.char_count == 0 {
                 content.push(' ');
+                actual_width = 1;
             } else {
                 for i in 0..cell.char_count as usize {
                     let ch = if cell.chars[i] == '\0' {
@@ -1297,10 +1309,15 @@ impl BatchRenderer {
                         cell.chars[i]
                     };
                     content.push(ch);
+                    if i == 0 {
+                        actual_width = ch.width().unwrap_or(1);
+                    }
                 }
             }
 
-            col += cell.width as usize;
+            // Move to the next actual character position.
+            // If the character is wide (width 2), we skip the next column.
+            col += actual_width.max(1);
         }
 
         let face_str = Self::build_face_string_static(&last_fg, &last_bg, &last_attrs);
