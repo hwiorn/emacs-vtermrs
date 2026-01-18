@@ -648,6 +648,11 @@ impl BatchRenderer {
             while col < row_cells.len() && col < cols as usize {
                 let cell = &row_cells[col];
 
+                if cell.width == 0 {
+                    col += 1;
+                    continue;
+                }
+
                 if !first_cell
                     && (cell.fg != last_fg || cell.bg != last_bg || cell.attrs != last_attrs)
                 {
@@ -683,7 +688,7 @@ impl BatchRenderer {
                     }
                 }
 
-                col += cell.width.max(1) as usize;
+                col += cell.width as usize;
             }
 
             if pos > span_start {
@@ -819,6 +824,11 @@ impl BatchRenderer {
         while col < row_cells.len() && col < cols as usize {
             let cell = &row_cells[col];
 
+            if cell.width == 0 {
+                col += 1;
+                continue;
+            }
+
             if !first_cell && (cell.fg != last_fg || cell.bg != last_bg || cell.attrs != last_attrs)
             {
                 if pos > span_start {
@@ -853,7 +863,7 @@ impl BatchRenderer {
                 }
             }
 
-            col += cell.width.max(1) as usize;
+            col += cell.width as usize;
         }
 
         if pos > span_start {
@@ -998,6 +1008,12 @@ impl BatchRenderer {
         while col < row_cells.len() && col < cols as usize {
             let cell = &row_cells[col];
 
+            // Skip continuation cells (width=0) for wide characters
+            if cell.width == 0 {
+                col += 1;
+                continue;
+            }
+
             if !first_cell && (cell.fg != last_fg || cell.bg != last_bg || cell.attrs != last_attrs)
             {
                 if byte_pos > span_start {
@@ -1031,7 +1047,7 @@ impl BatchRenderer {
             }
             byte_pos = text.len();
 
-            col += cell.width.max(1) as usize;
+            col += cell.width as usize;
         }
 
         if byte_pos > span_start {
@@ -1254,6 +1270,11 @@ impl BatchRenderer {
         while col < cells.len() {
             let cell = &cells[col];
 
+            if cell.width == 0 {
+                col += 1;
+                continue;
+            }
+
             if !first_cell && (cell.fg != last_fg || cell.bg != last_bg || cell.attrs != last_attrs)
             {
                 let face_str = Self::build_face_string_static(&last_fg, &last_bg, &last_attrs);
@@ -1281,7 +1302,7 @@ impl BatchRenderer {
                 }
             }
 
-            col += cell.width.max(1) as usize;
+            col += cell.width as usize;
         }
 
         let face_str = Self::build_face_string_static(&last_fg, &last_bg, &last_attrs);
@@ -1318,6 +1339,11 @@ impl BatchRenderer {
         while col < cells.len() {
             let cell = &cells[col];
 
+            if cell.width == 0 {
+                col += 1;
+                continue;
+            }
+
             if !first_cell && (cell.fg != last_fg || cell.bg != last_bg || cell.attrs != last_attrs)
             {
                 let face_str = Self::build_face_string_static(&last_fg, &last_bg, &last_attrs);
@@ -1345,7 +1371,7 @@ impl BatchRenderer {
                 }
             }
 
-            col += cell.width.max(1) as usize;
+            col += cell.width as usize;
         }
 
         let face_str = Self::build_face_string_static(&last_fg, &last_bg, &last_attrs);
