@@ -1016,8 +1016,12 @@ impl BatchRenderer {
         while col < row_cells.len() && col < cols as usize {
             let cell = &row_cells[col];
 
+            // If the cell contains Hangul Jamo, force step to 1 to collect all jamos.
+            // Otherwise, use the cell's width (skipping continuation cells).
+            let is_jamo = cell.char_count > 0 && is_hangul_jamo(cell.chars[0]);
+
             // Skip continuation cells (width=0) for wide characters
-            if cell.width == 0 {
+            if !is_jamo && cell.width == 0 {
                 col += 1;
                 continue;
             }
@@ -1052,27 +1056,25 @@ impl BatchRenderer {
             }
             byte_pos = text.len();
 
-            // If the cell contains Hangul Jamo, force step to 1 to collect all jamos.
-            // Otherwise, use the cell's width (skipping continuation cells).
-            let is_jamo = cell.char_count > 0 && is_hangul_jamo(cell.chars[0]);
-            let step = if is_jamo { 1 } else { cell.width.max(1) as usize };
+            // Always step 1 for Jamo, otherwise use width
+            let step = if is_jamo {
+                1
+            } else {
+                cell.width.max(1) as usize
+            };
             col += step;
-        }
-
-                }
-            }
-            byte_pos = text.len();
-
-            col += 1;
         }
 
         if byte_pos > span_start {
             spans.push((span_start, byte_pos, last_fg, last_bg, last_attrs));
         }
 
+        // Final NFC normalization to handle any remaining NFD characters from backends
+        let normalized_text: String = text.nfc().collect();
+
         // Phase 3: Single insert for entire line text
         let start_pos: i64 = env.call("point", [])?.into_rust()?;
-        env.call("insert", [text.as_str().into_lisp(env)?])?;
+        env.call("insert", [normalized_text.as_str().into_lisp(env)?])?;
 
         // Phase 4: Create overlays for non-default spans
         for (span_start, span_end, fg, bg, attrs) in spans {
@@ -1283,77 +1285,11 @@ impl BatchRenderer {
         while col < cells.len() {
             let cell = &cells[col];
 
-            // Skip continuation cells (width=0)
-            if cell.width == 0 {
-                col += 1;
-                continue;
-            }
+            // If the cell contains Hangul Jamo, force step to 1 to collect all jamos.
+            // Otherwise, use the cell's width (skipping continuation cells).
+            let is_jamo = cell.char_count > 0 && is_hangul_jamo(cell.chars[0]);
 
-            if !first_cell && (cell.fg != last_fg || cell.bg != last_bg || cell.attrs != last_attrs)
-            {
-                let face_str = Self::build_face_string_static(&last_fg, &last_bg, &last_attrs);
-                if !face_str.is_empty() && content.len() > span_start {
-                    spans.push((span_start, content.len(), face_str));
-                }
-                span_start = content.len();
-            }
-
-            last_fg = cell.fg.clone();
-            last_bg = cell.bg.clone();
-            last_attrs = cell.attrs;
-            first_cell = false;
-
-            if cell.char_count == 0 {
-                content.push(' ');
-            } else {
-                for i in 0..cell.char_count as usize {
-                    let ch = if cell.chars[i] == '\0' {
-                        ' '
-                    } else {
-                        cell.chars[i]
-                    };
-                    content.push(ch);
-                }
-            }
-
-            col += cell.width.max(1) as usize;
-        }
-
-        let face_str = Self::build_face_string_static(&last_fg, &last_bg, &last_attrs);
-        if !face_str.is_empty() && content.len() > span_start {
-            spans.push((span_start, content.len(), face_str));
-        }
-
-        let (normalized_content, normalized_spans) =
-            normalize_text_with_string_spans(&content, spans);
-        let content_trimmed = normalized_content.trim_end().to_string();
-        let hash = Self::simple_hash(&content_trimmed);
-
-        RowHash {
-            hash,
-            content: content_trimmed,
-            spans: normalized_spans,
-        }
-    }
-
-    pub fn prerender_scrollback_line(
-        &self,
-        cells: &[Cell],
-    ) -> (String, Vec<(usize, usize, String)>) {
-        let mut content = String::with_capacity(cells.len());
-        let mut spans: Vec<(usize, usize, String)> = Vec::new();
-
-        let mut col = 0usize;
-        let mut span_start = 0usize;
-        let mut last_fg = Color::Default;
-        let mut last_bg = Color::Default;
-        let mut last_attrs = CellAttrs::empty();
-        let mut first_cell = true;
-
-        while col < cells.len() {
-            let cell = &cells[col];
-
-            if cell.width == 0 {
+            if !is_jamo && cell.width == 0 {
                 col += 1;
                 continue;
             }
@@ -1382,9 +1318,6 @@ impl BatchRenderer {
                 }
             }
 
-            // If the cell contains Hangul Jamo, force step to 1 to collect all jamos.
-            // Otherwise, use the cell's width (skipping continuation cells).
-            let is_jamo = cell.char_count > 0 && is_hangul_jamo(cell.chars[0]);
             let step = if is_jamo {
                 1
             } else {
@@ -1398,7 +1331,85 @@ impl BatchRenderer {
             spans.push((span_start, content.len(), face_str));
         }
 
-        (content.trim_end().to_string(), spans)
+        // Final NFC normalization to handle any remaining NFD characters from backends
+        let normalized_content: String = content.nfc().collect();
+        let content_trimmed = normalized_content.trim_end().to_string();
+        let hash = Self::simple_hash(&content_trimmed);
+
+        RowHash {
+            hash,
+            content: content_trimmed,
+            spans,
+        }
+    }
+
+    pub fn prerender_scrollback_line(
+        &self,
+        cells: &[Cell],
+    ) -> (String, Vec<(usize, usize, String)>) {
+        let mut content = String::with_capacity(cells.len());
+        let mut spans: Vec<(usize, usize, String)> = Vec::new();
+
+        let mut col = 0usize;
+        let mut span_start = 0usize;
+        let mut last_fg = Color::Default;
+        let mut last_bg = Color::Default;
+        let mut last_attrs = CellAttrs::empty();
+        let mut first_cell = true;
+
+        while col < cells.len() {
+            let cell = &cells[col];
+
+            // If the cell contains Hangul Jamo, force step to 1 to collect all jamos.
+            // Otherwise, use the cell's width (skipping continuation cells).
+            let is_jamo = cell.char_count > 0 && is_hangul_jamo(cell.chars[0]);
+
+            if !is_jamo && cell.width == 0 {
+                col += 1;
+                continue;
+            }
+
+            if !first_cell && (cell.fg != last_fg || cell.bg != last_bg || cell.attrs != last_attrs)
+            {
+                let face_str = Self::build_face_string_static(&last_fg, &last_bg, &last_attrs);
+                if !face_str.is_empty() && content.len() > span_start {
+                    spans.push((span_start, content.len(), face_str));
+                }
+                span_start = content.len();
+            }
+
+            last_fg = cell.fg.clone();
+            last_bg = cell.bg.clone();
+            last_attrs = cell.attrs;
+            first_cell = false;
+
+            if cell.char_count == 0 {
+                content.push(' ');
+            } else {
+                for i in 0..cell.char_count as usize {
+                    if cell.chars[i] != '\0' {
+                        content.push(cell.chars[i]);
+                    }
+                }
+            }
+
+            let step = if is_jamo {
+                1
+            } else {
+                cell.width.max(1) as usize
+            };
+            col += step;
+        }
+
+        let face_str = Self::build_face_string_static(&last_fg, &last_bg, &last_attrs);
+        if !face_str.is_empty() && content.len() > span_start {
+            spans.push((span_start, content.len(), face_str));
+        }
+
+        // Final NFC normalization to handle any remaining NFD characters from backends
+        let normalized_content: String = content.nfc().collect();
+
+        (normalized_content.trim_end().to_string(), spans)
     }
 
     pub fn prerender_frame(&self, backend: &dyn VtBackend) -> PrerenderedFrame {
