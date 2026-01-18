@@ -2,7 +2,6 @@
 
 use crate::backend::{Cell, CellAttrs, Color, CursorPos, DamageRegion, VtBackend};
 use crate::scrollback::RingScrollback;
-use crate::utils::utf8::{normalize_text_with_spans, normalize_text_with_string_spans};
 use anyhow::Result;
 use emacs::{Env, IntoLisp, Value};
 use similar::{ChangeTag, TextDiff};
