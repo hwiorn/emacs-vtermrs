@@ -1037,15 +1037,11 @@ impl BatchRenderer {
             if cell.char_count == 0 {
                 text.push(' ');
             } else {
-                let mut cell_text = String::new();
                 for i in 0..cell.char_count as usize {
                     if cell.chars[i] != '\0' {
-                        cell_text.push(cell.chars[i]);
+                        text.push(cell.chars[i]);
                     }
                 }
-                // Normalize each cell's content to NFC
-                use unicode_normalization::UnicodeNormalization;
-                text.push_str(&cell_text.nfc().collect::<String>());
             }
             byte_pos = text.len();
 
@@ -1361,15 +1357,11 @@ impl BatchRenderer {
             if cell.char_count == 0 {
                 content.push(' ');
             } else {
-                let mut cell_text = String::new();
                 for i in 0..cell.char_count as usize {
                     if cell.chars[i] != '\0' {
-                        cell_text.push(cell.chars[i]);
+                        content.push(cell.chars[i]);
                     }
                 }
-                // Normalize each cell's content to NFC
-                use unicode_normalization::UnicodeNormalization;
-                content.push_str(&cell_text.nfc().collect::<String>());
             }
 
             col += cell.width.max(1) as usize;

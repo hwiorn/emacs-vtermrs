@@ -62,7 +62,31 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
             return Ok(());
         }
 
-        self.backend.write().process_input(&filtered)?;
+        // Safely normalize only non-ASCII sequences to NFC to fix macOS NFD issue
+        let mut normalized = Vec::with_capacity(filtered.len());
+        let mut i = 0;
+        while i < filtered.len() {
+            if filtered[i] < 0x80 {
+                // ASCII / Escape sequences - pass through
+                normalized.push(filtered[i]);
+                i += 1;
+            } else {
+                // Potential UTF-8 sequence - collect and normalize
+                let mut chunk = Vec::new();
+                while i < filtered.len() && filtered[i] >= 0x80 {
+                    chunk.push(filtered[i]);
+                    i += 1;
+                }
+                if let Ok(s) = std::str::from_utf8(&chunk) {
+                    let nfc: String = s.nfc().collect();
+                    normalized.extend_from_slice(nfc.as_bytes());
+                } else {
+                    normalized.extend_from_slice(&chunk);
+                }
+            }
+        }
+
+        self.backend.write().process_input(&normalized)?;
         Ok(())
     }
 
