@@ -275,7 +275,7 @@ impl BatchRenderer {
         let cols = backend.get_cols();
         let cursor = backend.get_cursor();
 
-        if !self.initialized {
+        let just_initialized = if !self.initialized {
             self.linenum = height;
             self.sb_current = 0;
             env.call("erase-buffer", [])?;
@@ -284,12 +284,20 @@ impl BatchRenderer {
             self.initialized = true;
             self.sb_window_start = 0;
             self.sb_window_limit = 0;
-        }
-
-        if !self.alt_screen && self.sb_pending > 0 {
-            self.refresh_scrollback_from_ring(env, backend, scrollback, damage, height, cols)?;
+            true
         } else {
-            self.refresh_screen_with_scrollback(env, backend, scrollback, damage, height, cols)?;
+            false
+        };
+
+        // Skip the second render if we just did the initial render
+        if !just_initialized {
+            if !self.alt_screen && self.sb_pending > 0 {
+                self.refresh_scrollback_from_ring(env, backend, scrollback, damage, height, cols)?;
+            } else {
+                self.refresh_screen_with_scrollback(
+                    env, backend, scrollback, damage, height, cols,
+                )?;
+            }
         }
         self.adjust_cursor(env, cursor)?;
         self.last_cursor = cursor;
@@ -660,14 +668,19 @@ impl BatchRenderer {
                 last_attrs = cell.attrs;
                 first_cell = false;
 
-                for i in 0..cell.char_count as usize {
-                    let ch = if cell.chars[i] == '\0' {
-                        ' '
-                    } else {
-                        cell.chars[i]
-                    };
-                    text.push(ch);
-                    pos += ch.len_utf8();
+                if cell.char_count == 0 {
+                    text.push(' ');
+                    pos += 1;
+                } else {
+                    for i in 0..cell.char_count as usize {
+                        let ch = if cell.chars[i] == '\0' {
+                            ' '
+                        } else {
+                            cell.chars[i]
+                        };
+                        text.push(ch);
+                        pos += ch.len_utf8();
+                    }
                 }
 
                 col += cell.width.max(1) as usize;
@@ -825,14 +838,19 @@ impl BatchRenderer {
             last_attrs = cell.attrs;
             first_cell = false;
 
-            for i in 0..cell.char_count as usize {
-                let ch = if cell.chars[i] == '\0' {
-                    ' '
-                } else {
-                    cell.chars[i]
-                };
-                text.push(ch);
-                pos += ch.len_utf8();
+            if cell.char_count == 0 {
+                text.push(' ');
+                pos += 1;
+            } else {
+                for i in 0..cell.char_count as usize {
+                    let ch = if cell.chars[i] == '\0' {
+                        ' '
+                    } else {
+                        cell.chars[i]
+                    };
+                    text.push(ch);
+                    pos += ch.len_utf8();
+                }
             }
 
             col += cell.width.max(1) as usize;
@@ -999,13 +1017,17 @@ impl BatchRenderer {
             last_attrs = cell.attrs;
             first_cell = false;
 
-            for i in 0..cell.char_count as usize {
-                let ch = if cell.chars[i] == '\0' {
-                    ' '
-                } else {
-                    cell.chars[i]
-                };
-                text.push(ch);
+            if cell.char_count == 0 {
+                text.push(' ');
+            } else {
+                for i in 0..cell.char_count as usize {
+                    let ch = if cell.chars[i] == '\0' {
+                        ' '
+                    } else {
+                        cell.chars[i]
+                    };
+                    text.push(ch);
+                }
             }
             byte_pos = text.len();
 
@@ -1246,13 +1268,17 @@ impl BatchRenderer {
             last_attrs = cell.attrs;
             first_cell = false;
 
-            for i in 0..cell.char_count as usize {
-                let ch = if cell.chars[i] == '\0' {
-                    ' '
-                } else {
-                    cell.chars[i]
-                };
-                content.push(ch);
+            if cell.char_count == 0 {
+                content.push(' ');
+            } else {
+                for i in 0..cell.char_count as usize {
+                    let ch = if cell.chars[i] == '\0' {
+                        ' '
+                    } else {
+                        cell.chars[i]
+                    };
+                    content.push(ch);
+                }
             }
 
             col += cell.width.max(1) as usize;
@@ -1306,13 +1332,17 @@ impl BatchRenderer {
             last_attrs = cell.attrs;
             first_cell = false;
 
-            for i in 0..cell.char_count as usize {
-                let ch = if cell.chars[i] == '\0' {
-                    ' '
-                } else {
-                    cell.chars[i]
-                };
-                content.push(ch);
+            if cell.char_count == 0 {
+                content.push(' ');
+            } else {
+                for i in 0..cell.char_count as usize {
+                    let ch = if cell.chars[i] == '\0' {
+                        ' '
+                    } else {
+                        cell.chars[i]
+                    };
+                    content.push(ch);
+                }
             }
 
             col += cell.width.max(1) as usize;
@@ -2270,5 +2300,59 @@ mod tests {
         };
         let diff = BatchRenderer::compute_char_diff(&prev, &curr);
         assert!(!diff.text_ops.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod empty_cell_tests {
+    use super::*;
+    use crate::backend::Cell;
+
+    #[test]
+    fn test_render_cells_with_leading_empty() {
+        let renderer = BatchRenderer::new();
+
+        // Create cells: 4 empty + "TEXT" + 2 empty
+        let mut cells = Vec::new();
+        for _ in 0..4 {
+            cells.push(Cell {
+                chars: ['\0'; 6],
+                char_count: 0,
+                width: 1,
+                fg: Color::Default,
+                bg: Color::Default,
+                attrs: CellAttrs::empty(),
+            });
+        }
+        for c in "TEXT".chars() {
+            cells.push(Cell {
+                chars: {
+                    let mut arr = ['\0'; 6];
+                    arr[0] = c;
+                    arr
+                },
+                char_count: 1,
+                width: 1,
+                fg: Color::Default,
+                bg: Color::Default,
+                attrs: CellAttrs::empty(),
+            });
+        }
+        for _ in 0..2 {
+            cells.push(Cell {
+                chars: ['\0'; 6],
+                char_count: 0,
+                width: 1,
+                fg: Color::Default,
+                bg: Color::Default,
+                attrs: CellAttrs::empty(),
+            });
+        }
+
+        let row_hash = renderer.render_cells_to_hash(&cells);
+        assert_eq!(
+            row_hash.content, "    TEXT",
+            "Leading spaces should be preserved"
+        );
     }
 }

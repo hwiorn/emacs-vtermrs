@@ -1120,6 +1120,53 @@ fn get_icrnl(_env: &Env, _term_handle: Value<'_>) -> Result<bool> {
 }
 
 #[defun]
+fn debug_row_cells<'a>(env: &'a Env, term_handle: Value<'a>, row: i64) -> Result<Value<'a>> {
+    let ptr = term_handle.get_user_ptr()?;
+    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+
+    let cells = match handle_enum {
+        TermHandleEnum::Libvterm(handle) => {
+            let term = handle.read();
+            let backend = term.backend.read();
+            backend.get_screen_rows_batch(row as u16, row as u16 + 1)
+        }
+        #[cfg(feature = "backend-ghostty")]
+        TermHandleEnum::Ghostty(handle) => {
+            let term = handle.read();
+            let backend = term.backend.read();
+            backend.get_screen_rows_batch(row as u16, row as u16 + 1)
+        }
+        #[cfg(feature = "backend-wezterm")]
+        TermHandleEnum::Wezterm(handle) => {
+            let term = handle.read();
+            let backend = term.backend.read();
+            backend.get_screen_rows_batch(row as u16, row as u16 + 1)
+        }
+    };
+
+    if cells.is_empty() {
+        return env.intern("nil");
+    }
+
+    let row_cells = &cells[0];
+    let mut result = String::new();
+    for (i, cell) in row_cells.iter().enumerate().take(15) {
+        result.push_str(&format!(
+            "[{}:c={},w={},n={}]",
+            i,
+            if cell.char_count > 0 && cell.chars[0] != '\0' {
+                cell.chars[0]
+            } else {
+                '.'
+            },
+            cell.width,
+            cell.char_count
+        ));
+    }
+    result.into_lisp(env)
+}
+
+#[defun]
 fn get_prerendered_frame<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
     let ptr = term_handle.get_user_ptr()?;
     let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };

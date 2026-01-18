@@ -3,6 +3,7 @@
 use anyhow::Result;
 use parking_lot::{Mutex, RwLock};
 use std::sync::Arc;
+use unicode_normalization::UnicodeNormalization;
 
 use crate::backend::VtBackend;
 use crate::event::{create_event_channel, SharedEventChannel, TermEvent};
@@ -57,9 +58,12 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
 
     pub fn write_input(&self, data: &[u8]) -> Result<()> {
         let filtered = self.interceptor.lock().process(data);
-        if !filtered.is_empty() {
-            self.backend.write().process_input(&filtered)?;
+        if filtered.is_empty() {
+            return Ok(());
         }
+
+        let normalized = normalize_input_to_nfc(&filtered);
+        self.backend.write().process_input(&normalized)?;
         Ok(())
     }
 
@@ -166,5 +170,174 @@ impl BackendExt for WeztermBackend {
 
     fn clear_invalidated(&mut self) {
         WeztermBackend::clear_invalidated(self);
+    }
+}
+
+fn normalize_input_to_nfc(data: &[u8]) -> Vec<u8> {
+    let Ok(text) = std::str::from_utf8(data) else {
+        return data.to_vec();
+    };
+
+    let mut result = Vec::with_capacity(data.len());
+    let mut i = 0;
+    let bytes = text.as_bytes();
+
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            let seq_end = find_escape_sequence_end(bytes, i);
+            result.extend_from_slice(&bytes[i..seq_end]);
+            i = seq_end;
+        } else {
+            let text_end = find_next_escape_or_end(bytes, i);
+            let text_slice = &text[i..text_end];
+            let normalized: String = text_slice.nfc().collect();
+            result.extend_from_slice(normalized.as_bytes());
+            i = text_end;
+        }
+    }
+
+    result
+}
+
+fn find_escape_sequence_end(bytes: &[u8], start: usize) -> usize {
+    if start >= bytes.len() || bytes[start] != 0x1b {
+        return start;
+    }
+
+    let mut i = start + 1;
+    if i >= bytes.len() {
+        return i;
+    }
+
+    match bytes[i] {
+        b'[' => {
+            i += 1;
+            while i < bytes.len() {
+                let b = bytes[i];
+                i += 1;
+                if (0x40..=0x7e).contains(&b) {
+                    break;
+                }
+            }
+        }
+        b']' => {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == 0x07 {
+                    i += 1;
+                    break;
+                }
+                if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+        }
+        b'P' | b'X' | b'^' | b'_' => {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+        }
+        0x20..=0x2f => {
+            i += 1;
+            while i < bytes.len() && (0x20..=0x2f).contains(&bytes[i]) {
+                i += 1;
+            }
+            if i < bytes.len() && (0x30..=0x7e).contains(&bytes[i]) {
+                i += 1;
+            }
+        }
+        _ => {
+            i += 1;
+        }
+    }
+
+    i
+}
+
+fn find_next_escape_or_end(bytes: &[u8], start: usize) -> usize {
+    for i in start..bytes.len() {
+        if bytes[i] == 0x1b {
+            return i;
+        }
+    }
+    bytes.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unicode_normalization::UnicodeNormalization;
+
+    #[test]
+    fn test_nfc_normalization_plain_text() {
+        // NFD Korean "가" = U+1100 (ᄀ) + U+1161 (ᅡ) -> NFC "가" = U+AC00
+        // Create NFD manually: 3 bytes for ᄀ + 3 bytes for ᅡ = 6 bytes
+        let nfd: String = "가".nfd().collect();
+        let nfd_bytes = nfd.as_bytes();
+
+        assert_eq!(nfd_bytes.len(), 6, "NFD input should be 6 bytes");
+        assert_eq!(nfd.chars().count(), 2, "NFD should have 2 codepoints");
+
+        let result = normalize_input_to_nfc(nfd_bytes);
+        let result_str = std::str::from_utf8(&result).unwrap();
+
+        assert_eq!(result.len(), 3, "NFC output should be 3 bytes");
+        assert_eq!(result_str.chars().count(), 1, "NFC should be single char");
+    }
+
+    #[test]
+    fn test_nfc_normalization_with_escape_sequences() {
+        // ESC[32m + NFD "가" + ESC[0m
+        let nfd_korean: String = "가".nfd().collect();
+        let mut input = Vec::new();
+        input.extend_from_slice(b"\x1b[32m");
+        input.extend_from_slice(nfd_korean.as_bytes());
+        input.extend_from_slice(b"\x1b[0m");
+
+        let result = normalize_input_to_nfc(&input);
+
+        assert!(result.starts_with(b"\x1b[32m"));
+        assert!(result.ends_with(b"\x1b[0m"));
+
+        let text_start = 5;
+        let text_end = result.len() - 4;
+        let text = std::str::from_utf8(&result[text_start..text_end]).unwrap();
+        assert_eq!(text.chars().count(), 1, "Korean should be single NFC char");
+    }
+
+    #[test]
+    fn test_nfc_normalization_preserves_ascii() {
+        let input = b"Hello, World!";
+        let result = normalize_input_to_nfc(input);
+        assert_eq!(result, input.to_vec());
+    }
+
+    #[test]
+    fn test_nfc_normalization_preserves_osc_sequences() {
+        let input = b"\x1b]7;file:///path/to/dir\x07";
+        let result = normalize_input_to_nfc(input);
+        assert_eq!(result, input.to_vec());
+    }
+
+    #[test]
+    fn test_nfc_normalization_complex_filename() {
+        let nfd_filename: String = "한글파일.txt".nfd().collect();
+        let mut input = Vec::new();
+        input.extend_from_slice(b"-rw-r--r--  1 user  staff  1234 Jan 18 ");
+        input.extend_from_slice(nfd_filename.as_bytes());
+        input.extend_from_slice(b"\n");
+
+        let result = normalize_input_to_nfc(&input);
+        let result_str = std::str::from_utf8(&result).unwrap();
+
+        assert!(result.len() < input.len(), "NFC should be shorter than NFD");
+        assert!(result_str.contains("한글파일.txt"));
     }
 }
