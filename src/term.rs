@@ -62,8 +62,7 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
             return Ok(());
         }
 
-        let normalized = normalize_input_to_nfc(&filtered);
-        self.backend.write().process_input(&normalized)?;
+        self.backend.write().process_input(&filtered)?;
         Ok(())
     }
 

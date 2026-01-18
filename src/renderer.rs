@@ -1037,14 +1037,15 @@ impl BatchRenderer {
             if cell.char_count == 0 {
                 text.push(' ');
             } else {
+                let mut cell_text = String::new();
                 for i in 0..cell.char_count as usize {
-                    let ch = if cell.chars[i] == '\0' {
-                        ' '
-                    } else {
-                        cell.chars[i]
-                    };
-                    text.push(ch);
+                    if cell.chars[i] != '\0' {
+                        cell_text.push(cell.chars[i]);
+                    }
                 }
+                // Normalize each cell's content to NFC
+                use unicode_normalization::UnicodeNormalization;
+                text.push_str(&cell_text.nfc().collect::<String>());
             }
             byte_pos = text.len();
 
@@ -1360,17 +1361,18 @@ impl BatchRenderer {
             if cell.char_count == 0 {
                 content.push(' ');
             } else {
+                let mut cell_text = String::new();
                 for i in 0..cell.char_count as usize {
-                    let ch = if cell.chars[i] == '\0' {
-                        ' '
-                    } else {
-                        cell.chars[i]
-                    };
-                    content.push(ch);
+                    if cell.chars[i] != '\0' {
+                        cell_text.push(cell.chars[i]);
+                    }
                 }
+                // Normalize each cell's content to NFC
+                use unicode_normalization::UnicodeNormalization;
+                content.push_str(&cell_text.nfc().collect::<String>());
             }
 
-            col += cell.width as usize;
+            col += cell.width.max(1) as usize;
         }
 
         let face_str = Self::build_face_string_static(&last_fg, &last_bg, &last_attrs);
@@ -1378,11 +1380,7 @@ impl BatchRenderer {
             spans.push((span_start, content.len(), face_str));
         }
 
-        // Final NFC normalization to handle any remaining NFD characters from backends
-        use unicode_normalization::UnicodeNormalization;
-        let normalized_content: String = content.nfc().collect();
-
-        (normalized_content.trim_end().to_string(), spans)
+        (content.trim_end().to_string(), spans)
     }
 
     pub fn prerender_frame(&self, backend: &dyn VtBackend) -> PrerenderedFrame {
