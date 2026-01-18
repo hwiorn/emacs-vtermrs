@@ -1002,9 +1002,16 @@ impl BatchRenderer {
         let mut last_bg = row_cells[0].bg.clone();
         let mut last_attrs = row_cells[0].attrs;
         let mut first_cell = true;
+        let mut skip_count = 0u8;
 
         while col < row_cells.len() && col < cols as usize {
             let cell = &row_cells[col];
+
+            if skip_count > 0 {
+                skip_count -= 1;
+                col += 1;
+                continue;
+            }
 
             // Skip continuation cells (width=0) for wide characters
             if cell.width == 0 {
@@ -1045,7 +1052,10 @@ impl BatchRenderer {
             }
             byte_pos = text.len();
 
-            col += cell.width as usize;
+            if cell.width > 1 {
+                skip_count = cell.width - 1;
+            }
+            col += 1;
         }
 
         if byte_pos > span_start {
@@ -1264,9 +1274,16 @@ impl BatchRenderer {
         let mut last_bg = Color::Default;
         let mut last_attrs = CellAttrs::empty();
         let mut first_cell = true;
+        let mut skip_count = 0u8;
 
         while col < cells.len() {
             let cell = &cells[col];
+
+            if skip_count > 0 {
+                skip_count -= 1;
+                col += 1;
+                continue;
+            }
 
             if cell.width == 0 {
                 col += 1;
@@ -1300,7 +1317,10 @@ impl BatchRenderer {
                 }
             }
 
-            col += cell.width as usize;
+            if cell.width > 1 {
+                skip_count = cell.width - 1;
+            }
+            col += 1;
         }
 
         let face_str = Self::build_face_string_static(&last_fg, &last_bg, &last_attrs);

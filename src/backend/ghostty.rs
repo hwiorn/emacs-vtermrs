@@ -623,7 +623,7 @@ impl VtBackend for GhosttyBackend {
             .chunks(cols as usize)
             .map(|row_cells| {
                 let mut result = Vec::with_capacity(row_cells.len());
-                let mut prev_width: u8 = 1;
+                let mut skip_next = false;
 
                 for cell_data in row_cells.iter() {
                     let fg =
@@ -651,7 +651,15 @@ impl VtBackend for GhosttyBackend {
                     let mut chars = ['\0'; 6];
                     chars[0] = cell_data.char;
 
-                    let width = if prev_width > 1 { 0 } else { cell_data.width };
+                    let width = if skip_next {
+                        skip_next = false;
+                        0
+                    } else {
+                        if cell_data.width > 1 {
+                            skip_next = true;
+                        }
+                        cell_data.width
+                    };
 
                     result.push(Cell {
                         chars,
@@ -661,8 +669,6 @@ impl VtBackend for GhosttyBackend {
                         bg,
                         attrs,
                     });
-
-                    prev_width = cell_data.width;
                 }
                 result
             })
