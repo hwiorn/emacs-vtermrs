@@ -94,6 +94,76 @@ mod unicode_tests {
         pub const JAPANESE_MIXED: &str = "日本語テスト"; // Mixed Japanese
         pub const CJK_MIXED: &str = "中文한글日本語"; // Chinese + Korean + Japanese
 
+        // === Japanese Halfwidth (Hankaku) vs Fullwidth (Zenkaku) ===
+        // Halfwidth Katakana (width 1) - U+FF65 to U+FF9F
+        pub const HALFWIDTH_KATAKANA_ALL: &str = "ｱｲｳｴｵｶｷｸｹｺ"; // a-i-u-e-o-ka-ki-ku-ke-ko
+        pub const HALFWIDTH_KATAKANA_DAKUTEN: &str = "ｶﾞｷﾞｸﾞｹﾞｺﾞ"; // with dakuten (voiced)
+        pub const HALFWIDTH_KATAKANA_HANDAKUTEN: &str = "ﾊﾟﾋﾟﾌﾟﾍﾟﾎﾟ"; // with handakuten (p-sounds)
+        pub const HALFWIDTH_KATAKANA_SMALL: &str = "ｧｨｩｪｫｯｬｭｮ"; // small kana
+
+        // Fullwidth Katakana (width 2) - U+30A0 to U+30FF
+        pub const FULLWIDTH_KATAKANA_ALL: &str = "アイウエオカキクケコ";
+        pub const FULLWIDTH_KATAKANA_DAKUTEN: &str = "ガギグゲゴ";
+        pub const FULLWIDTH_KATAKANA_HANDAKUTEN: &str = "パピプペポ";
+        pub const FULLWIDTH_KATAKANA_SMALL: &str = "ァィゥェォッャュョ";
+
+        // Halfwidth vs Fullwidth comparison (same sounds, different width)
+        pub const HANKAKU_ZENKAKU_COMPARE: &str = "ｱア ｲイ ｳウ"; // half-full pairs
+
+        // Fullwidth ASCII (width 2) - U+FF01 to U+FF5E
+        pub const FULLWIDTH_ASCII_UPPER: &str = "ＡＢＣＤＥＦＧ";
+        pub const FULLWIDTH_ASCII_LOWER: &str = "ａｂｃｄｅｆｇ";
+        pub const FULLWIDTH_DIGITS: &str = "０１２３４５６７８９";
+        pub const FULLWIDTH_SYMBOLS: &str = "！＂＃＄％＆＇（）";
+        pub const FULLWIDTH_PUNCT: &str = "．，：；？";
+
+        // Halfwidth forms (width 1) - U+FF61 to U+FFDC
+        pub const HALFWIDTH_PUNCT: &str = "｡､･ｰ"; // Japanese halfwidth punctuation
+        pub const HALFWIDTH_KOREAN: &str = "ﾡﾢﾣﾤﾥ"; // Halfwidth Hangul (rare)
+
+        // Mixed halfwidth/fullwidth in real usage
+        pub const MIXED_WIDTH_JAPANESE: &str = "ﾌｧｲﾙ名：ファイル.txt"; // Halfwidth + Fullwidth
+        pub const MIXED_WIDTH_ADDRESS: &str = "〒１２３－４５６７ 東京都"; // Fullwidth postal code
+        pub const MIXED_WIDTH_PHONE: &str = "TEL：０３－１２３４－５６７８"; // Fullwidth phone
+        pub const MIXED_WIDTH_PRICE: &str = "価格：￥１，２３４"; // Fullwidth yen
+
+        // Fullwidth space (U+3000) vs ASCII space
+        pub const FULLWIDTH_SPACE: &str = "全角　スペース"; // U+3000 between words
+        pub const MIXED_SPACES: &str = "半角 全角　混在"; // ASCII space + fullwidth space
+
+        // Japanese-specific punctuation
+        pub const JAPANESE_PUNCT_FULL: &str = "。、・「」『』【】"; // Fullwidth
+        pub const JAPANESE_PUNCT_HALF: &str = "｡､･｢｣"; // Halfwidth equivalents
+        pub const JAPANESE_WAVE_DASH: &str = "〜"; // U+301C (fullwidth)
+        pub const FULLWIDTH_TILDE: &str = "～"; // U+FF5E (different from wave dash!)
+
+        // Iteration marks
+        pub const ITERATION_HIRAGANA: &str = "いろゝゞ"; // U+309D, U+309E
+        pub const ITERATION_KATAKANA: &str = "イロヽヾ"; // U+30FD, U+30FE
+        pub const ITERATION_KANJI: &str = "時々人々"; // U+3005 (々)
+
+        // Japanese length mark (chōon)
+        pub const CHOON_KATAKANA: &str = "コーヒー"; // U+30FC (fullwidth)
+        pub const CHOON_HALFWIDTH: &str = "ｺｰﾋｰ"; // U+FF70 (halfwidth)
+
+        // Rare/special Japanese characters
+        pub const JAPANESE_RARE: &str = "ゔゕゖ"; // Rare hiragana (vu, ka, ke)
+        pub const KATAKANA_PHONETIC: &str = "ヷヸヹヺ"; // Katakana phonetic extensions
+
+        // Width edge cases with Japanese
+        pub fn halfwidth_at_boundary() -> String {
+            "A".repeat(79) + "ｱ" // Halfwidth katakana (width 1) at col 79
+        }
+        pub fn fullwidth_at_boundary() -> String {
+            "A".repeat(78) + "ア" // Fullwidth katakana (width 2) at col 78-79
+        }
+        pub fn mixed_width_boundary() -> String {
+            "A".repeat(77) + "ｱア" // Half(1) + Full(2) = 3 cols starting at 77
+        }
+        pub fn dakuten_at_boundary() -> String {
+            "A".repeat(78) + "ｶﾞ" // Halfwidth + combining dakuten at boundary
+        }
+
         // === Thai - complex script with combining marks ===
         // Thai vowels and tone marks combine with consonants
         pub const THAI_SIMPLE: &str = "ไทย"; // "Thai"
@@ -171,6 +241,81 @@ mod unicode_tests {
         pub const BOX_DRAWING: &str = "┌─┐│ │└─┘";
         pub const MATH_SYMBOLS: &str = "∑∏∫∂∇";
         pub const CURRENCY: &str = "€£¥₩";
+
+        // === Punctuation and Brackets ===
+
+        // CJK punctuation (fullwidth)
+        pub const CJK_PUNCTUATION: &str = "。、！？：；";
+        pub const CJK_BRACKETS: &str = "「」『』【】〈〉《》";
+        pub const CJK_QUOTES: &str = "「引用」『二重』";
+
+        // Fullwidth punctuation in sentences
+        pub const JAPANESE_SENTENCE_PUNCT: &str = "これは日本語です。質問がありますか？";
+        pub const CHINESE_SENTENCE_PUNCT: &str = "你好！这是中文。请问，有什么问题吗？";
+        pub const KOREAN_SENTENCE_PUNCT: &str = "안녕하세요! 한국어입니다. 질문 있으신가요?";
+
+        // Mixed width punctuation
+        pub const MIXED_PUNCT_CJK: &str = "Hello, 世界! How are you? 你好吗？";
+        pub const MIXED_PUNCT_KOREAN: &str = "Hello, 한글! (괄호 테스트) [대괄호]";
+
+        // Parentheses and brackets with CJK
+        pub const CJK_IN_PARENS: &str = "(中文) [한글] {日本語}";
+        pub const NESTED_BRACKETS_CJK: &str = "[[한글]] ((中文)) {{日本語}}";
+        pub const FULLWIDTH_PARENS: &str = "（全角括弧）［角括弧］";
+
+        // Arabic punctuation (RTL)
+        pub const ARABIC_PUNCTUATION: &str = "مرحبا! كيف حالك؟";
+        pub const ARABIC_WITH_NUMBERS: &str = "السعر: ١٢٣٤٥ ريال";
+        pub const ARABIC_QUOTES: &str = "قال: «مرحبا»";
+
+        // Hebrew punctuation
+        pub const HEBREW_PUNCTUATION: &str = "שלום! מה שלומך?";
+        pub const HEBREW_QUOTES: &str = "הוא אמר: \"שלום\"";
+
+        // Thai punctuation
+        pub const THAI_SENTENCE: &str = "สวัสดีครับ! คุณสบายดีไหม?";
+
+        // Vietnamese punctuation
+        pub const VIETNAMESE_SENTENCE: &str = "Xin chào! Bạn khỏe không? Tôi rất vui.";
+
+        // Hindi punctuation (uses Devanagari danda)
+        pub const HINDI_SENTENCE: &str = "नमस्ते! आप कैसे हैं? मैं ठीक हूँ।";
+        pub const HINDI_DANDA: &str = "यह एक वाक्य है। यह दूसरा है॥";
+
+        // Mixed scripts with punctuation
+        pub const MIXED_ALL_PUNCT: &str = "English, 中文, 한글, 日本語! (test) [테스트]";
+        pub const CODE_WITH_CJK: &str = "function 함수(매개변수) { return 값; }";
+        pub const PATH_WITH_CJK: &str = "/home/사용자/문서/파일.txt";
+        pub const URL_WITH_CJK: &str = "https://example.com/검색?q=한글";
+
+        // Quotation marks from various languages
+        pub const QUOTE_ENGLISH: &str = "\"Hello\" and 'World'";
+        pub const QUOTE_FRENCH: &str = "«Bonjour» et ‹monde›";
+        pub const QUOTE_GERMAN: &str = "\u{201E}Hallo\u{201C} und \u{201A}Welt\u{2018}";
+        pub const QUOTE_CJK_CORNER: &str = "「こんにちは」と『世界』";
+        pub const QUOTE_MIXED: &str = "He said \"你好\" and '안녕'";
+
+        // Ellipsis and dashes
+        pub const ELLIPSIS_CJK: &str = "思考中……请稍候";
+        pub const DASH_CJK: &str = "东京——日本的首都";
+        pub const ELLIPSIS_MIXED: &str = "Loading... 로딩중… 加载中……";
+
+        // Real-world code/terminal patterns
+        pub const ERROR_MSG_CJK: &str = "エラー: ファイルが見つかりません (error code: 404)";
+        pub const LOG_MSG_KOREAN: &str = "[INFO] 서버 시작됨 - 포트: 8080";
+        pub const COMMIT_MSG_MIXED: &str = "feat(核心): 添加新功能 (#123)";
+        pub const SHELL_PROMPT_CJK: &str = "[사용자@호스트 ~/문서]$ ";
+
+        // Edge cases
+        pub fn punct_at_col_79() -> String {
+            "A".repeat(79) + "。"
+        }
+        pub fn bracket_pair_at_boundary() -> String {
+            "A".repeat(77) + "「文」"
+        }
+        pub fn nested_quotes_boundary() -> String {
+            "A".repeat(75) + "「『内容』」"
+        }
 
         // Edge cases
         pub const ZERO_WIDTH_JOINER: &str = "\u{200D}"; // ZWJ
@@ -2064,6 +2209,412 @@ mod unicode_tests {
                     );
                 }
 
+                // ==================== Japanese Halfwidth/Fullwidth Tests ====================
+
+                #[test]
+                fn test_halfwidth_katakana() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, HALFWIDTH_KATAKANA_ALL, 0);
+                    let text = extract_row_text(&cells);
+                    assert!(
+                        text.contains("ｱ") || text.contains("ｲ"),
+                        "{}: Halfwidth katakana should be preserved, got '{}'",
+                        stringify!($backend_name),
+                        text.trim()
+                    );
+                    // Halfwidth should be width 1
+                    assert_eq!(
+                        cells[0].width,
+                        1,
+                        "{}: Halfwidth katakana should have width 1",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_fullwidth_katakana() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, FULLWIDTH_KATAKANA_ALL, 0);
+                    let text = extract_row_text(&cells);
+                    assert!(
+                        text.contains("ア") || text.contains("イ"),
+                        "{}: Fullwidth katakana should be preserved, got '{}'",
+                        stringify!($backend_name),
+                        text.trim()
+                    );
+                    // Fullwidth should be width 2
+                    assert_eq!(
+                        cells[0].width,
+                        2,
+                        "{}: Fullwidth katakana should have width 2",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_halfwidth_dakuten() {
+                    let mut backend = create_backend();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let cells =
+                            process_and_get_row(&mut backend, HALFWIDTH_KATAKANA_DAKUTEN, 0);
+                        let _ = extract_row_text(&cells);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: Halfwidth katakana with dakuten should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_hankaku_zenkaku_compare() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, HANKAKU_ZENKAKU_COMPARE, 0);
+                    let text = extract_row_text(&cells);
+                    // Should contain both halfwidth and fullwidth
+                    assert!(
+                        (text.contains("ｱ") || text.contains("ア")),
+                        "{}: Hankaku/Zenkaku comparison should work, got '{}'",
+                        stringify!($backend_name),
+                        text.trim()
+                    );
+                }
+
+                #[test]
+                fn test_fullwidth_ascii() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, FULLWIDTH_ASCII_UPPER, 0);
+                    let text = extract_row_text(&cells);
+                    assert!(
+                        text.contains("Ａ") || text.contains("Ｂ"),
+                        "{}: Fullwidth ASCII should be preserved, got '{}'",
+                        stringify!($backend_name),
+                        text.trim()
+                    );
+                    // Fullwidth ASCII should be width 2
+                    assert_eq!(
+                        cells[0].width,
+                        2,
+                        "{}: Fullwidth ASCII should have width 2",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_fullwidth_digits() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, FULLWIDTH_DIGITS, 0);
+                    let text = extract_row_text(&cells);
+                    assert!(
+                        text.contains("０") || text.contains("１"),
+                        "{}: Fullwidth digits should be preserved, got '{}'",
+                        stringify!($backend_name),
+                        text.trim()
+                    );
+                }
+
+                #[test]
+                fn test_mixed_width_japanese() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, MIXED_WIDTH_JAPANESE, 0);
+                    let text = extract_row_text(&cells);
+                    assert!(
+                        !text.trim().is_empty(),
+                        "{}: Mixed width Japanese should produce output",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_fullwidth_space() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, FULLWIDTH_SPACE, 0);
+                    let text = extract_row_text(&cells);
+                    assert!(
+                        text.contains("全角") || text.contains("スペース"),
+                        "{}: Fullwidth space text should be preserved, got '{}'",
+                        stringify!($backend_name),
+                        text.trim()
+                    );
+                }
+
+                #[test]
+                fn test_japanese_iteration_marks() {
+                    let mut backend = create_backend();
+                    let inputs = [ITERATION_HIRAGANA, ITERATION_KATAKANA, ITERATION_KANJI];
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let cells = process_and_get_row(&mut backend, input, 0);
+                            let _ = extract_row_text(&cells);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: Japanese iteration marks should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_japanese_choon() {
+                    let mut backend = create_backend();
+                    // Fullwidth chōon
+                    let cells_full = process_and_get_row(&mut backend, CHOON_KATAKANA, 0);
+                    let text_full = extract_row_text(&cells_full);
+                    assert!(
+                        text_full.contains("コーヒー") || text_full.contains("ー"),
+                        "{}: Fullwidth chōon should be preserved",
+                        stringify!($backend_name)
+                    );
+
+                    // Halfwidth chōon
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    let cells_half = process_and_get_row(&mut backend, CHOON_HALFWIDTH, 0);
+                    let text_half = extract_row_text(&cells_half);
+                    assert!(
+                        !text_half.trim().is_empty(),
+                        "{}: Halfwidth chōon should produce output",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_japanese_wave_dash() {
+                    let mut backend = create_backend();
+                    let inputs = [JAPANESE_WAVE_DASH, FULLWIDTH_TILDE];
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let cells = process_and_get_row(&mut backend, input, 0);
+                            let _ = extract_row_text(&cells);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: Wave dash/tilde should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_japanese_rare_chars() {
+                    let mut backend = create_backend();
+                    let inputs = [JAPANESE_RARE, KATAKANA_PHONETIC];
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let cells = process_and_get_row(&mut backend, input, 0);
+                            let _ = extract_row_text(&cells);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: Rare Japanese chars should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_japanese_width_boundaries() {
+                    let mut backend = create_backend();
+                    let inputs = [
+                        test_data::halfwidth_at_boundary(),
+                        test_data::fullwidth_at_boundary(),
+                        test_data::mixed_width_boundary(),
+                        test_data::dakuten_at_boundary(),
+                    ];
+                    for input in &inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            let _ = backend.get_screen_line(0);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: Japanese width boundary case should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_halfwidth_fullwidth_punct() {
+                    let mut backend = create_backend();
+                    let inputs = [JAPANESE_PUNCT_FULL, JAPANESE_PUNCT_HALF];
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let cells = process_and_get_row(&mut backend, input, 0);
+                            let _ = extract_row_text(&cells);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: Japanese punctuation should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                // ==================== Punctuation and Bracket Tests ====================
+
+                #[test]
+                fn test_cjk_punctuation() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, CJK_PUNCTUATION, 0);
+                    let text = extract_row_text(&cells);
+                    assert!(
+                        text.contains("。") || text.contains("、"),
+                        "{}: CJK punctuation should be preserved, got '{}'",
+                        stringify!($backend_name),
+                        text.trim()
+                    );
+                }
+
+                #[test]
+                fn test_cjk_brackets() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, CJK_BRACKETS, 0);
+                    let text = extract_row_text(&cells);
+                    assert!(
+                        text.contains("「") || text.contains("」"),
+                        "{}: CJK brackets should be preserved, got '{}'",
+                        stringify!($backend_name),
+                        text.trim()
+                    );
+                }
+
+                #[test]
+                fn test_cjk_sentences() {
+                    let mut backend = create_backend();
+                    let inputs = [
+                        JAPANESE_SENTENCE_PUNCT,
+                        CHINESE_SENTENCE_PUNCT,
+                        KOREAN_SENTENCE_PUNCT,
+                    ];
+                    for input in inputs {
+                        let cells = process_and_get_row(&mut backend, input, 0);
+                        let text = extract_row_text(&cells);
+                        assert!(
+                            text.contains("。")
+                                || text.contains("？")
+                                || text.contains("!")
+                                || text.contains("?"),
+                            "{}: CJK sentence punctuation should be preserved, got '{}'",
+                            stringify!($backend_name),
+                            text.trim()
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_mixed_punct_cjk() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, MIXED_PUNCT_CJK, 0);
+                    let text = extract_row_text(&cells);
+                    assert!(
+                        text.contains("Hello") && (text.contains("世界") || text.contains("你好")),
+                        "{}: Mixed punctuation with CJK should work, got '{}'",
+                        stringify!($backend_name),
+                        text.trim()
+                    );
+                }
+
+                #[test]
+                fn test_cjk_in_parens() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, CJK_IN_PARENS, 0);
+                    let text = extract_row_text(&cells);
+                    assert!(
+                        text.contains("(") && text.contains(")"),
+                        "{}: CJK in parentheses should work, got '{}'",
+                        stringify!($backend_name),
+                        text.trim()
+                    );
+                }
+
+                #[test]
+                fn test_quotation_marks() {
+                    let mut backend = create_backend();
+                    let inputs = [
+                        QUOTE_ENGLISH,
+                        QUOTE_FRENCH,
+                        QUOTE_GERMAN,
+                        QUOTE_CJK_CORNER,
+                        QUOTE_MIXED,
+                    ];
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let cells = process_and_get_row(&mut backend, input, 0);
+                            let _ = extract_row_text(&cells);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: Quotation marks should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_ellipsis_and_dashes() {
+                    let mut backend = create_backend();
+                    let inputs = [ELLIPSIS_CJK, DASH_CJK, ELLIPSIS_MIXED];
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let cells = process_and_get_row(&mut backend, input, 0);
+                            let _ = extract_row_text(&cells);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: Ellipsis and dashes should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_punct_at_boundary() {
+                    let mut backend = create_backend();
+                    let inputs = [
+                        test_data::punct_at_col_79(),
+                        test_data::bracket_pair_at_boundary(),
+                        test_data::nested_quotes_boundary(),
+                    ];
+                    for input in &inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            let _ = backend.get_screen_line(0);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: Punctuation at boundary should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_real_world_code_patterns() {
+                    let mut backend = create_backend();
+                    let inputs = [
+                        ERROR_MSG_CJK,
+                        LOG_MSG_KOREAN,
+                        COMMIT_MSG_MIXED,
+                        SHELL_PROMPT_CJK,
+                        CODE_WITH_CJK,
+                        PATH_WITH_CJK,
+                    ];
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let cells = process_and_get_row(&mut backend, input, 0);
+                            let _ = extract_row_text(&cells);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: Real-world code pattern should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
                 // ==================== Thai Script Tests ====================
 
                 #[test]
@@ -2217,30 +2768,6 @@ mod unicode_tests {
                 }
 
                 // ==================== Width Edge Cases ====================
-
-                #[test]
-                fn test_fullwidth_latin() {
-                    let mut backend = create_backend();
-                    let cells = process_and_get_row(&mut backend, FULLWIDTH_LATIN, 0);
-                    let text = extract_row_text(&cells);
-                    assert!(
-                        !text.trim().is_empty(),
-                        "{}: Fullwidth Latin should produce output",
-                        stringify!($backend_name)
-                    );
-                }
-
-                #[test]
-                fn test_halfwidth_katakana() {
-                    let mut backend = create_backend();
-                    let cells = process_and_get_row(&mut backend, HALFWIDTH_KATAKANA, 0);
-                    let text = extract_row_text(&cells);
-                    assert!(
-                        !text.trim().is_empty(),
-                        "{}: Halfwidth Katakana should produce output",
-                        stringify!($backend_name)
-                    );
-                }
 
                 // ==================== Terminal-Breaking Edge Cases ====================
 
