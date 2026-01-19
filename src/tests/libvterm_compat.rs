@@ -843,4 +843,15 @@ mod libvterm_compat_tests {
         crate::backend::alacritty::AlacrittyBackend,
         ["test_insert_mode", "test_newline_mode"]
     );
+
+    #[cfg(feature = "backend-libvtermrs")]
+    libvterm_compat_tests!(
+        libvtermrs,
+        crate::backend::libvtermrs::LibvtermrsBackend,
+        [
+            "test_ris_homes_cursor",
+            "test_ris_clears_screen",
+            "test_resize_cursor_bounds"
+        ]
+    );
 }

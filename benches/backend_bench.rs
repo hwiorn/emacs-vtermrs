@@ -912,7 +912,14 @@ fn main() {
         #[cfg(feature = "backend-libvterm")]
         {
             use backend::libvterm::LibvtermBackend;
-            compare_cells::<LibvtermBackend>("libvterm");
+            compare_cells::<LibvtermBackend>("libvterm(C)");
+            println!();
+        }
+
+        #[cfg(feature = "backend-libvtermrs")]
+        {
+            use backend::libvtermrs::LibvtermrsBackend;
+            compare_cells::<LibvtermrsBackend>("libvtermrs(Rust)");
             println!();
         }
 
@@ -946,7 +953,14 @@ fn main() {
         #[cfg(feature = "backend-libvterm")]
         {
             use backend::libvterm::LibvtermBackend;
-            test_keyboard::<LibvtermBackend>("libvterm");
+            test_keyboard::<LibvtermBackend>("libvterm(C)");
+            println!();
+        }
+
+        #[cfg(feature = "backend-libvtermrs")]
+        {
+            use backend::libvtermrs::LibvtermrsBackend;
+            test_keyboard::<LibvtermrsBackend>("libvtermrs(Rust)");
             println!();
         }
 
@@ -979,18 +993,36 @@ fn main() {
     #[cfg(feature = "backend-libvterm")]
     {
         use backend::libvterm::LibvtermBackend;
-        println!("--- LibvtermBackend ---");
-        bench_process_input::<LibvtermBackend>("libvterm");
-        bench_get_cell::<LibvtermBackend>("libvterm");
-        bench_get_rows_batch::<LibvtermBackend>("libvterm");
-        bench_large_output::<LibvtermBackend>("libvterm");
-        bench_resize::<LibvtermBackend>("libvterm");
-        bench_korean_output::<LibvtermBackend>("libvterm");
-        bench_korean_cell_extraction::<LibvtermBackend>("libvterm");
-        bench_ls_style_output::<LibvtermBackend>("libvterm");
-        bench_renderer_prerender_frame::<LibvtermBackend>("libvterm");
-        bench_renderer_prerender_frame_large::<LibvtermBackend>("libvterm");
-        bench_renderer_render_cells_to_hash::<LibvtermBackend>("libvterm");
+        println!("--- LibvtermBackend (C) ---");
+        bench_process_input::<LibvtermBackend>("libvterm(C)");
+        bench_get_cell::<LibvtermBackend>("libvterm(C)");
+        bench_get_rows_batch::<LibvtermBackend>("libvterm(C)");
+        bench_large_output::<LibvtermBackend>("libvterm(C)");
+        bench_resize::<LibvtermBackend>("libvterm(C)");
+        bench_korean_output::<LibvtermBackend>("libvterm(C)");
+        bench_korean_cell_extraction::<LibvtermBackend>("libvterm(C)");
+        bench_ls_style_output::<LibvtermBackend>("libvterm(C)");
+        bench_renderer_prerender_frame::<LibvtermBackend>("libvterm(C)");
+        bench_renderer_prerender_frame_large::<LibvtermBackend>("libvterm(C)");
+        bench_renderer_render_cells_to_hash::<LibvtermBackend>("libvterm(C)");
+        println!();
+    }
+
+    #[cfg(feature = "backend-libvtermrs")]
+    {
+        use backend::libvtermrs::LibvtermrsBackend;
+        println!("--- LibvtermrsBackend (Rust) ---");
+        bench_process_input::<LibvtermrsBackend>("libvtermrs(Rust)");
+        bench_get_cell::<LibvtermrsBackend>("libvtermrs(Rust)");
+        bench_get_rows_batch::<LibvtermrsBackend>("libvtermrs(Rust)");
+        bench_large_output::<LibvtermrsBackend>("libvtermrs(Rust)");
+        bench_resize::<LibvtermrsBackend>("libvtermrs(Rust)");
+        bench_korean_output::<LibvtermrsBackend>("libvtermrs(Rust)");
+        bench_korean_cell_extraction::<LibvtermrsBackend>("libvtermrs(Rust)");
+        bench_ls_style_output::<LibvtermrsBackend>("libvtermrs(Rust)");
+        bench_renderer_prerender_frame::<LibvtermrsBackend>("libvtermrs(Rust)");
+        bench_renderer_prerender_frame_large::<LibvtermrsBackend>("libvtermrs(Rust)");
+        bench_renderer_render_cells_to_hash::<LibvtermrsBackend>("libvtermrs(Rust)");
         println!();
     }
 
@@ -1050,10 +1082,12 @@ fn main() {
 
     #[cfg(not(any(
         feature = "backend-libvterm",
+        feature = "backend-libvtermrs",
         feature = "backend-ghostty",
-        feature = "backend-wezterm"
+        feature = "backend-wezterm",
+        feature = "backend-alacritty"
     )))]
     {
-        println!("No backends enabled. Run with --features backend-libvterm, --features backend-ghostty, or --features backend-wezterm");
+        println!("No backends enabled. Run with --features backend-libvterm, --features backend-libvtermrs, --features backend-ghostty, --features backend-wezterm, or --features backend-alacritty");
     }
 }

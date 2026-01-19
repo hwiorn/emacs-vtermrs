@@ -49,6 +49,7 @@ unicode-width = "0.2"
 vtparse = { version = "0.6", optional = true }
 alacritty_terminal = { version = "0.25", optional = true }
 ghostty_vt = { path = "crates/ghostty_vt", optional = true }
+libvterm-rs = { path = "../libvterm-rs", optional = true }
 
 # Wezterm backend dependencies (tattoy forks)
 wezterm-term = { package = "tattoy-wezterm-term", version = "0.1.0-fork.5", optional = true }
@@ -57,6 +58,7 @@ wezterm-term = { package = "tattoy-wezterm-term", version = "0.1.0-fork.5", opti
 [features]
 default = ["backend-libvterm", "backend-ghostty", "backend-wezterm"]
 backend-libvterm = []
+backend-libvtermrs = ["dep:libvterm-rs"]
 backend-ghostty = ["dep:ghostty_vt"]
 backend-wezterm = ["dep:wezterm-term"]
 backend-alacritty = ["dep:alacritty_terminal"]

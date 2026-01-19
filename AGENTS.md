@@ -43,6 +43,7 @@ emacs-vtermrs/
 │   ├── backend/
 │   │   ├── mod.rs             # VtBackend trait, Cell, Color types
 │   │   ├── libvterm.rs        # libvterm C FFI wrapper
+│   │   ├── libvtermrs.rs      # libvterm-rs Pure Rust backend
 │   │   ├── wezterm.rs         # tattoy-wezterm-term backend
 │   │   ├── ghostty.rs         # ghostty_vt backend
 │   │   └── alacritty.rs       # alacritty_terminal 0.25 backend
@@ -69,10 +70,13 @@ emacs-vtermrs/
 
 | Backend | Status | Performance | Notes |
 |---------|--------|-------------|-------|
-| **libvterm** | ✅ Production | Baseline | C FFI, full VT100 support |
+| **libvterm(C)** | ✅ Production | Baseline | C FFI, full VT100 support |
+| **libvtermrs(Rust)** | 🚧 Experimental | TBD | Pure Rust port of libvterm |
 | **wezterm** | ✅ Production | 4.2x process_input | Pure Rust, tattoy-wezterm-term |
 | **ghostty** | ✅ Production | 4.3x large_output | Zig-based, requires Zig 0.15.2 |
 | **alacritty** | ✅ Production | 2.2x large_output | Pure Rust, alacritty_terminal 0.25 |
+
+**Note**: `backend-libvterm` and `backend-libvtermrs` cannot be enabled simultaneously due to FFI symbol conflicts.
 
 ### Terminal Protocols (OSC Interceptor)
 

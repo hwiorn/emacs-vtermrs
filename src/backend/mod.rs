@@ -3,6 +3,8 @@
 pub mod alacritty;
 pub mod ghostty;
 pub mod libvterm;
+pub mod libvtermrs;
+#[cfg(feature = "backend-libvterm")]
 pub mod vterm_ffi;
 pub mod wezterm;
 
