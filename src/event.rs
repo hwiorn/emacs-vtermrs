@@ -10,10 +10,11 @@ use std::sync::Arc;
 use crate::scrollback::ScrollbackLine;
 
 pub use crate::osc_interceptor::{
-    AudioData, ClipboardSelection, DesktopNotification, FileTransfer, Hyperlink, ImageDimension,
-    InlineImage, KittyCompression, KittyImage, KittyImageAction, KittyImageFormat,
+    AudioData, ClipboardSelection, ColorSpec, ColorTarget, Context, ContextExitStatus,
+    ContextMetadata, ContextType, CursorShape, DesktopNotification, FileTransfer, Hyperlink,
+    ImageDimension, InlineImage, KittyCompression, KittyImage, KittyImageAction, KittyImageFormat,
     KittyKeyboardFlags, KittyTransmission, MouseButton, MouseEvent, MouseEventType, MouseMode,
-    NotificationUrgency,
+    NotificationUrgency, ProgressState, ShellIntegrationMark,
 };
 
 #[derive(Debug, Clone)]
@@ -62,6 +63,19 @@ pub enum TermEvent {
         value: String,
     },
     AttentionRequest(bool),
+    ContextStart(Context),
+    ContextEnd(Context),
+    IconNameChanged(String),
+    WindowTitleChanged(String),
+    ColorChanged {
+        target: ColorTarget,
+        color: Option<ColorSpec>,
+    },
+    ColorQuery(ColorTarget),
+    CursorShapeChanged(CursorShape),
+    ShellIntegration(ShellIntegrationMark),
+    Progress(ProgressState),
+    WorkingDirectoryChanged(String),
 }
 
 pub struct EventChannel {
