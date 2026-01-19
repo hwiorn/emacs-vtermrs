@@ -52,17 +52,18 @@ ghostty_vt = { path = "crates/ghostty_vt", optional = true }
 
 # Wezterm backend dependencies (tattoy forks)
 wezterm-term = { package = "tattoy-wezterm-term", version = "0.1.0-fork.5", optional = true }
-termwiz = { package = "tattoy-termwiz", version = "0.24.0-fork.2", optional = true }
+#termwiz = { package = "tattoy-termwiz", version = "0.24.0-fork.2", optional = true }
 
 [features]
 default = ["backend-libvterm", "backend-ghostty", "backend-wezterm"]
 backend-libvterm = []
 backend-ghostty = ["dep:ghostty_vt"]
-backend-wezterm = ["dep:wezterm-term", "dep:termwiz"]
+backend-wezterm = ["dep:wezterm-term"]
 backend-alacritty = ["dep:alacritty_terminal"]
 
 [build-dependencies]
 cc = "1.0"
+pkg-config = "0.3"
 
 [profile.dev]
 opt-level = 0
