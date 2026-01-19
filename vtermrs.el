@@ -874,7 +874,24 @@ The function receives the URL as its argument.")
            (vtermrs--handle-audio-data (nth 1 event) (nth 2 event) (nth 3 event)))
           ('kitty-image
            (vtermrs--handle-kitty-image (nth 1 event) (nth 2 event) (nth 3 event)
-                                        (nth 4 event) (nth 5 event) (nth 6 event))))))))
+                                        (nth 4 event) (nth 5 event) (nth 6 event)))
+          ('icon-name-changed
+           (vtermrs--handle-icon-name-changed (nth 1 event)))
+          ('window-title-changed
+           (vtermrs--handle-window-title-changed (nth 1 event)))
+          ('color-changed
+           (vtermrs--handle-color-changed (nth 1 event) (nth 2 event) (nth 3 event)))
+          ('color-query
+           (vtermrs--handle-color-query (nth 1 event) (nth 2 event)))
+          ('cursor-shape-changed
+           (vtermrs--handle-cursor-shape-changed (nth 1 event)))
+          ('shell-integration
+           (vtermrs--handle-shell-integration (nth 1 event) (nth 2 event)))
+          ('context-start
+           (vtermrs--handle-context-start (nth 1 event) (nth 2 event) (nth 3 event)
+                                          (nth 4 event) (nth 5 event) (nth 6 event)))
+          ('context-end
+           (vtermrs--handle-context-end (nth 1 event) (nth 2 event) (nth 3 event))))))))
 
 (defun vtermrs--handle-clipboard-set (selection data)
   "Handle clipboard set event for SELECTION with DATA."
@@ -946,6 +963,141 @@ Sends the clipboard content back to the terminal."
   "Handle attention request. URGENT is t for urgent requests."
   (when urgent
     (ding)))
+
+(defun vtermrs--handle-icon-name-changed (name)
+  "Handle icon name change to NAME."
+  (when name
+    (setq-local frame-title-format name)))
+
+(defun vtermrs--handle-window-title-changed (title)
+  "Handle window title change to TITLE (OSC 2)."
+  (when title
+    (rename-buffer (format "*vtermrs: %s*" title) t)))
+
+(defvar-local vtermrs--color-palette (make-vector 256 nil)
+  "Local color palette for the terminal.")
+
+(defvar-local vtermrs--foreground-color nil
+  "Terminal foreground color.")
+
+(defvar-local vtermrs--background-color nil
+  "Terminal background color.")
+
+(defvar-local vtermrs--cursor-color nil
+  "Terminal cursor color.")
+
+(defun vtermrs--handle-color-changed (target index color)
+  "Handle color change for TARGET (palette INDEX if applicable) to COLOR."
+  (pcase target
+    ('palette
+     (when (and index (>= index 0) (< index 256))
+       (aset vtermrs--color-palette index color)))
+    ('foreground
+     (setq vtermrs--foreground-color color)
+     (when color
+       (face-remap-add-relative 'default :foreground color)))
+    ('background
+     (setq vtermrs--background-color color)
+     (when color
+       (face-remap-add-relative 'default :background color)))
+    ('cursor
+     (setq vtermrs--cursor-color color)
+     (when color
+       (set-cursor-color color)))))
+
+(defun vtermrs--handle-color-query (target index)
+  "Handle color query for TARGET (palette INDEX if applicable).
+Sends the current color back to the terminal."
+  (when (and vtermrs--term vtermrs--process)
+    (let ((color (pcase target
+                   ('palette (and index (aref vtermrs--color-palette index)))
+                   ('foreground vtermrs--foreground-color)
+                   ('background vtermrs--background-color)
+                   ('cursor vtermrs--cursor-color))))
+      (when color
+        (let ((response (vtermrs--encode-color-response target index color)))
+          (when response
+            (process-send-string vtermrs--process response)))))))
+
+(defun vtermrs--encode-color-response (target index color)
+  "Encode color response for TARGET (INDEX if palette) with COLOR."
+  (when color
+    (let* ((rgb (color-values color))
+           (r (/ (nth 0 rgb) 256))
+           (g (/ (nth 1 rgb) 256))
+           (b (/ (nth 2 rgb) 256))
+           (color-str (format "rgb:%02x/%02x/%02x" r g b)))
+      (pcase target
+        ('palette (format "\e]4;%d;%s\e\\" index color-str))
+        ('foreground (format "\e]10;%s\e\\" color-str))
+        ('background (format "\e]11;%s\e\\" color-str))
+        ('cursor (format "\e]12;%s\e\\" color-str))))))
+
+(defvar-local vtermrs--cursor-shape 'box
+  "Current cursor shape: box, bar, or hbar.")
+
+(defun vtermrs--handle-cursor-shape-changed (shape)
+  "Handle cursor shape change to SHAPE."
+  (setq vtermrs--cursor-shape
+        (pcase shape
+          ('block 'box)
+          ('underline 'hbar)
+          ('bar 'bar)
+          (_ 'box)))
+  (setq-local cursor-type vtermrs--cursor-shape))
+
+(defvar vtermrs-shell-integration-hook nil
+  "Hook called on shell integration events.
+Functions receive MARK and optional EXIT-CODE as arguments.
+MARK is one of: prompt-start, prompt-end, command-start, command-finished.")
+
+(defvar-local vtermrs--prompt-start-marker nil
+  "Marker for the start of the current prompt.")
+
+(defvar-local vtermrs--command-start-marker nil
+  "Marker for the start of the current command.")
+
+(defvar-local vtermrs--last-command-exit-code nil
+  "Exit code of the last command.")
+
+(defun vtermrs--handle-shell-integration (mark &optional exit-code)
+  "Handle shell integration MARK with optional EXIT-CODE."
+  (pcase mark
+    ('prompt-start
+     (setq vtermrs--prompt-start-marker (point-marker)))
+    ('prompt-end
+     nil)
+    ('command-start
+     (setq vtermrs--command-start-marker (point-marker)))
+    ('command-finished
+     (setq vtermrs--last-command-exit-code exit-code)
+     (when (and exit-code (not (zerop exit-code)))
+       (message "vtermrs: Command exited with code %d" exit-code))))
+  (run-hook-with-args 'vtermrs-shell-integration-hook mark exit-code))
+
+(defvar vtermrs-context-hook nil
+  "Hook called on systemd context events.
+Functions receive TYPE, ID, and METADATA plist as arguments.
+TYPE is either 'start or 'end.")
+
+(defvar-local vtermrs--context-stack nil
+  "Stack of active contexts (systemd OSC 3008).")
+
+(defun vtermrs--handle-context-start (id type user hostname cwd cmdline)
+  "Handle context start with ID, TYPE, USER, HOSTNAME, CWD, CMDLINE."
+  (let ((ctx (list :id id :type type :user user :hostname hostname :cwd cwd :cmdline cmdline)))
+    (push ctx vtermrs--context-stack)
+    (when cwd
+      (setq default-directory cwd))
+    (run-hook-with-args 'vtermrs-context-hook 'start id ctx)))
+
+(defun vtermrs--handle-context-end (id exit-status exit-code)
+  "Handle context end with ID, EXIT-STATUS, EXIT-CODE."
+  (let ((ctx (pop vtermrs--context-stack)))
+    (when ctx
+      (plist-put ctx :exit-status exit-status)
+      (plist-put ctx :exit-code exit-code)
+      (run-hook-with-args 'vtermrs-context-hook 'end id ctx))))
 
 (defvar vtermrs-user-var-hook nil
   "Hook called when a user variable is set via OSC 1337.

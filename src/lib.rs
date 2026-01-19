@@ -1004,6 +1004,169 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                     ],
                 )?);
             }
+            TermEvent::IconNameChanged(name) => {
+                result_events.push(env.call(
+                    "list",
+                    [
+                        env.intern("icon-name-changed")?,
+                        name.clone().into_lisp(env)?,
+                    ],
+                )?);
+            }
+            TermEvent::WindowTitleChanged(title) => {
+                result_events.push(env.call(
+                    "list",
+                    [
+                        env.intern("window-title-changed")?,
+                        title.clone().into_lisp(env)?,
+                    ],
+                )?);
+            }
+            TermEvent::ColorChanged { target, color } => {
+                let target_sym = match target {
+                    crate::event::ColorTarget::Foreground => "foreground",
+                    crate::event::ColorTarget::Background => "background",
+                    crate::event::ColorTarget::Cursor => "cursor",
+                    crate::event::ColorTarget::SelectionForeground => "selection-fg",
+                    crate::event::ColorTarget::SelectionBackground => "selection-bg",
+                    crate::event::ColorTarget::Palette(n) => {
+                        result_events.push(
+                            env.call(
+                                "list",
+                                [
+                                    env.intern("color-changed")?,
+                                    env.intern("palette")?,
+                                    (*n as i64).into_lisp(env)?,
+                                    color
+                                        .as_ref()
+                                        .map(|c| format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b))
+                                        .unwrap_or_default()
+                                        .into_lisp(env)?,
+                                ],
+                            )?,
+                        );
+                        continue;
+                    }
+                };
+                result_events.push(
+                    env.call(
+                        "list",
+                        [
+                            env.intern("color-changed")?,
+                            env.intern(target_sym)?,
+                            env.intern("nil")?,
+                            color
+                                .as_ref()
+                                .map(|c| format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b))
+                                .unwrap_or_default()
+                                .into_lisp(env)?,
+                        ],
+                    )?,
+                );
+            }
+            TermEvent::ColorQuery(target) => {
+                let target_sym = match target {
+                    crate::event::ColorTarget::Foreground => "foreground",
+                    crate::event::ColorTarget::Background => "background",
+                    crate::event::ColorTarget::Cursor => "cursor",
+                    crate::event::ColorTarget::SelectionForeground => "selection-fg",
+                    crate::event::ColorTarget::SelectionBackground => "selection-bg",
+                    crate::event::ColorTarget::Palette(n) => {
+                        result_events.push(env.call(
+                            "list",
+                            [
+                                env.intern("color-query")?,
+                                env.intern("palette")?,
+                                (*n as i64).into_lisp(env)?,
+                            ],
+                        )?);
+                        continue;
+                    }
+                };
+                result_events.push(env.call(
+                    "list",
+                    [
+                        env.intern("color-query")?,
+                        env.intern(target_sym)?,
+                        env.intern("nil")?,
+                    ],
+                )?);
+            }
+            TermEvent::CursorShapeChanged(shape) => {
+                let shape_sym = match shape {
+                    crate::event::CursorShape::Default => "default",
+                    crate::event::CursorShape::Block => "block",
+                    crate::event::CursorShape::Underline => "underline",
+                    crate::event::CursorShape::Bar => "bar",
+                };
+                result_events.push(env.call(
+                    "list",
+                    [env.intern("cursor-shape-changed")?, env.intern(shape_sym)?],
+                )?);
+            }
+            TermEvent::ShellIntegration(mark) => {
+                let (mark_sym, exit_code) = match mark {
+                    crate::event::ShellIntegrationMark::PromptStart => ("prompt-start", None),
+                    crate::event::ShellIntegrationMark::PromptEnd => ("prompt-end", None),
+                    crate::event::ShellIntegrationMark::CommandStart => ("command-start", None),
+                    crate::event::ShellIntegrationMark::CommandEnd => ("command-end", None),
+                    crate::event::ShellIntegrationMark::CommandFinished { exit_code } => {
+                        ("command-finished", *exit_code)
+                    }
+                };
+                if let Some(code) = exit_code {
+                    result_events.push(env.call(
+                        "list",
+                        [
+                            env.intern("shell-integration")?,
+                            env.intern(mark_sym)?,
+                            (code as i64).into_lisp(env)?,
+                        ],
+                    )?);
+                } else {
+                    result_events.push(env.call(
+                        "list",
+                        [env.intern("shell-integration")?, env.intern(mark_sym)?],
+                    )?);
+                }
+            }
+            TermEvent::ContextStart(ctx) => {
+                let meta = &ctx.metadata;
+                let ctx_type = meta
+                    .context_type
+                    .as_ref()
+                    .map(|t| format!("{:?}", t).to_lowercase())
+                    .unwrap_or_default();
+                result_events.push(env.call(
+                    "list",
+                    [
+                        env.intern("context-start")?,
+                        ctx.id.clone().into_lisp(env)?,
+                        ctx_type.into_lisp(env)?,
+                        meta.user.clone().unwrap_or_default().into_lisp(env)?,
+                        meta.hostname.clone().unwrap_or_default().into_lisp(env)?,
+                        meta.cwd.clone().unwrap_or_default().into_lisp(env)?,
+                        meta.cmdline.clone().unwrap_or_default().into_lisp(env)?,
+                    ],
+                )?);
+            }
+            TermEvent::ContextEnd(ctx) => {
+                let meta = &ctx.metadata;
+                let exit_status = meta
+                    .exit_status
+                    .as_ref()
+                    .map(|s| format!("{:?}", s).to_lowercase())
+                    .unwrap_or_default();
+                result_events.push(env.call(
+                    "list",
+                    [
+                        env.intern("context-end")?,
+                        ctx.id.clone().into_lisp(env)?,
+                        exit_status.into_lisp(env)?,
+                        meta.exit_code.unwrap_or(0).into_lisp(env)?,
+                    ],
+                )?);
+            }
             _ => {}
         }
     }
