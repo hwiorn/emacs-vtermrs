@@ -137,6 +137,8 @@ pub struct Cell {
     pub fg: Color,
     pub bg: Color,
     pub attrs: CellAttrs,
+    pub underline_style: UnderlineStyle,
+    pub underline_color: Option<Color>,
 }
 
 impl Cell {
@@ -150,6 +152,8 @@ impl Cell {
             fg: Color::Default,
             bg: Color::Default,
             attrs: CellAttrs::empty(),
+            underline_style: UnderlineStyle::None,
+            underline_color: None,
         }
     }
 
@@ -163,6 +167,51 @@ pub enum Color {
     Default,
     Indexed(u8),
     Rgb(u8, u8, u8),
+}
+
+/// Underline style as defined by kitty terminal protocol
+/// CSI 4:Xm where X is the style number
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UnderlineStyle {
+    #[default]
+    None,
+    Single, // CSI 4:1m or CSI 4m
+    Double, // CSI 4:2m
+    Curly,  // CSI 4:3m (wavy, for IDE error highlighting)
+    Dotted, // CSI 4:4m
+    Dashed, // CSI 4:5m
+}
+
+impl UnderlineStyle {
+    /// Parse from SGR parameter (the X in CSI 4:Xm)
+    pub fn from_sgr_param(param: u32) -> Self {
+        match param {
+            0 => Self::None,
+            1 => Self::Single,
+            2 => Self::Double,
+            3 => Self::Curly,
+            4 => Self::Dotted,
+            5 => Self::Dashed,
+            _ => Self::Single, // Default to single for unknown values
+        }
+    }
+
+    /// Convert to SGR parameter
+    pub fn to_sgr_param(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::Single => 1,
+            Self::Double => 2,
+            Self::Curly => 3,
+            Self::Dotted => 4,
+            Self::Dashed => 5,
+        }
+    }
+
+    /// Check if any underline is active
+    pub fn is_underlined(self) -> bool {
+        !matches!(self, Self::None)
+    }
 }
 
 bitflags! {
@@ -210,6 +259,8 @@ impl ScreenSnapshot {
             fg: Color::Default,
             bg: Color::Default,
             attrs: CellAttrs::empty(),
+            underline_style: UnderlineStyle::None,
+            underline_color: None,
         };
 
         if row < 0 {

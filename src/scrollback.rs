@@ -51,6 +51,8 @@ impl ScrollbackLine {
                     fg,
                     bg,
                     attrs: convert_vterm_attrs(&c.attrs),
+                    underline_style: super::backend::UnderlineStyle::None,
+                    underline_color: None,
                 }
             })
             .collect();

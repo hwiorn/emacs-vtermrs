@@ -76,6 +76,24 @@ pub enum TermEvent {
     ShellIntegration(ShellIntegrationMark),
     Progress(ProgressState),
     WorkingDirectoryChanged(String),
+    EmacsShellCommand {
+        command: String,
+        args: Vec<String>,
+    },
+    ColorStackPush(Vec<(ColorTarget, Option<ColorSpec>)>),
+    ColorStackPop(Option<u32>),
+    TermProp {
+        name: String,
+        value: String,
+    },
+    LocaleChanged(String),
+    WindowsTerminalAction {
+        action: String,
+        args: Vec<String>,
+    },
+    FontSizeChanged(i32),
+    EmojiStyleChanged(String),
+    WindowSizeQuery,
 }
 
 pub struct EventChannel {

@@ -342,6 +342,15 @@ pub enum ColorTarget {
     SelectionForeground,
     SelectionBackground,
     Palette(u8),
+    // Special colors (OSC 5/6/105)
+    Bold,
+    Underline,
+    Blink,
+    ReverseVideo,
+    Italic,
+    // Mouse colors (OSC 13/14)
+    MouseForeground,
+    MouseBackground,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -944,27 +953,47 @@ impl OscInterceptor {
             1 => self.handle_osc_1(),
             2 => self.handle_osc_2(),
             4 => self.handle_osc_4(),
+            5 => self.handle_osc_5(),
+            6 => self.handle_osc_6(),
             7 => self.handle_osc_7(),
             8 => self.handle_osc_8(),
             9 => self.handle_osc_9(),
             10 => self.handle_osc_color(ColorTarget::Foreground),
             11 => self.handle_osc_color(ColorTarget::Background),
             12 => self.handle_osc_color(ColorTarget::Cursor),
+            13 => self.handle_osc_color(ColorTarget::MouseForeground),
+            14 => self.handle_osc_color(ColorTarget::MouseBackground),
             17 => self.handle_osc_color(ColorTarget::SelectionForeground),
             19 => self.handle_osc_color(ColorTarget::SelectionBackground),
+            21 => self.handle_osc_21(),
             22 => self.handle_osc_22(),
             52 => self.handle_osc_52(),
             99 => self.handle_osc_99_audio(),
             104 => self.handle_osc_104(),
+            105 => self.handle_osc_105(),
             110 => self.handle_osc_reset_color(ColorTarget::Foreground),
             111 => self.handle_osc_reset_color(ColorTarget::Background),
             112 => self.handle_osc_reset_color(ColorTarget::Cursor),
+            113 => self.handle_osc_reset_color(ColorTarget::MouseForeground),
+            114 => self.handle_osc_reset_color(ColorTarget::MouseBackground),
             117 => self.handle_osc_reset_color(ColorTarget::SelectionForeground),
             119 => self.handle_osc_reset_color(ColorTarget::SelectionBackground),
+            51 => self.handle_osc_51(),
             133 => self.handle_osc_133(),
+            440 => self.handle_osc_440(),
+            633 => self.handle_osc_633(),
             777 => self.handle_osc_777(),
             1337 => self.handle_osc_1337(),
             3008 => self.handle_osc_3008(),
+            666 => self.handle_osc_666(),
+            701 => self.handle_osc_701(),
+            5522 => self.handle_osc_52(),
+            7750 => self.handle_osc_7750(),
+            7770 => self.handle_osc_7770(),
+            7777 => self.handle_osc_7777(),
+            9001 => self.handle_osc_9001(),
+            30001 => self.handle_osc_30001(),
+            30101 => self.handle_osc_30101(),
             _ => false,
         };
 
@@ -1050,6 +1079,147 @@ impl OscInterceptor {
                 }
             }
             i += 2;
+        }
+        true
+    }
+
+    fn handle_osc_5(&mut self) -> bool {
+        let payload = match std::str::from_utf8(&self.osc_payload) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+
+        let parts: Vec<&str> = payload.split(';').collect();
+        if parts.len() < 2 {
+            return false;
+        }
+
+        let mut i = 0;
+        while i + 1 < parts.len() {
+            let target = match parts[i] {
+                "0" => ColorTarget::Bold,
+                "1" => ColorTarget::Underline,
+                "2" => ColorTarget::Blink,
+                "3" => ColorTarget::ReverseVideo,
+                "4" => ColorTarget::Italic,
+                _ => {
+                    i += 2;
+                    continue;
+                }
+            };
+
+            let color_str = parts[i + 1];
+
+            if let Some(ref sender) = self.event_sender {
+                if color_str == "?" {
+                    sender.send(TermEvent::ColorQuery(target));
+                } else if let Some(color) = ColorSpec::from_rgb_str(color_str) {
+                    sender.send(TermEvent::ColorChanged {
+                        target,
+                        color: Some(color),
+                    });
+                }
+            }
+            i += 2;
+        }
+        true
+    }
+
+    fn handle_osc_6(&mut self) -> bool {
+        let payload = match std::str::from_utf8(&self.osc_payload) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+
+        for part in payload.split(';') {
+            let target = match part {
+                "0" => ColorTarget::Bold,
+                "1" => ColorTarget::Underline,
+                "2" => ColorTarget::Blink,
+                "3" => ColorTarget::ReverseVideo,
+                "4" => ColorTarget::Italic,
+                _ => continue,
+            };
+
+            if let Some(ref sender) = self.event_sender {
+                sender.send(TermEvent::ColorChanged {
+                    target,
+                    color: None,
+                });
+            }
+        }
+        true
+    }
+
+    fn handle_osc_21(&mut self) -> bool {
+        let payload = match std::str::from_utf8(&self.osc_payload) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+
+        let parts: Vec<&str> = payload.split(';').collect();
+        if parts.is_empty() {
+            return false;
+        }
+
+        for part in parts {
+            let target = match part {
+                "0" => ColorTarget::Foreground,
+                "1" => ColorTarget::Background,
+                "2" => ColorTarget::Cursor,
+                "3" => ColorTarget::MouseForeground,
+                "4" => ColorTarget::MouseBackground,
+                "5" => ColorTarget::SelectionForeground,
+                "6" => ColorTarget::SelectionBackground,
+                _ => continue,
+            };
+
+            if let Some(ref sender) = self.event_sender {
+                sender.send(TermEvent::ColorQuery(target));
+            }
+        }
+        true
+    }
+
+    fn handle_osc_105(&mut self) -> bool {
+        let payload = match std::str::from_utf8(&self.osc_payload) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+
+        if payload.is_empty() {
+            if let Some(ref sender) = self.event_sender {
+                for target in [
+                    ColorTarget::Bold,
+                    ColorTarget::Underline,
+                    ColorTarget::Blink,
+                    ColorTarget::ReverseVideo,
+                    ColorTarget::Italic,
+                ] {
+                    sender.send(TermEvent::ColorChanged {
+                        target,
+                        color: None,
+                    });
+                }
+            }
+        } else {
+            for part in payload.split(';') {
+                let target = match part {
+                    "0" => ColorTarget::Bold,
+                    "1" => ColorTarget::Underline,
+                    "2" => ColorTarget::Blink,
+                    "3" => ColorTarget::ReverseVideo,
+                    "4" => ColorTarget::Italic,
+                    _ => continue,
+                };
+
+                if let Some(ref sender) = self.event_sender {
+                    sender.send(TermEvent::ColorChanged {
+                        target,
+                        color: None,
+                    });
+                }
+            }
         }
         true
     }
@@ -1157,6 +1327,303 @@ impl OscInterceptor {
 
         if let Some(ref sender) = self.event_sender {
             sender.send(TermEvent::ShellIntegration(mark));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn handle_osc_51(&mut self) -> bool {
+        let payload = match std::str::from_utf8(&self.osc_payload) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+
+        let parts: Vec<&str> = payload.splitn(2, ';').collect();
+        if parts.is_empty() {
+            return false;
+        }
+
+        match parts[0] {
+            "e" | "E" => {
+                if let Some(cmd_str) = parts.get(1) {
+                    let cmd_parts: Vec<&str> = cmd_str.split(';').collect();
+                    if !cmd_parts.is_empty() {
+                        let command = cmd_parts[0].to_string();
+                        let args: Vec<String> =
+                            cmd_parts[1..].iter().map(|s| s.to_string()).collect();
+
+                        if let Some(ref sender) = self.event_sender {
+                            sender.send(TermEvent::EmacsShellCommand { command, args });
+                            return true;
+                        }
+                    }
+                }
+            }
+            "A" => {
+                if let Some(ref sender) = self.event_sender {
+                    sender.send(TermEvent::ShellIntegration(
+                        ShellIntegrationMark::PromptStart,
+                    ));
+                    return true;
+                }
+            }
+            "B" => {
+                if let Some(ref sender) = self.event_sender {
+                    sender.send(TermEvent::ShellIntegration(ShellIntegrationMark::PromptEnd));
+                    return true;
+                }
+            }
+            "C" => {
+                if let Some(ref sender) = self.event_sender {
+                    sender.send(TermEvent::ShellIntegration(
+                        ShellIntegrationMark::CommandStart,
+                    ));
+                    return true;
+                }
+            }
+            "D" => {
+                let exit_code = parts.get(1).and_then(|s| s.parse().ok());
+                if let Some(ref sender) = self.event_sender {
+                    sender.send(TermEvent::ShellIntegration(
+                        ShellIntegrationMark::CommandFinished { exit_code },
+                    ));
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn handle_osc_440(&mut self) -> bool {
+        let payload = match std::str::from_utf8(&self.osc_payload) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+
+        let parts: Vec<&str> = payload.splitn(2, ';').collect();
+        if parts.len() < 2 {
+            return false;
+        }
+
+        match parts[0] {
+            "1" => {
+                if let Some(ref sender) = self.event_sender {
+                    sender.send(TermEvent::Notification(DesktopNotification {
+                        title: Some("Terminal".to_string()),
+                        body: parts[1].to_string(),
+                        urgency: NotificationUrgency::Normal,
+                    }));
+                    return true;
+                }
+            }
+            "2" => {
+                if let Some(ref sender) = self.event_sender {
+                    sender.send(TermEvent::Notification(DesktopNotification {
+                        title: Some("Terminal".to_string()),
+                        body: parts[1].to_string(),
+                        urgency: NotificationUrgency::Critical,
+                    }));
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn handle_osc_633(&mut self) -> bool {
+        let payload = match std::str::from_utf8(&self.osc_payload) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+
+        let parts: Vec<&str> = payload.split(';').collect();
+        if parts.is_empty() {
+            return false;
+        }
+
+        let mark = match parts[0] {
+            "A" => ShellIntegrationMark::PromptStart,
+            "B" => ShellIntegrationMark::PromptEnd,
+            "C" => ShellIntegrationMark::CommandStart,
+            "D" => {
+                let exit_code = parts.get(1).and_then(|s| s.parse().ok());
+                ShellIntegrationMark::CommandFinished { exit_code }
+            }
+            "E" => ShellIntegrationMark::CommandEnd,
+            "P" => {
+                if let Some(prop) = parts.get(1) {
+                    if let Some((key, value)) = prop.split_once('=') {
+                        if key == "Cwd" {
+                            if let Some(ref sender) = self.event_sender {
+                                sender.send(TermEvent::DirectoryChanged(value.to_string()));
+                            }
+                        }
+                    }
+                }
+                return true;
+            }
+            _ => return false,
+        };
+
+        if let Some(ref sender) = self.event_sender {
+            sender.send(TermEvent::ShellIntegration(mark));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn handle_osc_666(&mut self) -> bool {
+        let payload = match std::str::from_utf8(&self.osc_payload) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+
+        if let Some((name, value)) = payload.split_once('=') {
+            if let Some(ref sender) = self.event_sender {
+                sender.send(TermEvent::TermProp {
+                    name: name.to_string(),
+                    value: value.to_string(),
+                });
+                return true;
+            }
+        }
+        false
+    }
+
+    fn handle_osc_701(&mut self) -> bool {
+        let payload = match std::str::from_utf8(&self.osc_payload) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+
+        if let Some(ref sender) = self.event_sender {
+            sender.send(TermEvent::LocaleChanged(payload.to_string()));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn handle_osc_9001(&mut self) -> bool {
+        let payload = match std::str::from_utf8(&self.osc_payload) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+
+        let parts: Vec<&str> = payload.split(';').collect();
+        if parts.is_empty() {
+            return false;
+        }
+
+        let action = parts[0].to_string();
+        let args: Vec<String> = parts[1..].iter().map(|s| s.to_string()).collect();
+
+        if let Some(ref sender) = self.event_sender {
+            sender.send(TermEvent::WindowsTerminalAction { action, args });
+            true
+        } else {
+            false
+        }
+    }
+
+    fn handle_osc_7750(&mut self) -> bool {
+        let payload = match std::str::from_utf8(&self.osc_payload) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+
+        if let Some(ref sender) = self.event_sender {
+            sender.send(TermEvent::EmojiStyleChanged(payload.to_string()));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn handle_osc_7770(&mut self) -> bool {
+        let payload = match std::str::from_utf8(&self.osc_payload) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+
+        if let Ok(size) = payload.parse::<i32>() {
+            if let Some(ref sender) = self.event_sender {
+                sender.send(TermEvent::FontSizeChanged(size));
+                return true;
+            }
+        }
+        false
+    }
+
+    fn handle_osc_7777(&mut self) -> bool {
+        if let Some(ref sender) = self.event_sender {
+            sender.send(TermEvent::WindowSizeQuery);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn handle_osc_30001(&mut self) -> bool {
+        let payload = match std::str::from_utf8(&self.osc_payload) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+
+        let parts: Vec<&str> = payload.split(';').collect();
+        let mut colors = Vec::new();
+
+        let mut i = 0;
+        while i < parts.len() {
+            let target = match parts[i] {
+                "10" => ColorTarget::Foreground,
+                "11" => ColorTarget::Background,
+                "12" => ColorTarget::Cursor,
+                "17" => ColorTarget::SelectionForeground,
+                "19" => ColorTarget::SelectionBackground,
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
+
+            let color = if i + 1 < parts.len() {
+                ColorSpec::from_rgb_str(parts[i + 1])
+            } else {
+                None
+            };
+
+            colors.push((target, color));
+            i += 2;
+        }
+
+        if !colors.is_empty() {
+            if let Some(ref sender) = self.event_sender {
+                sender.send(TermEvent::ColorStackPush(colors));
+                return true;
+            }
+        }
+        false
+    }
+
+    fn handle_osc_30101(&mut self) -> bool {
+        let payload = match std::str::from_utf8(&self.osc_payload) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+
+        let count = if payload.is_empty() {
+            None
+        } else {
+            payload.parse().ok()
+        };
+
+        if let Some(ref sender) = self.event_sender {
+            sender.send(TermEvent::ColorStackPop(count));
             true
         } else {
             false
@@ -3307,5 +3774,462 @@ mod tests {
             ColorSpec::from_rgb_str("rgb:ffff/0000/0000"),
             Some(ColorSpec { r: 255, g: 0, b: 0 })
         );
+    }
+
+    #[test]
+    fn test_osc_5_special_color_set() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]5;0;rgb:ff/00/00\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::ColorChanged { target, color } => {
+                assert_eq!(target, ColorTarget::Bold);
+                assert_eq!(color, Some(ColorSpec { r: 255, g: 0, b: 0 }));
+            }
+            _ => panic!("Expected ColorChanged event"),
+        }
+    }
+
+    #[test]
+    fn test_osc_5_special_color_query() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]5;1;?\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::ColorQuery(target) => {
+                assert_eq!(target, ColorTarget::Underline);
+            }
+            _ => panic!("Expected ColorQuery event"),
+        }
+    }
+
+    #[test]
+    fn test_osc_6_disable_special_color() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]6;0;2\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event1 = rx.try_recv().unwrap();
+        match event1 {
+            TermEvent::ColorChanged { target, color } => {
+                assert_eq!(target, ColorTarget::Bold);
+                assert!(color.is_none());
+            }
+            _ => panic!("Expected ColorChanged event"),
+        }
+        let event2 = rx.try_recv().unwrap();
+        match event2 {
+            TermEvent::ColorChanged { target, color } => {
+                assert_eq!(target, ColorTarget::Blink);
+                assert!(color.is_none());
+            }
+            _ => panic!("Expected ColorChanged event"),
+        }
+    }
+
+    #[test]
+    fn test_osc_13_mouse_foreground() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]13;rgb:00/ff/00\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::ColorChanged { target, color } => {
+                assert_eq!(target, ColorTarget::MouseForeground);
+                assert_eq!(color, Some(ColorSpec { r: 0, g: 255, b: 0 }));
+            }
+            _ => panic!("Expected ColorChanged event"),
+        }
+    }
+
+    #[test]
+    fn test_osc_14_mouse_background() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]14;?\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::ColorQuery(target) => {
+                assert_eq!(target, ColorTarget::MouseBackground);
+            }
+            _ => panic!("Expected ColorQuery event"),
+        }
+    }
+
+    #[test]
+    fn test_osc_21_kitty_color_query() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]21;0;1;2\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let events: Vec<_> = rx.try_iter().collect();
+        assert_eq!(events.len(), 3);
+        assert!(matches!(
+            events[0],
+            TermEvent::ColorQuery(ColorTarget::Foreground)
+        ));
+        assert!(matches!(
+            events[1],
+            TermEvent::ColorQuery(ColorTarget::Background)
+        ));
+        assert!(matches!(
+            events[2],
+            TermEvent::ColorQuery(ColorTarget::Cursor)
+        ));
+    }
+
+    #[test]
+    fn test_osc_105_reset_special_colors() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]105;0;1\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let events: Vec<_> = rx.try_iter().collect();
+        assert_eq!(events.len(), 2);
+        match &events[0] {
+            TermEvent::ColorChanged { target, color } => {
+                assert_eq!(*target, ColorTarget::Bold);
+                assert!(color.is_none());
+            }
+            _ => panic!("Expected ColorChanged event"),
+        }
+        match &events[1] {
+            TermEvent::ColorChanged { target, color } => {
+                assert_eq!(*target, ColorTarget::Underline);
+                assert!(color.is_none());
+            }
+            _ => panic!("Expected ColorChanged event"),
+        }
+    }
+
+    #[test]
+    fn test_osc_105_reset_all_special_colors() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]105;\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let events: Vec<_> = rx.try_iter().collect();
+        assert_eq!(events.len(), 5);
+    }
+
+    #[test]
+    fn test_osc_113_reset_mouse_foreground() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]113;\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::ColorChanged { target, color } => {
+                assert_eq!(target, ColorTarget::MouseForeground);
+                assert!(color.is_none());
+            }
+            _ => panic!("Expected ColorChanged event"),
+        }
+    }
+
+    #[test]
+    fn test_osc_114_reset_mouse_background() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]114;\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::ColorChanged { target, color } => {
+                assert_eq!(target, ColorTarget::MouseBackground);
+                assert!(color.is_none());
+            }
+            _ => panic!("Expected ColorChanged event"),
+        }
+    }
+
+    #[test]
+    fn test_osc_51_emacs_shell_command() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]51;e;find-file;/tmp/test.txt\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::EmacsShellCommand { command, args } => {
+                assert_eq!(command, "find-file");
+                assert_eq!(args, vec!["/tmp/test.txt"]);
+            }
+            _ => panic!("Expected EmacsShellCommand event"),
+        }
+    }
+
+    #[test]
+    fn test_osc_51_shell_integration() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]51;A\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        assert!(matches!(
+            event,
+            TermEvent::ShellIntegration(ShellIntegrationMark::PromptStart)
+        ));
+    }
+
+    #[test]
+    fn test_osc_440_mintty_notification() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]440;1;Build complete\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::Notification(notif) => {
+                assert_eq!(notif.body, "Build complete");
+                assert_eq!(notif.urgency, NotificationUrgency::Normal);
+            }
+            _ => panic!("Expected Notification event"),
+        }
+    }
+
+    #[test]
+    fn test_osc_440_mintty_critical() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]440;2;Error occurred\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::Notification(notif) => {
+                assert_eq!(notif.body, "Error occurred");
+                assert_eq!(notif.urgency, NotificationUrgency::Critical);
+            }
+            _ => panic!("Expected Notification event"),
+        }
+    }
+
+    #[test]
+    fn test_osc_633_vscode_shell_integration() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]633;A\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        assert!(matches!(
+            event,
+            TermEvent::ShellIntegration(ShellIntegrationMark::PromptStart)
+        ));
+    }
+
+    #[test]
+    fn test_osc_633_vscode_cwd() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]633;P;Cwd=/home/user\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::DirectoryChanged(dir) => {
+                assert_eq!(dir, "/home/user");
+            }
+            _ => panic!("Expected DirectoryChanged event"),
+        }
+    }
+
+    #[test]
+    fn test_osc_633_command_finished() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]633;D;0\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::ShellIntegration(ShellIntegrationMark::CommandFinished { exit_code }) => {
+                assert_eq!(exit_code, Some(0));
+            }
+            _ => panic!("Expected ShellIntegration CommandFinished event"),
+        }
+    }
+
+    #[test]
+    fn test_osc_5522_kitty_clipboard() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]5522;c;SGVsbG8=\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::ClipboardSet { selection, data } => {
+                assert_eq!(selection, ClipboardSelection::Clipboard);
+                assert_eq!(data, "Hello");
+            }
+            _ => panic!("Expected ClipboardSet event"),
+        }
+    }
+
+    #[test]
+    fn test_osc_30001_color_stack_push() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]30001;10;rgb:ff/00/00;11;rgb:00/ff/00\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::ColorStackPush(colors) => {
+                assert_eq!(colors.len(), 2);
+                assert_eq!(colors[0].0, ColorTarget::Foreground);
+                assert_eq!(colors[0].1, Some(ColorSpec { r: 255, g: 0, b: 0 }));
+                assert_eq!(colors[1].0, ColorTarget::Background);
+                assert_eq!(colors[1].1, Some(ColorSpec { r: 0, g: 255, b: 0 }));
+            }
+            _ => panic!("Expected ColorStackPush event"),
+        }
+    }
+
+    #[test]
+    fn test_osc_30101_color_stack_pop() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]30101;2\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::ColorStackPop(count) => {
+                assert_eq!(count, Some(2));
+            }
+            _ => panic!("Expected ColorStackPop event"),
+        }
+    }
+
+    #[test]
+    fn test_osc_30101_color_stack_pop_default() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]30101;\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::ColorStackPop(count) => {
+                assert!(count.is_none());
+            }
+            _ => panic!("Expected ColorStackPop event"),
+        }
+    }
+
+    #[test]
+    fn test_osc_666_termprop() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]666;current-file=/home/user/test.txt\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::TermProp { name, value } => {
+                assert_eq!(name, "current-file");
+                assert_eq!(value, "/home/user/test.txt");
+            }
+            _ => panic!("Expected TermProp event"),
+        }
+    }
+
+    #[test]
+    fn test_osc_701_locale() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]701;en_US.UTF-8\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::LocaleChanged(locale) => {
+                assert_eq!(locale, "en_US.UTF-8");
+            }
+            _ => panic!("Expected LocaleChanged event"),
+        }
+    }
+
+    #[test]
+    fn test_osc_9001_windows_terminal_action() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]9001;SetMark;arg1;arg2\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::WindowsTerminalAction { action, args } => {
+                assert_eq!(action, "SetMark");
+                assert_eq!(args, vec!["arg1", "arg2"]);
+            }
+            _ => panic!("Expected WindowsTerminalAction event"),
+        }
+    }
+
+    #[test]
+    fn test_osc_7750_emoji_style() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]7750;text\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::EmojiStyleChanged(style) => {
+                assert_eq!(style, "text");
+            }
+            _ => panic!("Expected EmojiStyleChanged event"),
+        }
+    }
+
+    #[test]
+    fn test_osc_7770_font_size() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]7770;14\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::FontSizeChanged(size) => {
+                assert_eq!(size, 14);
+            }
+            _ => panic!("Expected FontSizeChanged event"),
+        }
+    }
+
+    #[test]
+    fn test_osc_7777_window_size_query() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]7777;\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        assert!(matches!(event, TermEvent::WindowSizeQuery));
     }
 }

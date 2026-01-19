@@ -1,5 +1,5 @@
 use crate::backend::{
-    Cell, CellAttrs, Color, CursorPos, DamageRegion, Modifiers, TermKey, VtBackend,
+    Cell, CellAttrs, Color, CursorPos, DamageRegion, Modifiers, TermKey, UnderlineStyle, VtBackend,
 };
 use anyhow::Result;
 
@@ -228,6 +228,8 @@ impl VtBackend for WeztermBackend {
                             fg: Self::convert_color(attrs.foreground()),
                             bg: Self::convert_color(attrs.background()),
                             attrs: Self::convert_attrs(attrs),
+                            underline_style: UnderlineStyle::None,
+                            underline_color: None,
                         });
                         col += width as usize;
                     }
@@ -484,6 +486,8 @@ impl VtBackend for WeztermBackend {
                                 fg: Self::convert_color(attrs.foreground()),
                                 bg: Self::convert_color(attrs.background()),
                                 attrs: Self::convert_attrs(attrs),
+                                underline_style: UnderlineStyle::None,
+                                underline_color: None,
                             });
                         }
                         None => {
@@ -494,6 +498,8 @@ impl VtBackend for WeztermBackend {
                                 fg: Color::Default,
                                 bg: Color::Default,
                                 attrs: CellAttrs::empty(),
+                                underline_style: UnderlineStyle::None,
+                                underline_color: None,
                             });
                         }
                     }

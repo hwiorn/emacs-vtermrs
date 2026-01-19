@@ -2404,6 +2404,8 @@ mod empty_cell_tests {
                 fg: Color::Default,
                 bg: Color::Default,
                 attrs: CellAttrs::empty(),
+                underline_style: crate::backend::UnderlineStyle::None,
+                underline_color: None,
             });
         }
         for c in "TEXT".chars() {
@@ -2418,6 +2420,8 @@ mod empty_cell_tests {
                 fg: Color::Default,
                 bg: Color::Default,
                 attrs: CellAttrs::empty(),
+                underline_style: crate::backend::UnderlineStyle::None,
+                underline_color: None,
             });
         }
         for _ in 0..2 {
@@ -2428,6 +2432,8 @@ mod empty_cell_tests {
                 fg: Color::Default,
                 bg: Color::Default,
                 attrs: CellAttrs::empty(),
+                underline_style: crate::backend::UnderlineStyle::None,
+                underline_color: None,
             });
         }
 

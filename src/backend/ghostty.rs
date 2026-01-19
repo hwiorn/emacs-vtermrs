@@ -4,7 +4,9 @@ use ghostty_vt::{encode_key_named, KeyModifiers, Terminal};
 #[cfg(feature = "backend-ghostty")]
 use unicode_width::UnicodeWidthChar;
 
-use super::{Cell, CellAttrs, Color, CursorPos, DamageRegion, Modifiers, TermKey, VtBackend};
+use super::{
+    Cell, CellAttrs, Color, CursorPos, DamageRegion, Modifiers, TermKey, UnderlineStyle, VtBackend,
+};
 use anyhow::Result;
 
 #[cfg(feature = "backend-ghostty")]
@@ -150,6 +152,8 @@ impl GhosttyBackend {
             fg,
             bg,
             attrs,
+            underline_style: UnderlineStyle::None,
+            underline_color: None,
         }
     }
 
@@ -194,6 +198,8 @@ impl GhosttyBackend {
                     fg,
                     bg,
                     attrs,
+                    underline_style: UnderlineStyle::None,
+                    underline_color: None,
                 }
             })
             .collect()
@@ -325,6 +331,8 @@ impl VtBackend for GhosttyBackend {
             fg,
             bg,
             attrs,
+            underline_style: UnderlineStyle::None,
+            underline_color: None,
         }
     }
 
@@ -630,6 +638,8 @@ impl VtBackend for GhosttyBackend {
                         fg,
                         bg,
                         attrs,
+                        underline_style: UnderlineStyle::None,
+                        underline_color: None,
                     });
                 }
                 result

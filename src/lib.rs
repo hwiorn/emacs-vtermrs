@@ -1029,6 +1029,13 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                     crate::event::ColorTarget::Cursor => "cursor",
                     crate::event::ColorTarget::SelectionForeground => "selection-fg",
                     crate::event::ColorTarget::SelectionBackground => "selection-bg",
+                    crate::event::ColorTarget::Bold => "bold",
+                    crate::event::ColorTarget::Underline => "underline",
+                    crate::event::ColorTarget::Blink => "blink",
+                    crate::event::ColorTarget::ReverseVideo => "reverse-video",
+                    crate::event::ColorTarget::Italic => "italic",
+                    crate::event::ColorTarget::MouseForeground => "mouse-fg",
+                    crate::event::ColorTarget::MouseBackground => "mouse-bg",
                     crate::event::ColorTarget::Palette(n) => {
                         result_events.push(
                             env.call(
@@ -1071,6 +1078,13 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                     crate::event::ColorTarget::Cursor => "cursor",
                     crate::event::ColorTarget::SelectionForeground => "selection-fg",
                     crate::event::ColorTarget::SelectionBackground => "selection-bg",
+                    crate::event::ColorTarget::Bold => "bold",
+                    crate::event::ColorTarget::Underline => "underline",
+                    crate::event::ColorTarget::Blink => "blink",
+                    crate::event::ColorTarget::ReverseVideo => "reverse-video",
+                    crate::event::ColorTarget::Italic => "italic",
+                    crate::event::ColorTarget::MouseForeground => "mouse-fg",
+                    crate::event::ColorTarget::MouseBackground => "mouse-bg",
                     crate::event::ColorTarget::Palette(n) => {
                         result_events.push(env.call(
                             "list",
@@ -1166,6 +1180,108 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                         meta.exit_code.unwrap_or(0).into_lisp(env)?,
                     ],
                 )?);
+            }
+            TermEvent::EmacsShellCommand { command, args } => {
+                let args_vec: Vec<Value<'a>> = args
+                    .iter()
+                    .map(|a| a.clone().into_lisp(env))
+                    .collect::<Result<Vec<_>>>()?;
+                let args_list = env.call("list", &args_vec)?;
+                result_events.push(env.call(
+                    "list",
+                    [
+                        env.intern("emacs-shell-command")?,
+                        command.clone().into_lisp(env)?,
+                        args_list,
+                    ],
+                )?);
+            }
+            TermEvent::ColorStackPush(colors) => {
+                let mut color_list: Vec<Value<'a>> = Vec::new();
+                for (target, color) in colors {
+                    let target_sym = match target {
+                        crate::event::ColorTarget::Foreground => "foreground",
+                        crate::event::ColorTarget::Background => "background",
+                        crate::event::ColorTarget::Cursor => "cursor",
+                        crate::event::ColorTarget::SelectionForeground => "selection-fg",
+                        crate::event::ColorTarget::SelectionBackground => "selection-bg",
+                        _ => continue,
+                    };
+                    let color_str = color
+                        .as_ref()
+                        .map(|c| format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b))
+                        .unwrap_or_default();
+                    color_list.push(
+                        env.call("cons", [env.intern(target_sym)?, color_str.into_lisp(env)?])?,
+                    );
+                }
+                let colors_val = env.call("list", &color_list)?;
+                result_events
+                    .push(env.call("list", [env.intern("color-stack-push")?, colors_val])?);
+            }
+            TermEvent::ColorStackPop(count) => {
+                result_events.push(env.call(
+                    "list",
+                    [
+                        env.intern("color-stack-pop")?,
+                        (count.unwrap_or(1) as i64).into_lisp(env)?,
+                    ],
+                )?);
+            }
+            TermEvent::TermProp { name, value } => {
+                result_events.push(env.call(
+                    "list",
+                    [
+                        env.intern("termprop")?,
+                        name.clone().into_lisp(env)?,
+                        value.clone().into_lisp(env)?,
+                    ],
+                )?);
+            }
+            TermEvent::LocaleChanged(locale) => {
+                result_events.push(env.call(
+                    "list",
+                    [
+                        env.intern("locale-changed")?,
+                        locale.clone().into_lisp(env)?,
+                    ],
+                )?);
+            }
+            TermEvent::WindowsTerminalAction { action, args } => {
+                let args_vec: Vec<Value<'a>> = args
+                    .iter()
+                    .map(|a| a.clone().into_lisp(env))
+                    .collect::<Result<Vec<_>>>()?;
+                let args_list = env.call("list", &args_vec)?;
+                result_events.push(env.call(
+                    "list",
+                    [
+                        env.intern("windows-terminal-action")?,
+                        action.clone().into_lisp(env)?,
+                        args_list,
+                    ],
+                )?);
+            }
+            TermEvent::FontSizeChanged(size) => {
+                result_events.push(env.call(
+                    "list",
+                    [
+                        env.intern("font-size-changed")?,
+                        (*size as i64).into_lisp(env)?,
+                    ],
+                )?);
+            }
+            TermEvent::EmojiStyleChanged(style) => {
+                result_events.push(env.call(
+                    "list",
+                    [
+                        env.intern("emoji-style-changed")?,
+                        style.clone().into_lisp(env)?,
+                    ],
+                )?);
+            }
+            TermEvent::WindowSizeQuery => {
+                result_events.push(env.call("list", [env.intern("window-size-query")?])?);
             }
             _ => {}
         }

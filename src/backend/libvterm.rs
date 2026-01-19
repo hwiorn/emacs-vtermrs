@@ -1,4 +1,6 @@
-use super::{Cell, CellAttrs, Color, CursorPos, DamageRegion, Modifiers, TermKey, VtBackend};
+use super::{
+    Cell, CellAttrs, Color, CursorPos, DamageRegion, Modifiers, TermKey, UnderlineStyle, VtBackend,
+};
 use anyhow::Result;
 use parking_lot::RwLock;
 use std::os::raw::{c_int, c_void};
@@ -434,6 +436,8 @@ impl VtBackend for LibvtermBackend {
                 fg,
                 bg,
                 attrs,
+                underline_style: UnderlineStyle::None,
+                underline_color: None,
             }
         }
         #[cfg(not(feature = "backend-libvterm"))]
@@ -679,6 +683,8 @@ impl VtBackend for LibvtermBackend {
                                 fg,
                                 bg,
                                 attrs,
+                                underline_style: UnderlineStyle::None,
+                                underline_color: None,
                             }
                         })
                         .collect()
