@@ -15,8 +15,12 @@ mod osc_interceptor;
 #[path = "../src/event.rs"]
 mod event;
 
+#[path = "../src/renderer.rs"]
+mod renderer;
+
 use backend::VtBackend;
 use osc_interceptor::OscInterceptor;
+use renderer::BatchRenderer;
 
 const ROWS: u16 = 24;
 const COLS: u16 = 80;
@@ -773,6 +777,84 @@ fn bench_interceptor_color_queries() {
     );
 }
 
+fn bench_renderer_prerender_frame<B: VtBackend>(name: &str) {
+    let mut backend = B::new(ROWS, COLS).expect("Failed to create backend");
+    let renderer = BatchRenderer::new();
+
+    for _ in 0..ROWS {
+        backend
+            .process_input(b"\x1b[32mGreen\x1b[0m \x1b[1;31mBold Red\x1b[0m normal text here\r\n")
+            .unwrap();
+    }
+
+    let start = Instant::now();
+    for _ in 0..ITERATIONS {
+        let _ = renderer.prerender_frame(&backend);
+    }
+    let elapsed = start.elapsed();
+
+    println!(
+        "{}: prerender_frame (24x80) {} iterations in {:?} ({:.2} ops/sec)",
+        name,
+        ITERATIONS,
+        elapsed,
+        ITERATIONS as f64 / elapsed.as_secs_f64()
+    );
+}
+
+fn bench_renderer_prerender_frame_large<B: VtBackend>(name: &str) {
+    let large_rows: u16 = 100;
+    let large_cols: u16 = 200;
+    let mut backend = B::new(large_rows, large_cols).expect("Failed to create backend");
+    let renderer = BatchRenderer::new();
+
+    for _ in 0..large_rows {
+        backend
+            .process_input(b"\x1b[32mGreen\x1b[0m \x1b[1;31mBold Red\x1b[0m normal text here padding padding padding padding\r\n")
+            .unwrap();
+    }
+
+    let iterations = 100;
+    let start = Instant::now();
+    for _ in 0..iterations {
+        let _ = renderer.prerender_frame(&backend);
+    }
+    let elapsed = start.elapsed();
+
+    println!(
+        "{}: prerender_frame (100x200) {} iterations in {:?} ({:.2} ops/sec)",
+        name,
+        iterations,
+        elapsed,
+        iterations as f64 / elapsed.as_secs_f64()
+    );
+}
+
+fn bench_renderer_render_cells_to_hash<B: VtBackend>(name: &str) {
+    let mut backend = B::new(ROWS, COLS).expect("Failed to create backend");
+
+    backend
+        .process_input(b"\x1b[32mGreen\x1b[0m \x1b[1;31mBold Red\x1b[0m normal text here\r\n")
+        .unwrap();
+
+    let rows = backend.get_screen_rows_batch(0, 1);
+    let row_cells = &rows[0];
+
+    let start = Instant::now();
+    for _ in 0..ITERATIONS {
+        let _ = BatchRenderer::render_cells_to_hash_static(row_cells);
+    }
+    let elapsed = start.elapsed();
+
+    println!(
+        "{}: render_cells_to_hash {} iterations in {:?} ({:.2} ops/sec)",
+        name,
+        ITERATIONS,
+        elapsed,
+        ITERATIONS as f64 / elapsed.as_secs_f64()
+    );
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let run_keyboard_test = args.iter().any(|a| a == "--keyboard" || a == "-k");
@@ -892,6 +974,9 @@ fn main() {
         bench_korean_output::<LibvtermBackend>("libvterm");
         bench_korean_cell_extraction::<LibvtermBackend>("libvterm");
         bench_ls_style_output::<LibvtermBackend>("libvterm");
+        bench_renderer_prerender_frame::<LibvtermBackend>("libvterm");
+        bench_renderer_prerender_frame_large::<LibvtermBackend>("libvterm");
+        bench_renderer_render_cells_to_hash::<LibvtermBackend>("libvterm");
         println!();
     }
 
@@ -907,6 +992,9 @@ fn main() {
         bench_korean_output::<GhosttyBackend>("ghostty");
         bench_korean_cell_extraction::<GhosttyBackend>("ghostty");
         bench_ls_style_output::<GhosttyBackend>("ghostty");
+        bench_renderer_prerender_frame::<GhosttyBackend>("ghostty");
+        bench_renderer_prerender_frame_large::<GhosttyBackend>("ghostty");
+        bench_renderer_render_cells_to_hash::<GhosttyBackend>("ghostty");
         println!();
     }
 
@@ -922,6 +1010,9 @@ fn main() {
         bench_korean_output::<WeztermBackend>("wezterm");
         bench_korean_cell_extraction::<WeztermBackend>("wezterm");
         bench_ls_style_output::<WeztermBackend>("wezterm");
+        bench_renderer_prerender_frame::<WeztermBackend>("wezterm");
+        bench_renderer_prerender_frame_large::<WeztermBackend>("wezterm");
+        bench_renderer_render_cells_to_hash::<WeztermBackend>("wezterm");
         println!();
     }
 

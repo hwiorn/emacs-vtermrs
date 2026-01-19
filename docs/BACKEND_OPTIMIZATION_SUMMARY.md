@@ -178,19 +178,61 @@ The previous Emacs-level benchmarks showed ghostty with very low throughput (896
 This was caused by `take_scrollback_delta()` returning 0, which prevented ScrollbackPush events
 from being generated. This has been fixed in the Zig 0.15.2 update.
 
-## Future Optimizations
+## Implemented Optimizations (2026-01-20)
 
-1. **SIMD Color Conversion** (libvterm)
-   - Vectorize RGB color operations
-   - Process 4-8 cells simultaneously
+### Rayon Parallel Row Rendering
 
-2. **Parallel Row Rendering** (All backends)
-   - Use Rayon to render multiple rows in parallel
-   - Requires thread-safe snapshot mechanism
+**Status**: ✅ Implemented
 
-3. **Zero-Copy Cell Access** (wezterm)
-   - Investigate direct memory access to screen buffer
-   - Avoid intermediate Cell allocations
+Added parallel processing to `prerender_frame()` and `prerender_diff()` using Rayon:
+
+```rust
+// prerender_frame: parallel hash computation
+let row_hashes: Vec<RowHash> = all_rows
+    .par_iter()
+    .map(|row_cells| Self::render_cells_to_hash_static(row_cells))
+    .collect();
+```
+
+**Benchmark Results** (prerender_frame):
+
+| Terminal Size | libvterm | ghostty | wezterm |
+|---------------|----------|---------|---------|
+| 24x80 | 7,085 ops/sec | 6,318 ops/sec | 3,937 ops/sec |
+| 100x200 | 1,710 ops/sec | 1,426 ops/sec | 397 ops/sec |
+
+**Note**: For small terminals (24x80), parallel overhead may offset gains. Benefits increase with larger terminal sizes.
+
+## Analyzed but Not Implemented
+
+### SIMD Color Conversion (libvterm)
+
+**Status**: ❌ Not beneficial
+
+Analysis: libvterm already uses a 256-entry palette cache (`[(u8, u8, u8); 256]`) initialized at startup. Color lookups are simple array indexing with no FFI calls during rendering. SIMD would not provide meaningful improvement for simple lookup operations.
+
+### Zero-Copy Cell Access (wezterm)
+
+**Status**: ❌ Not feasible
+
+Analysis: wezterm's `CellRef` returns references to internal data, but conversion to our unified `Cell` structure requires copying due to different memory layouts. True zero-copy would require:
+- Matching memory layouts between wezterm and vtermrs Cell structures
+- Direct access to wezterm's internal screen buffer (API stability concerns)
+- Significant refactoring of the renderer to work with borrowed data
+
+## Potential Future Optimizations
+
+1. **Adaptive Parallelism**
+   - Disable Rayon for small terminals (< 50 rows)
+   - Use sequential processing when parallel overhead exceeds benefit
+
+2. **SIMD String Building**
+   - Vectorize NFC normalization for Korean text
+   - Batch character width calculations
+
+3. **Memory Pool for Cell Vectors**
+   - Reuse allocated vectors across frames
+   - Reduce allocation overhead in hot paths
 
 ## Technical Details
 

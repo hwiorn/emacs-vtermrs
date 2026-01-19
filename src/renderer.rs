@@ -4,6 +4,7 @@ use crate::backend::{Cell, CellAttrs, Color, CursorPos, DamageRegion, VtBackend}
 use crate::scrollback::RingScrollback;
 use anyhow::Result;
 use emacs::{Env, IntoLisp, Value};
+use rayon::prelude::*;
 use similar::{ChangeTag, TextDiff};
 
 use unicode_normalization::UnicodeNormalization;
@@ -1298,6 +1299,10 @@ impl BatchRenderer {
     }
 
     pub fn render_cells_to_hash(&self, cells: &[Cell]) -> RowHash {
+        Self::render_cells_to_hash_static(cells)
+    }
+
+    pub fn render_cells_to_hash_static(cells: &[Cell]) -> RowHash {
         let mut content = String::with_capacity(cells.len());
         let mut spans: Vec<(usize, usize, String)> = Vec::new();
 
@@ -1311,8 +1316,6 @@ impl BatchRenderer {
         while col < cells.len() {
             let cell = &cells[col];
 
-            // If the cell contains Hangul Jamo, force step to 1 to collect all jamos.
-            // Otherwise, use the cell's width (skipping continuation cells).
             let is_jamo = cell.char_count > 0 && is_hangul_jamo(cell.chars[0]);
 
             if !is_jamo && cell.width == 0 {
@@ -1357,7 +1360,6 @@ impl BatchRenderer {
             spans.push((span_start, content.len(), face_str));
         }
 
-        // Final NFC normalization to handle any remaining NFD characters from backends
         let normalized_content: String = content.nfc().collect();
         let content_trimmed = normalized_content.trim_end().to_string();
         let hash = Self::simple_hash(&content_trimmed);
@@ -1443,15 +1445,20 @@ impl BatchRenderer {
         let cols = backend.get_cols();
         let cursor = backend.get_cursor();
 
-        let mut text = String::with_capacity((rows as usize) * (cols as usize + 1));
-        let mut spans: Vec<(usize, usize, String)> = Vec::new();
-
         let all_rows = backend.get_screen_rows_batch(0, rows);
 
-        let mut pos = 0usize;
-        for (row_idx, row_cells) in all_rows.iter().enumerate() {
-            let row_hash = self.render_cells_to_hash(row_cells);
+        // Parallel: compute row hashes for all rows concurrently
+        let row_hashes: Vec<RowHash> = all_rows
+            .par_iter()
+            .map(|row_cells| Self::render_cells_to_hash_static(row_cells))
+            .collect();
 
+        // Sequential: merge results (must maintain order)
+        let mut text = String::with_capacity((rows as usize) * (cols as usize + 1));
+        let mut spans: Vec<(usize, usize, String)> = Vec::new();
+        let mut pos = 0usize;
+
+        for (row_idx, row_hash) in row_hashes.iter().enumerate() {
             for (start, end, face_str) in &row_hash.spans {
                 spans.push((pos + start, pos + end, face_str.clone()));
             }
@@ -1507,12 +1514,21 @@ impl BatchRenderer {
         }
 
         let batch_rows = backend.get_screen_rows_batch(start_row as u16, end_row as u16);
+
+        // Parallel: compute hashes for all damaged rows
+        let new_hashes: Vec<(i32, RowHash)> = batch_rows
+            .par_iter()
+            .enumerate()
+            .map(|(idx, row_cells)| {
+                let row = start_row + idx as i32;
+                let hash = Self::render_cells_to_hash_static(row_cells);
+                (row, hash)
+            })
+            .collect();
+
+        // Sequential: filter changed rows and update cache
         let mut changed_rows = Vec::new();
-
-        for (idx, row_cells) in batch_rows.iter().enumerate() {
-            let row = start_row + idx as i32;
-            let new_hash = self.render_cells_to_hash(row_cells);
-
+        for (row, new_hash) in new_hashes {
             let needs_update = match &self.prev_rows[row as usize] {
                 Some(prev) => prev.hash != new_hash.hash || prev.content != new_hash.content,
                 None => true,
