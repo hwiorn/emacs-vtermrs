@@ -26,3 +26,4 @@ zig-out/
 
 # Local vendor builds (not used - libvterm from Homebrew)
 vendor/libvterm/
+vendor/wezterm/

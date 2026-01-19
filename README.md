@@ -106,7 +106,7 @@ See [docs/SCROLLBACK_FIX.md](docs/SCROLLBACK_FIX.md) for details on the scrollba
 
 - Emacs 28+ (for `open_channel` support)
 - Rust 1.70+
-- For ghostty backend: Zig 0.14.1
+- For ghostty backend: Zig 0.15.2
 
 ### Building
 

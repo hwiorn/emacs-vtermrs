@@ -67,7 +67,7 @@ emacs-vtermrs/
 |---------|--------|-------------|-------|
 | **libvterm** | ✅ Production | Baseline | C FFI, full VT100 support |
 | **wezterm** | ✅ Production | 4.2x process_input | Pure Rust, tattoy-wezterm-term |
-| **ghostty** | ✅ Production | 4.3x large_output | Zig-based, requires Zig 0.14.1 |
+| **ghostty** | ✅ Production | 4.3x large_output | Zig-based, requires Zig 0.15.2 |
 | **alacritty** | 🚧 Stub | - | API compatibility issues |
 
 ### Terminal Protocols (OSC Interceptor)

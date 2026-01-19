@@ -28,8 +28,8 @@ pub struct ghostty_vt_cell_data_t {
     pub reserved: u8,
 }
 
-pub const PINNED_GHOSTTY_TAG: &str = "v1.2.3";
-pub const PINNED_ZIG_VERSION: &str = "0.14.1";
+pub const PINNED_GHOSTTY_TAG: &str = "main (250877eff)";
+pub const PINNED_ZIG_VERSION: &str = "0.15.2";
 
 unsafe extern "C" {
     pub fn ghostty_vt_terminal_new(cols: u16, rows: u16) -> *mut core::ffi::c_void;
