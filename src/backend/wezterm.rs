@@ -474,35 +474,45 @@ impl VtBackend for WeztermBackend {
             .map(|row| {
                 let phys_row = screen.scrollback_or_visible_row(row as i32);
                 let line = screen.line_mut(phys_row);
-                let line_ref: &wezterm_term::Line = &*line;
+
+                // Use cells_mut() for O(1) slice access (VecStorage is already Vec<Cell>)
+                // This avoids the O(n) visible_cells().find() pattern
+                let wez_cells = line.cells_mut();
+                let cell_count = wez_cells.len().min(cols);
 
                 let mut result = vec![Cell::new(' '); cols];
 
-                for cell_ref in line_ref.visible_cells() {
-                    let col = cell_ref.cell_index();
-                    if col >= cols {
-                        break;
+                let mut col = 0;
+                while col < cell_count {
+                    let wez_cell = &wez_cells[col];
+                    let width = wez_cell.width();
+
+                    // Skip placeholder cells (width 0) that follow wide characters
+                    if width == 0 {
+                        col += 1;
+                        continue;
                     }
 
                     let mut chars = ['\0'; 6];
                     let mut char_count = 0;
-                    for ch in cell_ref.str().chars().take(6) {
+                    for ch in wez_cell.str().chars().take(6) {
                         chars[char_count] = ch;
                         char_count += 1;
                     }
-                    let attrs = cell_ref.attrs();
-                    let width = cell_ref.width() as u8;
+                    let attrs = wez_cell.attrs();
 
                     result[col] = Cell {
                         chars,
                         char_count: char_count as u8,
-                        width,
+                        width: width as u8,
                         fg: Self::convert_color(attrs.foreground()),
                         bg: Self::convert_color(attrs.background()),
                         attrs: Self::convert_attrs(attrs),
                         underline_style: Self::convert_underline_style(attrs.underline()),
                         underline_color: None,
                     };
+
+                    col += 1;
                 }
                 result
             })
