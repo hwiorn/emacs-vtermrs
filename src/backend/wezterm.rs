@@ -138,6 +138,19 @@ impl WeztermBackend {
         }
         cell_attrs
     }
+
+    #[cfg(feature = "backend-wezterm")]
+    fn convert_underline_style(underline: wezterm_term::Underline) -> UnderlineStyle {
+        use wezterm_term::Underline;
+        match underline {
+            Underline::None => UnderlineStyle::None,
+            Underline::Single => UnderlineStyle::Single,
+            Underline::Double => UnderlineStyle::Double,
+            Underline::Curly => UnderlineStyle::Curly,
+            Underline::Dotted => UnderlineStyle::Dotted,
+            Underline::Dashed => UnderlineStyle::Dashed,
+        }
+    }
 }
 
 #[cfg(feature = "backend-wezterm")]
@@ -228,7 +241,7 @@ impl VtBackend for WeztermBackend {
                             fg: Self::convert_color(attrs.foreground()),
                             bg: Self::convert_color(attrs.background()),
                             attrs: Self::convert_attrs(attrs),
-                            underline_style: UnderlineStyle::None,
+                            underline_style: Self::convert_underline_style(attrs.underline()),
                             underline_color: None,
                         });
                         col += width as usize;
@@ -486,7 +499,7 @@ impl VtBackend for WeztermBackend {
                                 fg: Self::convert_color(attrs.foreground()),
                                 bg: Self::convert_color(attrs.background()),
                                 attrs: Self::convert_attrs(attrs),
-                                underline_style: UnderlineStyle::None,
+                                underline_style: Self::convert_underline_style(attrs.underline()),
                                 underline_color: None,
                             });
                         }

@@ -310,3 +310,60 @@ pub enum TermKey {
     KeypadComma,
     KeypadEnter,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_underline_style_from_sgr_param() {
+        assert_eq!(UnderlineStyle::from_sgr_param(0), UnderlineStyle::None);
+        assert_eq!(UnderlineStyle::from_sgr_param(1), UnderlineStyle::Single);
+        assert_eq!(UnderlineStyle::from_sgr_param(2), UnderlineStyle::Double);
+        assert_eq!(UnderlineStyle::from_sgr_param(3), UnderlineStyle::Curly);
+        assert_eq!(UnderlineStyle::from_sgr_param(4), UnderlineStyle::Dotted);
+        assert_eq!(UnderlineStyle::from_sgr_param(5), UnderlineStyle::Dashed);
+        assert_eq!(UnderlineStyle::from_sgr_param(99), UnderlineStyle::Single);
+    }
+
+    #[test]
+    fn test_underline_style_to_sgr_param() {
+        assert_eq!(UnderlineStyle::None.to_sgr_param(), 0);
+        assert_eq!(UnderlineStyle::Single.to_sgr_param(), 1);
+        assert_eq!(UnderlineStyle::Double.to_sgr_param(), 2);
+        assert_eq!(UnderlineStyle::Curly.to_sgr_param(), 3);
+        assert_eq!(UnderlineStyle::Dotted.to_sgr_param(), 4);
+        assert_eq!(UnderlineStyle::Dashed.to_sgr_param(), 5);
+    }
+
+    #[test]
+    fn test_underline_style_is_underlined() {
+        assert!(!UnderlineStyle::None.is_underlined());
+        assert!(UnderlineStyle::Single.is_underlined());
+        assert!(UnderlineStyle::Double.is_underlined());
+        assert!(UnderlineStyle::Curly.is_underlined());
+        assert!(UnderlineStyle::Dotted.is_underlined());
+        assert!(UnderlineStyle::Dashed.is_underlined());
+    }
+
+    #[test]
+    fn test_underline_style_roundtrip() {
+        for i in 0..=5 {
+            let style = UnderlineStyle::from_sgr_param(i);
+            assert_eq!(style.to_sgr_param(), i);
+        }
+    }
+
+    #[test]
+    fn test_cell_new_has_default_underline() {
+        let cell = Cell::new('A');
+        assert_eq!(cell.underline_style, UnderlineStyle::None);
+        assert_eq!(cell.underline_color, None);
+    }
+
+    #[test]
+    fn test_underline_style_default() {
+        let style: UnderlineStyle = Default::default();
+        assert_eq!(style, UnderlineStyle::None);
+    }
+}

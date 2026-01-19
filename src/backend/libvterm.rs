@@ -428,6 +428,7 @@ impl VtBackend for LibvtermBackend {
             let fg = self.convert_color_with_palette(&cell.fg);
             let bg = self.convert_color_with_palette(&cell.bg);
             let attrs = convert_vterm_attrs(&cell.attrs);
+            let underline_style = convert_vterm_underline_style(cell.attrs.underline());
 
             Cell {
                 chars,
@@ -436,7 +437,7 @@ impl VtBackend for LibvtermBackend {
                 fg,
                 bg,
                 attrs,
-                underline_style: UnderlineStyle::None,
+                underline_style,
                 underline_color: None,
             }
         }
@@ -675,6 +676,8 @@ impl VtBackend for LibvtermBackend {
                             let fg = self.convert_color_with_palette(&cell.fg);
                             let bg = self.convert_color_with_palette(&cell.bg);
                             let attrs = convert_vterm_attrs(&cell.attrs);
+                            let underline_style =
+                                convert_vterm_underline_style(cell.attrs.underline());
 
                             Cell {
                                 chars,
@@ -683,7 +686,7 @@ impl VtBackend for LibvtermBackend {
                                 fg,
                                 bg,
                                 attrs,
-                                underline_style: UnderlineStyle::None,
+                                underline_style,
                                 underline_color: None,
                             }
                         })
@@ -751,6 +754,17 @@ fn convert_attrs(a: &vterm::VTermScreenCellAttrs) -> CellAttrs {
         attrs |= CellAttrs::STRIKE;
     }
     attrs
+}
+
+#[cfg(feature = "backend-libvterm")]
+fn convert_vterm_underline_style(underline: u8) -> UnderlineStyle {
+    match underline {
+        0 => UnderlineStyle::None,
+        1 => UnderlineStyle::Single,
+        2 => UnderlineStyle::Double,
+        3 => UnderlineStyle::Curly,
+        _ => UnderlineStyle::Single,
+    }
 }
 
 #[cfg(feature = "backend-libvterm")]

@@ -94,6 +94,18 @@ pub enum TermEvent {
     FontSizeChanged(i32),
     EmojiStyleChanged(String),
     WindowSizeQuery,
+    // Kitty underline styles (CSI 4:Xm)
+    UnderlineStyleChanged(crate::backend::UnderlineStyle),
+    // Underline color (CSI 58:2:r:g:bm or CSI 58:5:indexm)
+    UnderlineColorChanged(Option<ColorSpec>),
+    // CSI 22 J - Move screen content to scrollback
+    MoveScreenToScrollback,
+    // CSI n + T - Unscroll (restore lines from scrollback)
+    Unscroll(u16),
+    // Pointer shape (OSC 22 with pointer: prefix)
+    PointerShapeChanged(String),
+    PointerShapePush(String),
+    PointerShapePop,
 }
 
 pub struct EventChannel {

@@ -767,7 +767,30 @@ impl OscInterceptor {
                 self.handle_kitty_keyboard_pop();
                 true
             }
+            // CSI 22 J - Move screen to scrollback (kitty extension)
+            (b'J', false, false, false) if self.csi_params.first() == Some(&22) => {
+                self.handle_move_screen_to_scrollback();
+                true
+            }
+            // CSI n + T - Unscroll (restore lines from scrollback)
+            (b'T', false, false, false) if self.csi_intermediate.first() == Some(&b'+') => {
+                self.handle_unscroll();
+                true
+            }
             _ => false,
+        }
+    }
+
+    fn handle_move_screen_to_scrollback(&mut self) {
+        if let Some(ref sender) = self.event_sender {
+            sender.send(TermEvent::MoveScreenToScrollback);
+        }
+    }
+
+    fn handle_unscroll(&mut self) {
+        let lines = self.csi_params.first().copied().unwrap_or(1) as u16;
+        if let Some(ref sender) = self.event_sender {
+            sender.send(TermEvent::Unscroll(lines));
         }
     }
 
@@ -4231,5 +4254,98 @@ mod tests {
         assert!(output.is_empty());
         let event = rx.try_recv().unwrap();
         assert!(matches!(event, TermEvent::WindowSizeQuery));
+    }
+
+    #[test]
+    fn test_csi_22_j_move_screen_to_scrollback() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b[22J";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        assert!(matches!(event, TermEvent::MoveScreenToScrollback));
+    }
+
+    #[test]
+    fn test_csi_unscroll_default() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b[+T";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::Unscroll(lines) => {
+                assert_eq!(lines, 1);
+            }
+            _ => panic!("Expected Unscroll event"),
+        }
+    }
+
+    #[test]
+    fn test_csi_unscroll_with_count() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b[5+T";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::Unscroll(lines) => {
+                assert_eq!(lines, 5);
+            }
+            _ => panic!("Expected Unscroll event"),
+        }
+    }
+
+    #[test]
+    fn test_osc_51_emacs_shell_command_no_args() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]51;e;save-buffer\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::EmacsShellCommand { command, args } => {
+                assert_eq!(command, "save-buffer");
+                assert!(args.is_empty());
+            }
+            _ => panic!("Expected EmacsShellCommand event"),
+        }
+    }
+
+    #[test]
+    fn test_osc_701_locale_changed() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]701;en_US.UTF-8\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::LocaleChanged(locale) => {
+                assert_eq!(locale, "en_US.UTF-8");
+            }
+            _ => panic!("Expected LocaleChanged event"),
+        }
+    }
+
+    #[test]
+    fn test_osc_666_term_prop() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]666;mykey=myvalue\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::TermProp { name, value } => {
+                assert_eq!(name, "mykey");
+                assert_eq!(value, "myvalue");
+            }
+            _ => panic!("Expected TermProp event"),
+        }
     }
 }
