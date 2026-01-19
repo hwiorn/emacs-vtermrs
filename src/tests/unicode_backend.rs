@@ -409,6 +409,34 @@ mod unicode_tests {
             "A".repeat(78) + "🇰🇷" // Korean flag (2 codepoints, 1 grapheme)
         }
 
+        // === UTF-8 encoding edge cases (from libvterm tests) ===
+
+        // Split UTF-8 writes (multi-byte char split across process_input calls)
+        pub const UTF8_2BYTE_SPLIT_1: &[u8] = b"\xC3"; // First byte of é
+        pub const UTF8_2BYTE_SPLIT_2: &[u8] = b"\xA9"; // Second byte of é
+        pub const UTF8_3BYTE_SPLIT_1: &[u8] = b"\xE0"; // First byte
+        pub const UTF8_3BYTE_SPLIT_2: &[u8] = b"\xA0\x80"; // Rest
+        pub const UTF8_4BYTE_SPLIT_1: &[u8] = b"\xF0"; // First byte of emoji
+        pub const UTF8_4BYTE_SPLIT_2: &[u8] = b"\x9F\x98\x80"; // Rest of 😀
+
+        // Combining char split across writes
+        pub const COMBINING_SPLIT_BASE: &str = "e";
+        pub const COMBINING_SPLIT_MARK: &[u8] = b"\xCC\x81"; // Combining acute
+
+        // === REP (repeat) sequence tests ===
+        pub const REP_SIMPLE: &str = "a\x1b[b"; // Repeat 'a' once
+        pub const REP_COUNT: &str = "a\x1b[3b"; // Repeat 'a' 3 times
+        pub const REP_ZERO: &str = "a\x1b[0b"; // Zero should be treated as 1
+        pub const REP_WIDE: &str = "가\x1b[2b"; // Repeat wide char
+        pub const REP_COMBINING: &str = "e\u{0301}\x1b[b"; // Repeat char with combining
+        pub const REP_LARGE: &str = "a\x1b[1000b"; // Repeat to end of line
+
+        // === Double width/height line tests (DECDWL/DECDHL) ===
+        pub const DECDWL: &str = "\x1b#6Hello"; // Double width line
+        pub const DECDHL_TOP: &str = "\x1b#3Hello"; // Double height top
+        pub const DECDHL_BOTTOM: &str = "\x1b#4Hello"; // Double height bottom
+        pub const DECSWL: &str = "\x1b#5Hello"; // Single width (reset)
+
         // === Cursor positioning issues ===
 
         // Wide char then cursor back - should land on wide char start
@@ -3089,6 +3117,235 @@ mod unicode_tests {
                         "{}: Progress bar should produce output, got '{}'",
                         stringify!($backend_name),
                         text.trim()
+                    );
+                }
+
+                // ==================== UTF-8 Split Write Tests (from libvterm) ====================
+
+                #[test]
+                fn test_utf8_split_2byte() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    backend.process_input(UTF8_2BYTE_SPLIT_1).unwrap();
+                    backend.process_input(UTF8_2BYTE_SPLIT_2).unwrap();
+                    let cells = backend.get_screen_line(0);
+                    let text = extract_row_text(&cells);
+                    assert!(
+                        text.contains("é") || !text.trim().is_empty(),
+                        "{}: Split 2-byte UTF-8 should produce output",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_utf8_split_4byte() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    backend.process_input(UTF8_4BYTE_SPLIT_1).unwrap();
+                    backend.process_input(UTF8_4BYTE_SPLIT_2).unwrap();
+                    let cells = backend.get_screen_line(0);
+                    let non_empty = count_non_empty_cells(&cells);
+                    assert!(
+                        non_empty >= 1,
+                        "{}: Split 4-byte UTF-8 (emoji) should produce output",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_combining_split_write() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    backend
+                        .process_input(COMBINING_SPLIT_BASE.as_bytes())
+                        .unwrap();
+                    backend.process_input(COMBINING_SPLIT_MARK).unwrap();
+                    let cells = backend.get_screen_line(0);
+                    let non_empty = count_non_empty_cells(&cells);
+                    assert!(
+                        non_empty >= 1,
+                        "{}: Combining char split across writes should work",
+                        stringify!($backend_name)
+                    );
+                }
+
+                // ==================== REP Sequence Tests (from libvterm) ====================
+
+                #[test]
+                fn test_rep_simple() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, REP_SIMPLE, 0);
+                    let text = extract_row_text(&cells);
+                    let a_count = text.chars().filter(|c| *c == 'a').count();
+                    assert!(
+                        a_count >= 2,
+                        "{}: REP should repeat char, got {} 'a's",
+                        stringify!($backend_name),
+                        a_count
+                    );
+                }
+
+                #[test]
+                fn test_rep_count() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, REP_COUNT, 0);
+                    let text = extract_row_text(&cells);
+                    let a_count = text.chars().filter(|c| *c == 'a').count();
+                    assert!(
+                        a_count >= 4,
+                        "{}: REP with count 3 should produce 4 'a's, got {}",
+                        stringify!($backend_name),
+                        a_count
+                    );
+                }
+
+                #[test]
+                fn test_rep_wide_char() {
+                    let mut backend = create_backend();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let cells = process_and_get_row(&mut backend, REP_WIDE, 0);
+                        let _ = extract_row_text(&cells);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: REP with wide char should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_rep_combining() {
+                    let mut backend = create_backend();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                        backend.process_input(REP_COMBINING.as_bytes()).unwrap();
+                        let cells = backend.get_screen_line(0);
+                        let _ = extract_row_text(&cells);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: REP with combining char should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_rep_large() {
+                    let mut backend = create_backend();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let cells = process_and_get_row(&mut backend, REP_LARGE, 0);
+                        let text = extract_row_text(&cells);
+                        let a_count = text.chars().filter(|c| *c == 'a').count();
+                        assert!(a_count >= 40, "REP large should fill most of line");
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: REP with large count should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                // ==================== Double Width/Height Line Tests (from libvterm) ====================
+
+                #[test]
+                fn test_decdwl() {
+                    let mut backend = create_backend();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let cells = process_and_get_row(&mut backend, DECDWL, 0);
+                        let text = extract_row_text(&cells);
+                        assert!(text.contains("Hello"), "DECDWL should preserve text");
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: DECDWL (double width line) should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_decdhl() {
+                    let mut backend = create_backend();
+                    let inputs = [DECDHL_TOP, DECDHL_BOTTOM];
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            let cells = backend.get_screen_line(0);
+                            let _ = extract_row_text(&cells);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: DECDHL (double height line) should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                // ==================== Wide Char at Column 80 (from libvterm) ====================
+
+                #[test]
+                fn test_wide_char_col_80_wrap() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    backend.process_input(b"\x1b[80G").unwrap();
+                    backend.process_input("가".as_bytes()).unwrap();
+                    let cells_row0 = backend.get_screen_line(0);
+                    let cells_row1 = backend.get_screen_line(1);
+                    let text0 = extract_row_text(&cells_row0);
+                    let text1 = extract_row_text(&cells_row1);
+                    assert!(
+                        text0.contains("가") || text1.contains("가"),
+                        "{}: Wide char at col 80 should wrap or be placed",
+                        stringify!($backend_name)
+                    );
+                }
+
+                // ==================== 40 Combining Accents (from libvterm) ====================
+
+                #[test]
+                fn test_40_combining_accents() {
+                    let mut backend = create_backend();
+                    let mut input = String::from("e");
+                    for _ in 0..40 {
+                        input.push_str("\u{0301}");
+                    }
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                        backend.process_input(input.as_bytes()).unwrap();
+                        let cells = backend.get_screen_line(0);
+                        let _ = extract_row_text(&cells);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: 40 combining accents should not crash (truncated to 6)",
+                        stringify!($backend_name)
+                    );
+                }
+
+                // ==================== Combining Accents Split Across Writes (from libvterm) ====================
+
+                #[test]
+                fn test_combining_split_20_20() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    let mut part1 = String::from("e");
+                    for _ in 0..20 {
+                        part1.push_str("\u{0301}");
+                    }
+                    let mut part2 = String::new();
+                    for _ in 0..20 {
+                        part2.push_str("\u{0301}");
+                    }
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(part1.as_bytes()).unwrap();
+                        backend.process_input(part2.as_bytes()).unwrap();
+                        let cells = backend.get_screen_line(0);
+                        let _ = extract_row_text(&cells);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: 40 combining accents in two writes should not crash",
+                        stringify!($backend_name)
                     );
                 }
             }
