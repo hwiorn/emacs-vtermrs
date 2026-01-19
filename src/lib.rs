@@ -295,10 +295,9 @@ fn get_vtermrs_default_colors(env: &Env) -> ((u8, u8, u8), (u8, u8, u8)) {
 
     let parse_color = |color_str: &str| -> Option<(u8, u8, u8)> {
         if color_str.starts_with('#') && color_str.len() == 7 {
-            let r = u8::from_str_radix(&color_str[1..3], 16).ok()?;
-            let g = u8::from_str_radix(&color_str[3..5], 16).ok()?;
-            let b = u8::from_str_radix(&color_str[5..7], 16).ok()?;
-            Some((r, g, b))
+            let mut rgb = [0u8; 3];
+            faster_hex::hex_decode(color_str[1..7].as_bytes(), &mut rgb).ok()?;
+            Some((rgb[0], rgb[1], rgb[2]))
         } else {
             None
         }
@@ -948,18 +947,12 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                         ("file".to_string(), path.to_string_lossy().to_string())
                     }
                     Some(ImageSource::Inline(data)) => {
-                        use base64::Engine;
-                        (
-                            "inline".to_string(),
-                            base64::engine::general_purpose::STANDARD.encode(data),
-                        )
+                        use base64_simd::STANDARD as BASE64;
+                        ("inline".to_string(), BASE64.encode_to_string(data))
                     }
                     None => {
-                        use base64::Engine;
-                        (
-                            "inline".to_string(),
-                            base64::engine::general_purpose::STANDARD.encode(&img.data),
-                        )
+                        use base64_simd::STANDARD as BASE64;
+                        ("inline".to_string(), BASE64.encode_to_string(&img.data))
                     }
                     Some(ImageSource::SharedMemory { name, .. }) => {
                         ("shm".to_string(), name.clone())
@@ -987,8 +980,8 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                 )?);
             }
             TermEvent::FileTransfer(file) => {
-                use base64::Engine;
-                let data_b64 = base64::engine::general_purpose::STANDARD.encode(&file.data);
+                use base64_simd::STANDARD as BASE64;
+                let data_b64 = BASE64.encode_to_string(&file.data);
                 result_events.push(env.call(
                     "list",
                     [
@@ -1005,8 +998,8 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                 )?);
             }
             TermEvent::AudioData(audio) => {
-                use base64::Engine;
-                let data_b64 = base64::engine::general_purpose::STANDARD.encode(&audio.data);
+                use base64_simd::STANDARD as BASE64;
+                let data_b64 = BASE64.encode_to_string(&audio.data);
                 result_events.push(env.call(
                     "list",
                     [
@@ -1030,18 +1023,12 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                         ("file".to_string(), path.to_string_lossy().to_string())
                     }
                     Some(ImageSource::Inline(data)) => {
-                        use base64::Engine;
-                        (
-                            "inline".to_string(),
-                            base64::engine::general_purpose::STANDARD.encode(data),
-                        )
+                        use base64_simd::STANDARD as BASE64;
+                        ("inline".to_string(), BASE64.encode_to_string(data))
                     }
                     None => {
-                        use base64::Engine;
-                        (
-                            "inline".to_string(),
-                            base64::engine::general_purpose::STANDARD.encode(&img.data),
-                        )
+                        use base64_simd::STANDARD as BASE64;
+                        ("inline".to_string(), BASE64.encode_to_string(&img.data))
                     }
                     Some(ImageSource::SharedMemory { name, .. }) => {
                         ("shm".to_string(), name.clone())

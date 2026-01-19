@@ -37,7 +37,7 @@ impl Default for ImageLimits {
             max_image_size: 50 * 1024 * 1024,       // 50MB
             total_storage_limit: 256 * 1024 * 1024, // 256MB
             max_pixels: 64 * 1024 * 1024,           // 64M pixels
-            inline_threshold: 1024 * 1024,          // 1MB
+            inline_threshold: 64 * 1024,            // 64KB - SIMD base64 decode in Rust
             temp_dir: None,
         }
     }
@@ -438,7 +438,7 @@ mod tests {
     fn test_image_limits_default() {
         let limits = ImageLimits::default();
         assert_eq!(limits.max_image_size, 50 * 1024 * 1024);
-        assert_eq!(limits.inline_threshold, 1024 * 1024);
+        assert_eq!(limits.inline_threshold, 64 * 1024);
     }
 
     #[test]

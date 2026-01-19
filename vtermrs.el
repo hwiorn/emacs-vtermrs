@@ -716,10 +716,23 @@ These keys will not be sent to the terminal."
   "Clean up vtermrs resources."
   (vtermrs--cancel-render-timer)
   (vtermrs--teardown-virtual-scrollback)
+  (vtermrs--cleanup-temp-images)
   (when (and vtermrs--pipe-process (process-live-p vtermrs--pipe-process))
     (delete-process vtermrs--pipe-process))
   (when (and vtermrs--process (process-live-p vtermrs--process))
     (delete-process vtermrs--process)))
+
+(defun vtermrs--cleanup-temp-images ()
+  "Clean up temporary image files stored in vtermrs--kitty-images."
+  (when (hash-table-p vtermrs--kitty-images)
+    (maphash
+     (lambda (_id stored)
+       (when (and (stringp stored)
+                  (file-exists-p stored)
+                  (string-prefix-p (temporary-file-directory) stored))
+         (ignore-errors (delete-file stored))))
+     vtermrs--kitty-images)
+    (clrhash vtermrs--kitty-images)))
 
 (defun vtermrs--sentinel (process event)
   "Sentinel for vtermrs shell process."

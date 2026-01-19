@@ -498,6 +498,281 @@ fn bench_interceptor_hyperlinks() {
     );
 }
 
+fn bench_interceptor_iterm2_small_image() {
+    use base64_simd::STANDARD as BASE64;
+    let mut interceptor = OscInterceptor::new();
+
+    // Small inline image (1KB PNG-like data)
+    let fake_png = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]; // PNG header
+    let mut image_data = fake_png.clone();
+    image_data.extend(vec![0u8; 1024 - 8]); // Pad to 1KB
+
+    let name_b64 = BASE64.encode_to_string(b"test.png");
+    let data_b64 = BASE64.encode_to_string(&image_data);
+    let osc_1337 = format!(
+        "\x1b]1337;File=name={};inline=1;width=100px;height=50:{}\x07",
+        name_b64, data_b64
+    );
+
+    let start = Instant::now();
+    for _ in 0..ITERATIONS {
+        let _ = interceptor.process(osc_1337.as_bytes());
+    }
+    let elapsed = start.elapsed();
+
+    println!(
+        "interceptor: iterm2_small_image (1KB) {} iterations in {:?} ({:.2} ops/sec)",
+        ITERATIONS,
+        elapsed,
+        ITERATIONS as f64 / elapsed.as_secs_f64()
+    );
+}
+
+fn bench_interceptor_iterm2_medium_image() {
+    use base64_simd::STANDARD as BASE64;
+    let mut interceptor = OscInterceptor::new();
+
+    // Medium inline image (64KB - at threshold)
+    let image_data = vec![0u8; 64 * 1024];
+    let name_b64 = BASE64.encode_to_string(b"medium.png");
+    let data_b64 = BASE64.encode_to_string(&image_data);
+    let osc_1337 = format!("\x1b]1337;File=name={};inline=1:{}\x07", name_b64, data_b64);
+
+    let start = Instant::now();
+    for _ in 0..100 {
+        let _ = interceptor.process(osc_1337.as_bytes());
+    }
+    let elapsed = start.elapsed();
+    let total_bytes = osc_1337.len() * 100;
+
+    println!(
+        "interceptor: iterm2_medium_image (64KB) {} bytes in {:?} ({:.2} MB/sec)",
+        total_bytes,
+        elapsed,
+        (total_bytes as f64 / 1_000_000.0) / elapsed.as_secs_f64()
+    );
+}
+
+fn bench_interceptor_iterm2_large_image() {
+    use base64_simd::STANDARD as BASE64;
+    let mut interceptor = OscInterceptor::new();
+
+    // Large inline image (1MB - above threshold, triggers temp file)
+    let image_data = vec![0u8; 1024 * 1024];
+    let name_b64 = BASE64.encode_to_string(b"large.png");
+    let data_b64 = BASE64.encode_to_string(&image_data);
+    let osc_1337 = format!("\x1b]1337;File=name={};inline=1:{}\x07", name_b64, data_b64);
+
+    let start = Instant::now();
+    for _ in 0..10 {
+        let _ = interceptor.process(osc_1337.as_bytes());
+    }
+    let elapsed = start.elapsed();
+    let total_bytes = osc_1337.len() * 10;
+
+    println!(
+        "interceptor: iterm2_large_image (1MB) {} bytes in {:?} ({:.2} MB/sec)",
+        total_bytes,
+        elapsed,
+        (total_bytes as f64 / 1_000_000.0) / elapsed.as_secs_f64()
+    );
+}
+
+fn bench_interceptor_kitty_graphics_single() {
+    use base64_simd::STANDARD as BASE64;
+    let mut interceptor = OscInterceptor::new();
+
+    // Kitty graphics protocol - single transmission
+    let image_data = vec![0u8; 4096];
+    let data_b64 = BASE64.encode_to_string(&image_data);
+    let kitty_apc = format!("\x1b_Ga=T,f=100,s=64,v=64;{}\x1b\\", data_b64);
+
+    let start = Instant::now();
+    for _ in 0..ITERATIONS {
+        let _ = interceptor.process(kitty_apc.as_bytes());
+    }
+    let elapsed = start.elapsed();
+
+    println!(
+        "interceptor: kitty_graphics_single (4KB) {} iterations in {:?} ({:.2} ops/sec)",
+        ITERATIONS,
+        elapsed,
+        ITERATIONS as f64 / elapsed.as_secs_f64()
+    );
+}
+
+fn bench_interceptor_kitty_graphics_chunked() {
+    use base64_simd::STANDARD as BASE64;
+    let mut interceptor = OscInterceptor::new();
+
+    // Kitty graphics protocol - chunked transmission (simulating large image)
+    let chunk_size = 4096;
+    let num_chunks = 16; // 64KB total
+    let chunk_data = vec![0u8; chunk_size];
+    let chunk_b64 = BASE64.encode_to_string(&chunk_data);
+
+    let mut chunks = Vec::new();
+    for i in 0..num_chunks {
+        let more = if i < num_chunks - 1 { 1 } else { 0 };
+        chunks.push(format!("\x1b_Ga=t,i=1,m={};{}\x1b\\", more, chunk_b64));
+    }
+
+    let start = Instant::now();
+    for _ in 0..100 {
+        for chunk in &chunks {
+            let _ = interceptor.process(chunk.as_bytes());
+        }
+    }
+    let elapsed = start.elapsed();
+    let total_bytes: usize = chunks.iter().map(|c| c.len()).sum::<usize>() * 100;
+
+    println!(
+        "interceptor: kitty_graphics_chunked (64KB in 16 chunks) {} bytes in {:?} ({:.2} MB/sec)",
+        total_bytes,
+        elapsed,
+        (total_bytes as f64 / 1_000_000.0) / elapsed.as_secs_f64()
+    );
+}
+
+fn bench_interceptor_file_transfer() {
+    use base64_simd::STANDARD as BASE64;
+    let mut interceptor = OscInterceptor::new();
+
+    // File transfer (download) - OSC 1337 with inline=0
+    let file_data = vec![0u8; 10 * 1024]; // 10KB file
+    let name_b64 = BASE64.encode_to_string(b"document.pdf");
+    let data_b64 = BASE64.encode_to_string(&file_data);
+    let osc_1337 = format!(
+        "\x1b]1337;File=name={};inline=0;size=10240:{}\x07",
+        name_b64, data_b64
+    );
+
+    let start = Instant::now();
+    for _ in 0..ITERATIONS {
+        let _ = interceptor.process(osc_1337.as_bytes());
+    }
+    let elapsed = start.elapsed();
+
+    println!(
+        "interceptor: file_transfer (10KB) {} iterations in {:?} ({:.2} ops/sec)",
+        ITERATIONS,
+        elapsed,
+        ITERATIONS as f64 / elapsed.as_secs_f64()
+    );
+}
+
+fn bench_interceptor_audio_data() {
+    use base64_simd::STANDARD as BASE64;
+    let mut interceptor = OscInterceptor::new();
+
+    // Audio data - custom OSC 99
+    let audio_data = vec![0u8; 8 * 1024]; // 8KB audio
+    let name_b64 = BASE64.encode_to_string(b"alert.mp3");
+    let data_b64 = BASE64.encode_to_string(&audio_data);
+    let osc_99 = format!("\x1b]99;name={};type=audio/mpeg:{}\x07", name_b64, data_b64);
+
+    let start = Instant::now();
+    for _ in 0..ITERATIONS {
+        let _ = interceptor.process(osc_99.as_bytes());
+    }
+    let elapsed = start.elapsed();
+
+    println!(
+        "interceptor: audio_data (8KB) {} iterations in {:?} ({:.2} ops/sec)",
+        ITERATIONS,
+        elapsed,
+        ITERATIONS as f64 / elapsed.as_secs_f64()
+    );
+}
+
+fn bench_interceptor_base64_decode_comparison() {
+    use base64_simd::STANDARD as BASE64;
+
+    // Compare base64 decode performance at different sizes
+    let sizes = [1024, 4096, 16384, 65536, 262144, 1048576];
+
+    println!("interceptor: base64_simd decode performance:");
+    for size in sizes {
+        let data = vec![0u8; size];
+        let encoded = BASE64.encode_to_string(&data);
+
+        let start = Instant::now();
+        let iterations = if size > 100000 { 100 } else { 1000 };
+        for _ in 0..iterations {
+            let _ = BASE64.decode_to_vec(&encoded);
+        }
+        let elapsed = start.elapsed();
+        let total_bytes = encoded.len() * iterations;
+
+        println!(
+            "  {:>7} bytes: {:.2} MB/sec",
+            size,
+            (total_bytes as f64 / 1_000_000.0) / elapsed.as_secs_f64()
+        );
+    }
+}
+
+fn bench_interceptor_shell_integration() {
+    let mut interceptor = OscInterceptor::new();
+
+    // Shell integration sequences (FinalTerm/iTerm2 OSC 133)
+    let shell_data = b"\x1b]133;A\x07command\x1b]133;B\x07\x1b]133;C\x07output\r\n\x1b]133;D;0\x07";
+
+    let start = Instant::now();
+    for _ in 0..ITERATIONS {
+        let _ = interceptor.process(shell_data);
+    }
+    let elapsed = start.elapsed();
+
+    println!(
+        "interceptor: shell_integration {} iterations in {:?} ({:.2} ops/sec)",
+        ITERATIONS,
+        elapsed,
+        ITERATIONS as f64 / elapsed.as_secs_f64()
+    );
+}
+
+fn bench_interceptor_notifications() {
+    let mut interceptor = OscInterceptor::new();
+
+    // Desktop notifications (OSC 9 and OSC 777)
+    let notification_data =
+        b"\x1b]9;Build completed successfully!\x07\x1b]777;notify;Build;Done!\x07";
+
+    let start = Instant::now();
+    for _ in 0..ITERATIONS {
+        let _ = interceptor.process(notification_data);
+    }
+    let elapsed = start.elapsed();
+
+    println!(
+        "interceptor: notifications {} iterations in {:?} ({:.2} ops/sec)",
+        ITERATIONS,
+        elapsed,
+        ITERATIONS as f64 / elapsed.as_secs_f64()
+    );
+}
+
+fn bench_interceptor_color_queries() {
+    let mut interceptor = OscInterceptor::new();
+
+    // Color palette queries and sets (OSC 4, 10, 11, 12)
+    let color_data = b"\x1b]4;1;rgb:ff/00/00\x07\x1b]10;rgb:f0/f0/f0\x07\x1b]11;rgb:20/20/20\x07\x1b]12;rgb:00/ff/00\x07";
+
+    let start = Instant::now();
+    for _ in 0..ITERATIONS {
+        let _ = interceptor.process(color_data);
+    }
+    let elapsed = start.elapsed();
+
+    println!(
+        "interceptor: color_queries {} iterations in {:?} ({:.2} ops/sec)",
+        ITERATIONS,
+        elapsed,
+        ITERATIONS as f64 / elapsed.as_secs_f64()
+    );
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let run_keyboard_test = args.iter().any(|a| a == "--keyboard" || a == "-k");
@@ -506,14 +781,46 @@ fn main() {
 
     if run_interceptor {
         println!("=== OSC Interceptor Benchmarks ===\n");
+
+        println!("--- Basic Protocol Handling ---");
         bench_interceptor_plain_text();
         bench_interceptor_mixed_escapes();
-        bench_interceptor_osc_sequences();
-        bench_interceptor_mouse_mode();
-        bench_interceptor_kitty_keyboard();
-        bench_interceptor_hyperlinks();
         bench_interceptor_large_passthrough();
         println!();
+
+        println!("--- OSC Sequences ---");
+        bench_interceptor_osc_sequences();
+        bench_interceptor_hyperlinks();
+        bench_interceptor_shell_integration();
+        bench_interceptor_notifications();
+        bench_interceptor_color_queries();
+        println!();
+
+        println!("--- Keyboard/Mouse Protocols ---");
+        bench_interceptor_mouse_mode();
+        bench_interceptor_kitty_keyboard();
+        println!();
+
+        println!("--- Image Protocols (iTerm2 OSC 1337) ---");
+        bench_interceptor_iterm2_small_image();
+        bench_interceptor_iterm2_medium_image();
+        bench_interceptor_iterm2_large_image();
+        println!();
+
+        println!("--- Image Protocols (Kitty Graphics) ---");
+        bench_interceptor_kitty_graphics_single();
+        bench_interceptor_kitty_graphics_chunked();
+        println!();
+
+        println!("--- File/Audio Transfer ---");
+        bench_interceptor_file_transfer();
+        bench_interceptor_audio_data();
+        println!();
+
+        println!("--- Base64 SIMD Performance ---");
+        bench_interceptor_base64_decode_comparison();
+        println!();
+
         return;
     }
 

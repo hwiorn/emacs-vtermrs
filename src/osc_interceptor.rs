@@ -16,8 +16,19 @@
 
 use crate::event::{EventSender, TermEvent};
 use crate::image_storage::{ChunkedImageBuilder, ImageLimits, ImageSource};
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use base64_simd::STANDARD as BASE64;
 use std::collections::HashMap;
+
+/// Parse a 2-character hex string to u8 using faster-hex
+#[inline]
+fn hex_to_u8(s: &str) -> Option<u8> {
+    if s.len() < 2 {
+        return None;
+    }
+    let mut out = [0u8; 1];
+    faster_hex::hex_decode(s[..2].as_bytes(), &mut out).ok()?;
+    Some(out[0])
+}
 
 // =============================================================================
 // Data Types
@@ -317,23 +328,27 @@ impl ColorSpec {
         if s.starts_with("rgb:") {
             let parts: Vec<&str> = s[4..].split('/').collect();
             if parts.len() == 3 {
-                let r = u8::from_str_radix(&parts[0][..2.min(parts[0].len())], 16).ok()?;
-                let g = u8::from_str_radix(&parts[1][..2.min(parts[1].len())], 16).ok()?;
-                let b = u8::from_str_radix(&parts[2][..2.min(parts[2].len())], 16).ok()?;
+                let r = hex_to_u8(&parts[0][..2.min(parts[0].len())])?;
+                let g = hex_to_u8(&parts[1][..2.min(parts[1].len())])?;
+                let b = hex_to_u8(&parts[2][..2.min(parts[2].len())])?;
                 return Some(Self { r, g, b });
             }
         }
         if s.starts_with('#') && s.len() == 7 {
-            let r = u8::from_str_radix(&s[1..3], 16).ok()?;
-            let g = u8::from_str_radix(&s[3..5], 16).ok()?;
-            let b = u8::from_str_radix(&s[5..7], 16).ok()?;
+            let r = hex_to_u8(&s[1..3])?;
+            let g = hex_to_u8(&s[3..5])?;
+            let b = hex_to_u8(&s[5..7])?;
             return Some(Self { r, g, b });
         }
         None
     }
 
     pub fn to_hex(&self) -> String {
-        format!("#{:02x}{:02x}{:02x}", self.r, self.g, self.b)
+        let mut buf = [0u8; 7];
+        buf[0] = b'#';
+        faster_hex::hex_encode(&[self.r, self.g, self.b], &mut buf[1..]).unwrap();
+        // SAFETY: hex_encode produces valid ASCII
+        unsafe { String::from_utf8_unchecked(buf.to_vec()) }
     }
 }
 
@@ -1872,7 +1887,7 @@ impl OscInterceptor {
                     data: String::new(),
                 });
             } else {
-                match BASE64.decode(data) {
+                match BASE64.decode_to_vec(data) {
                     Ok(decoded) => {
                         if let Ok(text) = String::from_utf8(decoded) {
                             sender.send(TermEvent::ClipboardSet {
@@ -1949,7 +1964,7 @@ impl OscInterceptor {
             if let Some((key, value)) = param.split_once('=') {
                 match key {
                     "name" => {
-                        if let Ok(decoded) = BASE64.decode(value) {
+                        if let Ok(decoded) = BASE64.decode_to_vec(value) {
                             name = String::from_utf8(decoded).ok();
                         }
                     }
@@ -1963,7 +1978,7 @@ impl OscInterceptor {
             }
         }
 
-        let data = match BASE64.decode(base64_data) {
+        let data = match BASE64.decode_to_vec(base64_data) {
             Ok(d) => d,
             Err(_) => return false,
         };
@@ -2005,7 +2020,7 @@ impl OscInterceptor {
     }
 
     fn handle_iterm2_badge(&mut self, base64_format: &str) -> bool {
-        if let Ok(decoded) = BASE64.decode(base64_format) {
+        if let Ok(decoded) = BASE64.decode_to_vec(base64_format) {
             if let Ok(format) = String::from_utf8(decoded) {
                 if let Some(ref sender) = self.event_sender {
                     sender.send(TermEvent::BadgeChanged(format));
@@ -2018,7 +2033,7 @@ impl OscInterceptor {
 
     fn handle_iterm2_user_var(&mut self, params: &str) -> bool {
         if let Some((name, base64_value)) = params.split_once('=') {
-            if let Ok(decoded) = BASE64.decode(base64_value) {
+            if let Ok(decoded) = BASE64.decode_to_vec(base64_value) {
                 if let Ok(value) = String::from_utf8(decoded) {
                     if let Some(ref sender) = self.event_sender {
                         sender.send(TermEvent::UserVarChanged {
@@ -2068,7 +2083,7 @@ impl OscInterceptor {
             if let Some((key, value)) = param.split_once('=') {
                 match key {
                     "name" => {
-                        if let Ok(decoded) = BASE64.decode(value) {
+                        if let Ok(decoded) = BASE64.decode_to_vec(value) {
                             name = String::from_utf8(decoded).ok();
                         }
                     }
@@ -2078,7 +2093,7 @@ impl OscInterceptor {
             }
         }
 
-        let data = match BASE64.decode(base64_data) {
+        let data = match BASE64.decode_to_vec(base64_data) {
             Ok(d) => d,
             Err(_) => return false,
         };
@@ -2242,7 +2257,7 @@ impl OscInterceptor {
         }
 
         let decoded_data = if !base64_data.is_empty() {
-            BASE64.decode(base64_data).ok()
+            BASE64.decode_to_vec(base64_data).ok()
         } else {
             None
         };
@@ -2446,7 +2461,7 @@ impl OscInterceptor {
     }
 
     pub fn encode_clipboard_response(&self, selection: &ClipboardSelection, data: &str) -> Vec<u8> {
-        let encoded = BASE64.encode(data.as_bytes());
+        let encoded = BASE64.encode_to_string(data.as_bytes());
         format!("\x1b]52;{};{}\x07", selection.as_str(), encoded).into_bytes()
     }
 
@@ -2463,7 +2478,7 @@ fn url_decode(input: &str) -> String {
         if c == '%' {
             let hex: String = chars.by_ref().take(2).collect();
             if hex.len() == 2 {
-                if let Ok(byte) = u8::from_str_radix(&hex, 16) {
+                if let Some(byte) = hex_to_u8(&hex) {
                     result.push(byte as char);
                     continue;
                 }
@@ -2612,8 +2627,8 @@ mod tests {
     #[test]
     fn test_osc_1337_inline_image() {
         let (mut interceptor, rx) = make_interceptor_with_sender();
-        let name_b64 = BASE64.encode(b"test.png");
-        let data_b64 = BASE64.encode(b"\x89PNG\r\n\x1a\n");
+        let name_b64 = BASE64.encode_to_string(b"test.png");
+        let data_b64 = BASE64.encode_to_string(b"\x89PNG\r\n\x1a\n");
         let input = format!(
             "\x1b]1337;File=name={};inline=1;width=100px;height=50:{}\x07",
             name_b64, data_b64
@@ -2636,8 +2651,8 @@ mod tests {
     #[test]
     fn test_osc_1337_file_download() {
         let (mut interceptor, rx) = make_interceptor_with_sender();
-        let name_b64 = BASE64.encode(b"document.pdf");
-        let data_b64 = BASE64.encode(b"%PDF-1.4");
+        let name_b64 = BASE64.encode_to_string(b"document.pdf");
+        let data_b64 = BASE64.encode_to_string(b"%PDF-1.4");
         let input = format!(
             "\x1b]1337;File=name={};inline=0;size=1024:{}\x07",
             name_b64, data_b64
@@ -2659,8 +2674,8 @@ mod tests {
     #[test]
     fn test_osc_99_audio() {
         let (mut interceptor, rx) = make_interceptor_with_sender();
-        let name_b64 = BASE64.encode(b"alert.mp3");
-        let data_b64 = BASE64.encode(b"ID3\x04\x00\x00");
+        let name_b64 = BASE64.encode_to_string(b"alert.mp3");
+        let data_b64 = BASE64.encode_to_string(b"ID3\x04\x00\x00");
         let input = format!("\x1b]99;name={};type=audio/mpeg:{}\x07", name_b64, data_b64);
         let output = interceptor.process(input.as_bytes());
 
@@ -2679,7 +2694,7 @@ mod tests {
     #[test]
     fn test_kitty_graphics_apc() {
         let (mut interceptor, rx) = make_interceptor_with_sender();
-        let data_b64 = BASE64.encode(b"\x89PNG");
+        let data_b64 = BASE64.encode_to_string(b"\x89PNG");
         let input = format!("\x1b_Ga=T,f=100,s=10,v=10;{}\x1b\\", data_b64);
         let output = interceptor.process(input.as_bytes());
 
@@ -2700,12 +2715,12 @@ mod tests {
     fn test_kitty_graphics_chunked() {
         let (mut interceptor, rx) = make_interceptor_with_sender();
 
-        let chunk1 = BASE64.encode(b"CHUNK1");
+        let chunk1 = BASE64.encode_to_string(b"CHUNK1");
         let input1 = format!("\x1b_Ga=t,i=1,m=1;{}\x1b\\", chunk1);
         interceptor.process(input1.as_bytes());
         assert!(rx.try_recv().is_err());
 
-        let chunk2 = BASE64.encode(b"CHUNK2");
+        let chunk2 = BASE64.encode_to_string(b"CHUNK2");
         let input2 = format!("\x1b_Ga=t,i=1,m=0;{}\x1b\\", chunk2);
         interceptor.process(input2.as_bytes());
 
