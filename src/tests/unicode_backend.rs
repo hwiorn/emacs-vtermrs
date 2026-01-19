@@ -437,6 +437,121 @@ mod unicode_tests {
         pub const DECDHL_BOTTOM: &str = "\x1b#4Hello"; // Double height bottom
         pub const DECSWL: &str = "\x1b#5Hello"; // Single width (reset)
 
+        // === Scroll region tests (from libvterm 12state_scroll.test) ===
+
+        // DECSTBM - Set Top and Bottom Margins
+        pub const DECSTBM_SET: &str = "\x1b[5;15r"; // Set scroll region lines 5-15
+        pub const DECSTBM_RESET: &str = "\x1b[r"; // Reset scroll region (full screen)
+        pub const DECSTBM_PARTIAL: &str = "\x1b[1;10r"; // Top 10 lines only
+
+        // DECSLRM - Set Left and Right Margins (requires DECLRMM mode)
+        pub const DECSLRM_ENABLE: &str = "\x1b[?69h"; // Enable left/right margin mode
+        pub const DECSLRM_SET: &str = "\x1b[10;40s"; // Set left=10, right=40
+        pub const DECSLRM_DISABLE: &str = "\x1b[?69l"; // Disable left/right margin mode
+
+        // IND (Index) - Move cursor down, scroll if at bottom margin
+        pub const IND_SIMPLE: &str = "\x1b[25H\x1bD"; // Move to line 25, then IND
+        pub const IND_IN_REGION: &str = "\x1b[5;15r\x1b[15H\x1bD"; // Set region, move to bottom, IND
+
+        // RI (Reverse Index) - Move cursor up, scroll if at top margin
+        pub const RI_SIMPLE: &str = "\x1bM"; // RI at top of screen
+        pub const RI_IN_REGION: &str = "\x1b[5;15r\x1b[5H\x1bM"; // Set region, move to top, RI
+
+        // SD (Scroll Down) - CSI n S
+        pub const SD_ONE: &str = "\x1b[S"; // Scroll down 1 line
+        pub const SD_MULTIPLE: &str = "\x1b[5S"; // Scroll down 5 lines
+        pub const SD_LARGE: &str = "\x1b[100S"; // Scroll down 100 (clamped to screen)
+        pub const SD_IN_REGION: &str = "\x1b[5;20r\x1b[S"; // Scroll in region
+
+        // SU (Scroll Up) - CSI n T
+        pub const SU_ONE: &str = "\x1b[T"; // Scroll up 1 line
+        pub const SU_MULTIPLE: &str = "\x1b[5T"; // Scroll up 5 lines
+        pub const SU_LARGE: &str = "\x1b[100T"; // Scroll up 100 (clamped to screen)
+        pub const SU_IN_REGION: &str = "\x1b[5;20r\x1b[T"; // Scroll in region
+
+        // Combined DECSTBM + DECSLRM
+        pub const SCROLL_REGION_BOTH: &str = "\x1b[?69h\x1b[3;10r\x1b[10;40s"; // Both margins
+
+        // Linefeed in scroll region
+        pub const LF_IN_REGION: &str = "\x1b[1;10r\x1b[10H\n"; // Set region, move to bottom, LF
+
+        // Linefeed outside scroll region (should not scroll)
+        pub const LF_OUTSIDE_REGION: &str = "\x1b[1;10r\x1b[20H\n"; // Set region, move outside, LF
+
+        // Invalid scroll region (should be rejected)
+        pub const DECSTBM_INVALID: &str = "\x1b[100;105r"; // Invalid: top > bottom
+        pub const DECSTBM_INVERTED: &str = "\x1b[15;5r"; // Invalid: inverted
+
+        // === Tab stop tests (from libvterm 21state_tabstops.test) ===
+
+        // Default tab stops (every 8 columns)
+        pub const TAB_DEFAULT: &str = "\tX\tX"; // Tab to col 8, X, tab to col 16, X
+
+        // HTS (Horizontal Tab Set) - ESC H
+        pub const HTS_SET: &str = "\x1b[5G\x1bH"; // Move to col 5, set tab stop
+        pub const HTS_THEN_TAB: &str = "\x1b[5G\x1bH\x1b[G\tX"; // Set tab at 5, home, tab, X
+
+        // TBC (Tab Clear) - CSI n g
+        pub const TBC_CURRENT: &str = "\x1b[9G\x1b[g"; // Move to col 9, clear tab at cursor
+        pub const TBC_ALL: &str = "\x1b[3g"; // Clear all tab stops
+
+        // Tab after clearing
+        pub const TAB_AFTER_CLEAR_ALL: &str = "\x1b[3g\x1b[50G\x1bH\x1b[G\tX"; // Clear all, set at 50, home, tab
+
+        // CHT (Cursor Horizontal Tab) - CSI n I
+        pub const CHT_ONE: &str = "\x1b[I"; // Forward one tab stop
+        pub const CHT_MULTIPLE: &str = "\x1b[3I"; // Forward 3 tab stops
+
+        // CBT (Cursor Backward Tab) - CSI n Z
+        pub const CBT_ONE: &str = "\x1b[20G\x1b[Z"; // Move to col 20, back one tab
+        pub const CBT_MULTIPLE: &str = "\x1b[40G\x1b[3Z"; // Move to col 40, back 3 tabs
+
+        // Tab at end of line
+        pub const TAB_AT_EOL: &str = "\x1b[75G\t"; // Move near end, tab (should stop at col 80)
+
+        // === Cursor save/restore tests (from libvterm 22state_save.test) ===
+
+        // DECSC/DECRC - ESC 7 / ESC 8
+        pub const DECSC_SIMPLE: &str = "\x1b[5;10H\x1b7"; // Move to (5,10), save
+        pub const DECRC_SIMPLE: &str = "\x1b[5;10H\x1b7\x1b[20;30H\x1b8"; // Save, move, restore
+
+        // CSI ? 1048 h/l - Save/restore cursor (DECSET/DECRST)
+        pub const CURSOR_SAVE_1048: &str = "\x1b[5;10H\x1b[?1048h"; // Move, save via DECSET
+        pub const CURSOR_RESTORE_1048: &str = "\x1b[5;10H\x1b[?1048h\x1b[20;30H\x1b[?1048l"; // Save, move, restore
+
+        // Save with attributes
+        pub const DECSC_WITH_ATTRS: &str = "\x1b[1m\x1b[5;10H\x1b7"; // Bold, move, save
+        pub const DECRC_WITH_ATTRS: &str = "\x1b[1m\x1b[5;10H\x1b7\x1b[0m\x1b[20;30H\x1b8"; // Bold, save, reset, move, restore
+
+        // Double save (second save overwrites first)
+        pub const DECSC_DOUBLE: &str = "\x1b[5;10H\x1b7\x1b[15;20H\x1b7"; // Save twice
+        pub const DECRC_AFTER_DOUBLE: &str = "\x1b[5;10H\x1b7\x1b[15;20H\x1b7\x1b[1;1H\x1b8"; // Save twice, home, restore
+
+        // Restore without save (should use defaults)
+        pub const DECRC_NO_SAVE: &str = "\x1b[20;30H\x1b8"; // Move, restore (no prior save)
+
+        // Save/restore with origin mode
+        pub const DECSC_ORIGIN_MODE: &str = "\x1b[?6h\x1b[5;10r\x1b[3;5H\x1b7"; // Origin mode, region, move, save
+
+        // === Alt screen tests (from libvterm) ===
+
+        // DECSET 1049 - Alt screen with save/restore cursor
+        pub const ALT_SCREEN_ENTER: &str = "\x1b[?1049h"; // Enter alt screen
+        pub const ALT_SCREEN_EXIT: &str = "\x1b[?1049l"; // Exit alt screen
+        pub const ALT_SCREEN_ROUND_TRIP: &str = "\x1b[5;10H\x1b[?1049h\x1b[?1049l"; // Move, enter, exit
+
+        // DECSET 47 - Alt screen without cursor save
+        pub const ALT_SCREEN_47_ENTER: &str = "\x1b[?47h";
+        pub const ALT_SCREEN_47_EXIT: &str = "\x1b[?47l";
+
+        // === Resize behavior tests ===
+
+        // Content after resize (cursor should be clamped)
+        pub const RESIZE_CURSOR_CLAMP: &str = "\x1b[50;100H"; // Move beyond typical 80x24
+
+        // Scroll region after resize
+        pub const RESIZE_SCROLL_REGION: &str = "\x1b[5;20r"; // Set region, then resize
+
         // === Cursor positioning issues ===
 
         // Wide char then cursor back - should land on wide char start
@@ -3345,6 +3460,507 @@ mod unicode_tests {
                     assert!(
                         result.is_ok(),
                         "{}: 40 combining accents in two writes should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                // ==================== Scroll Region Tests (from libvterm 12state_scroll.test) ====================
+
+                #[test]
+                fn test_decstbm_set_reset() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    backend.process_input(DECSTBM_SET.as_bytes()).unwrap();
+                    backend.process_input(DECSTBM_RESET.as_bytes()).unwrap();
+                    let (row, _col) = { let c = backend.get_cursor(); (c.row, c.col) };
+                    assert!(
+                        row == 0,
+                        "{}: DECSTBM reset should move cursor to home",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_scroll_down_sd() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    backend.process_input(b"Line1\r\nLine2\r\nLine3").unwrap();
+                    backend.process_input(b"\x1b[H").unwrap();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(SD_ONE.as_bytes()).unwrap();
+                        let _ = backend.get_screen_line(0);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: SD (scroll down) should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_scroll_up_su() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    backend.process_input(b"Line1\r\nLine2\r\nLine3").unwrap();
+                    backend.process_input(b"\x1b[H").unwrap();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(SU_ONE.as_bytes()).unwrap();
+                        let _ = backend.get_screen_line(0);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: SU (scroll up) should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_scroll_multiple_lines() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    let inputs = [SD_MULTIPLE, SU_MULTIPLE, SD_LARGE, SU_LARGE];
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            let _ = backend.get_screen_line(0);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: Scroll multiple lines should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_scroll_in_region() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    let inputs = [SD_IN_REGION, SU_IN_REGION];
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            let _ = backend.get_screen_line(0);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: Scroll in region should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_index_ind() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    let inputs = [IND_SIMPLE, IND_IN_REGION];
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            let _ = backend.get_screen_line(0);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: IND (index) should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_reverse_index_ri() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    let inputs = [RI_SIMPLE, RI_IN_REGION];
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            let _ = backend.get_screen_line(0);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: RI (reverse index) should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_linefeed_in_region() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    let inputs = [LF_IN_REGION, LF_OUTSIDE_REGION];
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            let _ = backend.get_screen_line(0);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: Linefeed in/outside region should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_invalid_scroll_region() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    let inputs = [DECSTBM_INVALID, DECSTBM_INVERTED];
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            let _ = backend.get_screen_line(0);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: Invalid scroll region should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_decslrm_left_right_margins() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(DECSLRM_ENABLE.as_bytes()).unwrap();
+                        backend.process_input(DECSLRM_SET.as_bytes()).unwrap();
+                        backend.process_input(b"Hello World").unwrap();
+                        backend.process_input(DECSLRM_DISABLE.as_bytes()).unwrap();
+                        let _ = backend.get_screen_line(0);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: DECSLRM (left/right margins) should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_scroll_region_both_margins() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(SCROLL_REGION_BOTH.as_bytes()).unwrap();
+                        backend.process_input(b"Test content in region").unwrap();
+                        backend.process_input(b"\n\n\n").unwrap();
+                        let _ = backend.get_screen_line(0);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: Combined DECSTBM+DECSLRM should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                // ==================== Tab Stop Tests (from libvterm 21state_tabstops.test) ====================
+
+                #[test]
+                fn test_tab_default_stops() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    backend.process_input(TAB_DEFAULT.as_bytes()).unwrap();
+                    let cells = backend.get_screen_line(0);
+                    let text = extract_row_text(&cells);
+                    assert!(
+                        text.contains("X"),
+                        "{}: Default tab stops should work",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_hts_set_tab_stop() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(HTS_SET.as_bytes()).unwrap();
+                        backend.process_input(HTS_THEN_TAB.as_bytes()).unwrap();
+                        let _ = backend.get_screen_line(0);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: HTS (set tab stop) should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_tbc_clear_tab_stop() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    let inputs = [TBC_CURRENT, TBC_ALL];
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            backend.process_input(b"\tX").unwrap();
+                            let _ = backend.get_screen_line(0);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: TBC (clear tab stop) should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_tab_after_clear_all() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(TAB_AFTER_CLEAR_ALL.as_bytes()).unwrap();
+                        let cells = backend.get_screen_line(0);
+                        let text = extract_row_text(&cells);
+                        assert!(text.contains("X"), "Tab after clear all should still work");
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: Tab after clearing all stops should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_cht_forward_tab() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    let inputs = [CHT_ONE, CHT_MULTIPLE];
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            backend.process_input(b"X").unwrap();
+                            let _ = backend.get_screen_line(0);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: CHT (forward tab) should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_cbt_backward_tab() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    let inputs = [CBT_ONE, CBT_MULTIPLE];
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            backend.process_input(b"X").unwrap();
+                            let _ = backend.get_screen_line(0);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: CBT (backward tab) should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_tab_at_end_of_line() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(TAB_AT_EOL.as_bytes()).unwrap();
+                        let _ = backend.get_screen_line(0);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: Tab at end of line should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                // ==================== Cursor Save/Restore Tests (from libvterm 22state_save.test) ====================
+
+                #[test]
+                fn test_decsc_decrc_simple() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    backend.process_input(DECRC_SIMPLE.as_bytes()).unwrap();
+                    let (row, col) = { let c = backend.get_cursor(); (c.row, c.col) };
+                    assert!(
+                        row == 4 && col == 9,
+                        "{}: DECSC/DECRC should restore cursor to (5,10) (0-indexed: 4,9), got ({},{})",
+                        stringify!($backend_name),
+                        row,
+                        col
+                    );
+                }
+
+                #[test]
+                fn test_cursor_save_1048() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    backend.process_input(CURSOR_RESTORE_1048.as_bytes()).unwrap();
+                    let (row, col) = { let c = backend.get_cursor(); (c.row, c.col) };
+                    assert!(
+                        row == 4 && col == 9,
+                        "{}: CSI ?1048 h/l should restore cursor to (5,10) (0-indexed: 4,9), got ({},{})",
+                        stringify!($backend_name),
+                        row,
+                        col
+                    );
+                }
+
+                #[test]
+                fn test_decsc_with_attributes() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(DECRC_WITH_ATTRS.as_bytes()).unwrap();
+                        let _ = backend.get_screen_line(0);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: DECSC/DECRC with attributes should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_decsc_double_save() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    backend.process_input(DECRC_AFTER_DOUBLE.as_bytes()).unwrap();
+                    let (row, col) = { let c = backend.get_cursor(); (c.row, c.col) };
+                    assert!(
+                        row == 14 && col == 19,
+                        "{}: Double save should restore to second save position (15,20) (0-indexed: 14,19), got ({},{})",
+                        stringify!($backend_name),
+                        row,
+                        col
+                    );
+                }
+
+                #[test]
+                fn test_decrc_without_save() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(DECRC_NO_SAVE.as_bytes()).unwrap();
+                        let _ = { let c = backend.get_cursor(); (c.row, c.col) };
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: DECRC without prior save should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_decsc_origin_mode() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(DECSC_ORIGIN_MODE.as_bytes()).unwrap();
+                        let _ = { let c = backend.get_cursor(); (c.row, c.col) };
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: DECSC with origin mode should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                // ==================== Alt Screen Tests ====================
+
+                #[test]
+                fn test_alt_screen_enter_exit() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    backend.process_input(b"Main screen content").unwrap();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(ALT_SCREEN_ENTER.as_bytes()).unwrap();
+                        backend.process_input(b"Alt screen content").unwrap();
+                        backend.process_input(ALT_SCREEN_EXIT.as_bytes()).unwrap();
+                        let _ = backend.get_screen_line(0);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: Alt screen enter/exit should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_alt_screen_round_trip() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    backend.process_input(ALT_SCREEN_ROUND_TRIP.as_bytes()).unwrap();
+                    let (row, col) = { let c = backend.get_cursor(); (c.row, c.col) };
+                    assert!(
+                        row == 4 && col == 9,
+                        "{}: Alt screen round trip should restore cursor to (5,10) (0-indexed: 4,9), got ({},{})",
+                        stringify!($backend_name),
+                        row,
+                        col
+                    );
+                }
+
+                #[test]
+                fn test_alt_screen_47() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(ALT_SCREEN_47_ENTER.as_bytes()).unwrap();
+                        backend.process_input(b"Content").unwrap();
+                        backend.process_input(ALT_SCREEN_47_EXIT.as_bytes()).unwrap();
+                        let _ = backend.get_screen_line(0);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: Alt screen (DECSET 47) should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                // ==================== Resize Behavior Tests ====================
+
+                #[test]
+                fn test_cursor_beyond_screen() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    backend.process_input(RESIZE_CURSOR_CLAMP.as_bytes()).unwrap();
+                    let (row, col) = { let c = backend.get_cursor(); (c.row, c.col) };
+                    assert!(
+                        row <= 24 && col <= 80,
+                        "{}: Cursor should be clamped to screen bounds (col=80 allowed for pending wrap), got ({},{})",
+                        stringify!($backend_name),
+                        row,
+                        col
+                    );
+                }
+
+                #[test]
+                fn test_scroll_region_with_resize() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    backend.process_input(RESIZE_SCROLL_REGION.as_bytes()).unwrap();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.resize(30, 100).unwrap();
+                        backend.process_input(b"After resize").unwrap();
+                        let _ = backend.get_screen_line(0);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: Scroll region with resize should not crash",
                         stringify!($backend_name)
                     );
                 }
