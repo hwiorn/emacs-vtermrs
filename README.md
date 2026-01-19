@@ -31,6 +31,51 @@
 - **O(1) ring buffer scrollback**: No more O(n) memmove operations
 - **Modern terminal protocols**: OSC 52 (clipboard), OSC 8 (hyperlinks), iTerm2/Kitty image protocols, shell integration
 
+## Why vtermrs over emacs-libvterm?
+
+### Performance Improvements
+
+| Aspect | emacs-libvterm | vtermrs | Improvement |
+|--------|----------------|---------|-------------|
+| **Scrollback push** | O(n) memmove | O(1) ring buffer | 10-100x faster for large scrollback |
+| **Input processing** | 257K ops/s | 1.08M ops/s (wezterm) | **4.2x faster** |
+| **Large output** | 26.7 MB/s | 115.6 MB/s (ghostty) | **4.3x faster** |
+| **Base64 decode** | ~2 GB/s | 8-9 GB/s (SIMD) | **4x faster** |
+| **Resize** | 80K ops/s | 418K ops/s | **5.2x faster** |
+
+The original emacs-libvterm uses `memmove()` to shift the entire scrollback buffer on every new line, resulting in O(n) complexity. vtermrs uses a ring buffer with O(1) push/pop operations, eliminating this bottleneck entirely.
+
+See [docs/OPTIMIZATION.md](docs/OPTIMIZATION.md) and [docs/BACKEND_OPTIMIZATION_SUMMARY.md](docs/BACKEND_OPTIMIZATION_SUMMARY.md) for detailed benchmarks.
+
+### Stability Improvements
+
+| Issue | emacs-libvterm | vtermrs |
+|-------|----------------|---------|
+| **Memory safety** | Manual C memory management | Rust ownership system, no use-after-free |
+| **Thread safety** | Single-threaded, blocking I/O | Thread-safe state with `parking_lot::Mutex` |
+| **Unicode handling** | Basic UTF-8 | Full Unicode normalization, proper wide char handling |
+| **Error handling** | C-style error codes | Rust `Result<T, E>` with proper propagation |
+| **Panic recovery** | Crashes Emacs | Caught at FFI boundary, graceful degradation |
+
+Rust's ownership system prevents entire classes of bugs common in C code:
+- No buffer overflows
+- No use-after-free
+- No double-free
+- No data races
+
+See [docs/SCROLLBACK_FIX.md](docs/SCROLLBACK_FIX.md) for details on the scrollback stability improvements.
+
+### Feature Improvements
+
+| Feature | emacs-libvterm | vtermrs |
+|---------|----------------|---------|
+| **Image protocols** | ❌ None | ✅ iTerm2 + Kitty Graphics |
+| **Shell integration** | ❌ None | ✅ OSC 133 (prompt detection) |
+| **Hyperlinks** | ❌ None | ✅ OSC 8 |
+| **Clipboard** | Basic | ✅ OSC 52 (query + set) |
+| **Backend choice** | libvterm only | libvterm, wezterm, ghostty |
+| **Kitty keyboard** | ❌ None | ✅ Enhanced keyboard protocol |
+
 ## Features
 
 ### Terminal Protocols
@@ -180,7 +225,7 @@ C-u M-x vtermrs
 
 ## Contributing
 
-Contributions are welcome! Please see [AGENTS.md](AGENTS.md) for detailed architecture documentation.
+Contributions are welcome! Please see [AGENTS.md](AGENTS.md) for detailed architecture documentation and [TODO.md](TODO.md) for the roadmap.
 
 ## License
 
