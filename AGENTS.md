@@ -769,6 +769,7 @@ Linux에서는 빌드 가능하지만 macOS에서 실행할 수 없습니다.
 | vtermrs-compat.el | `vtermrs-compat.el` | vterm.el 호환 레이어 |
 | ERT 테스트 | `test/vterm-test.el` | 117개 테스트 케이스 |
 | OSC Interceptor | `src/osc_interceptor.rs` | Backend-agnostic 터미널 프로토콜 핸들러 |
+| ImageStorage | `src/image_storage.rs` | 대용량 이미지 처리 (청크 스트리밍, FIFO eviction) |
 
 ### 8.4 OSC/CSI Interceptor 구현 상태 (2026-01-18)
 
@@ -1716,11 +1717,12 @@ fn get_cell(&self, row: i32, col: u16) -> Cell {
 
 | 항목 | 영향 백엔드 | 설명 |
 |------|-------------|------|
-| 이미지 프로토콜 | 전체 | ✅ 파싱 완료 (OSC Interceptor), Elisp 렌더링 미구현 |
+| 이미지 프로토콜 | 전체 | ✅ 구현 완료 (2026-01-19) - 파싱 + 대용량 처리 + Elisp 렌더링 |
 | OSC 52 클립보드 | 전체 | ✅ 구현 완료 (2026-01-18) - OSC Interceptor |
 | Mouse 이벤트 | 전체 | ✅ 구현 완료 (2026-01-18) - OSC Interceptor |
 | Alt screen 최적화 | 전체 | ✅ 구현 완료 - Pre-rendering |
 | Unicode 정규화 | 전체 | ✅ 구현 완료 (2026-01-18) - Cell 구조체 개선 |
+| 대용량 이미지 처리 | 전체 | ✅ 구현 완료 (2026-01-19) - ImageStorage 모듈 |
 
 ---
 
@@ -1736,7 +1738,7 @@ fn get_cell(&self, row: i32, col: u16) -> Cell {
 | Ghostty wide char | Backend | 낮음 | 중간 | 한글/이모지 너비 정확히 표시 |
 | Wezterm Keypad 키 | Backend | 낮음 | 낮음 | 숫자패드 키 지원 |
 | Unicode 정규화 | Backend (Cell 구조체) | 중간 | - | ✅ 구현 완료 (2026-01-18) |
-| 이미지 프로토콜 | Backend + lib.rs + vtermrs.el | **높음** | 낮음 | ✅ 파싱 완료 (OSC Interceptor), Elisp 렌더링 미구현 |
+| 이미지 프로토콜 | Backend + lib.rs + vtermrs.el | **높음** | - | ✅ 구현 완료 (2026-01-19) - 파싱 + 대용량 처리 + Elisp 렌더링 |
 | Alacritty 전체 구현 | Backend | 높음 | 낮음 | 네 번째 백엔드 옵션 |
 
 ### 12.2 공통 기능 구현 가이드
