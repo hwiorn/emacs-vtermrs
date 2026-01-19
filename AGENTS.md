@@ -786,12 +786,25 @@ PTY Output → OscInterceptor → Backend (libvterm/wezterm/ghostty)
 
 | 프로토콜 | 상태 | 설명 | Elisp Handler |
 |----------|------|------|---------------|
-| OSC 52 | ✅ | 클립보드 (set/query) | `vtermrs--handle-clipboard-set/query` |
+| OSC 0 | ✅ | 아이콘 이름 + 창 제목 | `vtermrs--handle-icon-name`, `vtermrs--handle-title` |
+| OSC 1 | ✅ | 아이콘 이름만 | `vtermrs--handle-icon-name` |
+| OSC 2 | ✅ | 창 제목만 | `vtermrs--handle-title` |
+| OSC 4 | ✅ | 팔레트 색상 설정/쿼리 | `vtermrs--handle-color-changed/query` |
 | OSC 7 | ✅ | 디렉토리 변경 (file:// URL) | `vtermrs--handle-directory-changed` |
 | OSC 8 | ✅ | 하이퍼링크 (id, uri) | `vtermrs--handle-hyperlink-start/end` |
-| OSC 9 | ✅ | 데스크톱 알림 | `vtermrs--handle-notification` |
-| OSC 1337 | ✅ | iTerm2 (이미지, 파일, 배지 등) | `vtermrs--handle-inline-image`, `vtermrs--handle-file-transfer` |
+| OSC 9 | ✅ | 데스크톱 알림 (ConEmu) | `vtermrs--handle-notification` |
+| OSC 10-12 | ✅ | 전경/배경/커서 색상 | `vtermrs--handle-color-changed/query` |
+| OSC 17, 19 | ✅ | 선택 영역 색상 | `vtermrs--handle-color-changed/query` |
+| OSC 22 | ✅ | 커서 모양 (block/underline/bar) | `vtermrs--handle-cursor-shape` |
+| OSC 52 | ✅ | 클립보드 (set/query) | `vtermrs--handle-clipboard-set/query` |
 | OSC 99 | ✅ | 커스텀 오디오 프로토콜 | `vtermrs--handle-audio-data` |
+| OSC 104 | ✅ | 팔레트 색상 리셋 | `vtermrs--handle-color-changed` |
+| OSC 110-112 | ✅ | 전경/배경/커서 색상 리셋 | `vtermrs--handle-color-changed` |
+| OSC 117, 119 | ✅ | 선택 영역 색상 리셋 | `vtermrs--handle-color-changed` |
+| OSC 133 | ✅ | 쉘 통합 (FinalTerm/iTerm2) | `vtermrs--handle-shell-integration` |
+| OSC 777 | ✅ | rxvt 알림 | `vtermrs--handle-notification` |
+| OSC 1337 | ✅ | iTerm2 (이미지, 파일, 배지 등) | `vtermrs--handle-inline-image`, `vtermrs--handle-file-transfer` |
+| OSC 3008 | ✅ | systemd 계층적 컨텍스트 시그널링 | `vtermrs--handle-context-start/end` |
 | Kitty Graphics | ✅ | APC G 시퀀스 (청크 전송 지원) | `vtermrs--handle-kitty-image` |
 | Kitty Keyboard | ✅ | CSI > u (push), CSI < u (pop), CSI ? u (query) | 내부 상태 관리 |
 | Mouse Mode | ✅ | DEC 1000/1002/1003/1005/1006/1015/1016 | `vtermrs--mouse-event-to-terminal` |
