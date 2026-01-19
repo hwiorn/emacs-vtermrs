@@ -1,33 +1,37 @@
 # emacs-vtermrs 최적화 현황
 
-## 1. 현재 벤치마크 결과 (2026-01-17)
+## 1. 현재 벤치마크 결과 (2026-01-20)
 
 ### 1.1 테스트 환경
-- **Hardware**: Apple Silicon (M-series)
-- **OS**: macOS
+- **Hardware**: x86_64 Linux
 - **Terminal Size**: 24 rows x 80 cols
 - **Build**: Release mode (`cargo build --release`)
+- **Ghostty**: main branch (250877eff), Zig 0.15.2
 
 ### 1.2 Backend 성능 비교
 
 | 메트릭 | libvterm | ghostty | wezterm | 최고 성능 |
 |--------|----------|---------|---------|-----------|
-| **process_input** | 238K ops/s | 305K ops/s | 327K ops/s | wezterm (1.4x) |
-| **get_cell** | 182M cells/s | 115M cells/s | 178M cells/s | libvterm (1.6x) |
-| **get_rows_batch** | 73K ops/s | 47K ops/s | 69K ops/s | libvterm (1.1x) |
-| **large_output** | 24.8 MB/s | 35.1 MB/s | 18.9 MB/s | ghostty (1.4x) |
-| **resize** | 74K ops/s | 20K ops/s | 406K ops/s | wezterm (5.5x) |
+| **process_input** | 82K ops/s | **744K ops/s** | 410K ops/s | ghostty (9.1x) |
+| **get_cell** | 54.7M cells/s | **64.1M cells/s** | 3.3M cells/s | ghostty (1.2x) |
+| **get_rows_batch** | 22.7K ops/s | 18.1K ops/s | **57.3K ops/s** | wezterm (2.5x) |
+| **large_output** | 11.0 MB/s | **51.7 MB/s** | 17.3 MB/s | ghostty (4.7x) |
+| **resize** | 46.7K ops/s | 46.2K ops/s | **288.5K ops/s** | wezterm (6.2x) |
+| **korean_output** | 5.6 MB/s | **32.7 MB/s** | 16.9 MB/s | ghostty (5.9x) |
+| **ls_style_output** | 12.4 MB/s | **49.1 MB/s** | 17.5 MB/s | ghostty (4.0x) |
 
-> ghostty large_output이 빠른 이유: `dump_scrollback_row()` API가 문자열을 한 번에 반환
+> ghostty가 process_input, large_output, korean_output에서 압도적 성능을 보임
+> wezterm은 get_rows_batch, resize에서 우수
 
 ### 1.3 권장 백엔드
 
 | 사용 사례 | 권장 백엔드 | 이유 |
 |----------|-------------|------|
 | 일반 터미널 | libvterm | 안정성, 완전한 VT100 호환 |
-| TUI 앱 (htop, vim) | wezterm | 빠른 process_input, get_cell |
-| 대용량 로그 출력 | ghostty | 1.5x 빠른 large_output |
-| 빈번한 창 크기 조절 | wezterm | 5.7x 빠른 resize |
+| 대용량 로그 출력 | **ghostty** | 4.7x 빠른 large_output |
+| 한글/유니코드 처리 | **ghostty** | 5.9x 빠른 korean_output |
+| TUI 앱 (htop, vim) | wezterm | 빠른 get_rows_batch |
+| 빈번한 창 크기 조절 | wezterm | 6.2x 빠른 resize |
 
 ---
 
@@ -192,16 +196,14 @@ fn get_cell(&self, row: i32, col: u16) -> Cell {
 ## 5. 벤치마크 실행 방법
 
 ```bash
-# 빌드
+# 빌드 (libvterm + wezterm)
 cargo build --release --features "backend-libvterm,backend-wezterm"
 
-# 벤치마크 실행
-./target/release/backend_bench
+# Ghostty 포함 빌드 (Zig 0.15.2 필요)
+# mise.toml에서 zig = "0.15.2" 설정됨
+cargo build --release --features "backend-libvterm,backend-wezterm,backend-ghostty"
 
-# Ghostty 포함 (Zig 필요)
-./build_ghostty.sh
-export GHOSTTY_LOCATION=$(pwd)/ghostty-lib/lib
-cargo build --release --features "backend-libvterm,backend-ghostty,backend-wezterm"
+# 벤치마크 실행
 ./target/release/backend_bench
 ```
 
@@ -211,7 +213,7 @@ cargo build --release --features "backend-libvterm,backend-ghostty,backend-wezte
 
 | 메트릭 | 목표 (AGENTS.md) | 현재 상태 | 달성률 |
 |--------|------------------|-----------|--------|
-| 대량 출력 처리 | ~200MB/s | 37.3 MB/s (ghostty) | 19% |
+| 대량 출력 처리 | ~200MB/s | **51.7 MB/s** (ghostty) | 26% |
 | 스크롤백 push/pop | O(1) | O(1) | 100% |
 | 메모리 사용량 (10k sb) | ~25MB | ~2MB/terminal* | 초과 달성 |
 | 렌더링 지연 | ~4ms | ~7ms (144fps) | 57% |

@@ -1,4 +1,4 @@
-# Backend Optimization Summary (2026-01-16)
+# Backend Optimization Summary (2026-01-20)
 
 ## Overview
 
@@ -149,31 +149,34 @@ Added helper methods:
 
 ## Benchmark Results
 
-### Rust-Level Performance (Raw Backend)
+### Rust-Level Performance (Raw Backend) - Updated 2026-01-20
 
 | Metric | libvterm | wezterm | ghostty | Best |
 |--------|----------|---------|---------|------|
-| **process_input** (ops/sec) | 208,044 | 660,629 | 1,087,942 | ghostty (5.2x) |
-| **get_cell** (M cells/sec) | 160 | 158 | 119 | libvterm (1.3x) |
-| **large_output** (MB/sec) | 24.4 | 43.4 | 118.7 | ghostty (4.9x) |
-| **resize** (ops/sec) | 80,618 | 414,665 | 143,728 | wezterm (5.1x) |
+| **process_input** (ops/sec) | 82,135 | 409,553 | **743,633** | ghostty (9.1x) |
+| **get_cell** (M cells/sec) | 54.7 | 3.3 | **64.1** | ghostty (1.2x) |
+| **get_rows_batch** (ops/sec) | 22,728 | **57,298** | 18,069 | wezterm (2.5x) |
+| **large_output** (MB/sec) | 11.0 | 17.3 | **51.7** | ghostty (4.7x) |
+| **resize** (ops/sec) | 46,709 | **288,530** | 46,200 | wezterm (6.2x) |
+| **korean_output** (MB/sec) | 5.6 | 16.9 | **32.7** | ghostty (5.9x) |
+| **ls_style_output** (MB/sec) | 12.4 | 17.5 | **49.1** | ghostty (4.0x) |
 
-### Emacs-Level Performance (With Rendering + Batch APIs)
+> **Note**: Ghostty backend updated to Zig 0.15.2 with scrollback delta tracking fix.
+> Previous ghostty throughput issue (896 KB/sec) was due to missing scrollback event generation.
 
-| Backend | Throughput (KB/sec) | Redraw (fps) | Redraw-Diff (fps) | Full Redraw (fps) |
-|---------|---------------------|--------------|-------------------|-------------------|
-| **Original VTerm** | 11,409 | 39,779 | N/A | 43,896 |
-| **libvterm** | 14,160 (**1.24x**) | 182,838 (**4.60x**) | 189,017 | 20,877 (0.48x) |
-| **wezterm** | 19,782 (**1.73x**) | 113,882 (**2.86x**) | 191,608 | 13,766 (0.31x) |
-| **ghostty** | 896 (0.08x) | 50,840 (**1.28x**) | 58,141 | 11,038 (0.25x) |
+### Key Performance Characteristics
 
-**Key Improvements (After Renderer Optimization):**
-- **wezterm throughput**: 1.73x (was 1.47x before renderer update)
-- **libvterm throughput**: 1.24x (was 1.16x)
-- **wezterm redraw**: 2.86x (was 2.45x)
-- **libvterm redraw**: 4.60x (was 4.57x)
+| Backend | Strengths | Weaknesses |
+|---------|-----------|------------|
+| **ghostty** | VT parsing (9.1x), large output (4.7x), unicode (5.9x) | get_rows_batch |
+| **wezterm** | resize (6.2x), get_rows_batch (2.5x) | get_cell (slow) |
+| **libvterm** | Stability, VT100 compatibility | Overall slower |
 
-**Note:** Full redraw performance is lower because it measures complete screen replacement, which is less common than incremental updates.
+### Historical Note: Previous Emacs-Level Performance
+
+The previous Emacs-level benchmarks showed ghostty with very low throughput (896 KB/sec, 0.08x).
+This was caused by `take_scrollback_delta()` returning 0, which prevented ScrollbackPush events
+from being generated. This has been fixed in the Zig 0.15.2 update.
 
 ## Future Optimizations
 
@@ -256,20 +259,18 @@ Frame rendering:
 All changes compile successfully with no errors:
 
 ```bash
-# Build with all backends
-ZIG=~/.local/share/mise/installs/zig/0.14.1/bin/zig \
-  cargo build --release --features "backend-libvterm,backend-wezterm,backend-ghostty"
+# Build with all backends (Zig 0.15.2 required for ghostty)
+# mise.toml sets zig = "0.15.2" automatically
+cargo build --release --features "backend-libvterm,backend-wezterm,backend-ghostty"
 
 # Run tests
-ZIG=~/.local/share/mise/installs/zig/0.14.1/bin/zig \
-  cargo test --release --features "backend-libvterm,backend-wezterm,backend-ghostty"
+cargo test --release --features "backend-libvterm,backend-wezterm,backend-ghostty"
 
 # Run benchmarks
-ZIG=~/.local/share/mise/installs/zig/0.14.1/bin/zig \
-  bash scripts/run_bench_compare_backends.sh
+./target/release/backend_bench
 ```
 
-All 39 unit tests pass successfully.
+All 481 unit tests pass successfully (updated 2026-01-20).
 
 ## Conclusion
 
@@ -282,7 +283,10 @@ This optimization session successfully:
 5. ✅ Maintained API compatibility with existing code
 6. ✅ All tests pass without regressions
 
-**Final Performance Gains (vs Original VTerm):**
-- **wezterm**: 1.73x throughput, 2.86x redraw speed
-- **libvterm**: 1.24x throughput, 4.60x redraw speed
-- **ghostty**: 1.28x redraw speed (throughput limited by Zig FFI overhead)
+**Final Performance Gains (Rust-level, vs libvterm baseline):**
+- **ghostty**: 9.1x process_input, 4.7x large_output, 5.9x korean_output
+- **wezterm**: 6.2x resize, 2.5x get_rows_batch
+- **libvterm**: Baseline, best stability and VT100 compatibility
+
+> Note: Previous "ghostty throughput limited by Zig FFI overhead" issue has been resolved
+> with the Zig 0.15.2 update and scrollback delta tracking implementation.

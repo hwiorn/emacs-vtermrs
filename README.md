@@ -38,10 +38,11 @@
 | Aspect | emacs-libvterm | vtermrs | Improvement |
 |--------|----------------|---------|-------------|
 | **Scrollback push** | O(n) memmove | O(1) ring buffer | 10-100x faster for large scrollback |
-| **Input processing** | 257K ops/s | 1.08M ops/s (wezterm) | **4.2x faster** |
-| **Large output** | 26.7 MB/s | 115.6 MB/s (ghostty) | **4.3x faster** |
+| **Input processing** | 82K ops/s | 744K ops/s (ghostty) | **9.1x faster** |
+| **Large output** | 11 MB/s | 51.7 MB/s (ghostty) | **4.7x faster** |
+| **Unicode/Korean** | 5.6 MB/s | 32.7 MB/s (ghostty) | **5.9x faster** |
 | **Base64 decode** | ~2 GB/s | 8-9 GB/s (SIMD) | **4x faster** |
-| **Resize** | 80K ops/s | 418K ops/s | **5.2x faster** |
+| **Resize** | 47K ops/s | 289K ops/s (wezterm) | **6.2x faster** |
 
 The original emacs-libvterm uses `memmove()` to shift the entire scrollback buffer on every new line, resulting in O(n) complexity. vtermrs uses a ring buffer with O(1) push/pop operations, eliminating this bottleneck entirely.
 
@@ -157,8 +158,8 @@ C-u M-x vtermrs
 | Backend | Performance | Stability | Notes |
 |---------|-------------|-----------|-------|
 | **libvterm** | Baseline | ✅ Production | C library, full VT100 support |
-| **wezterm** | 4x process_input | ✅ Production | Pure Rust, efficient VT parser |
-| **ghostty** | 4.3x large_output | ✅ Production | Zig-based, direct cell access |
+| **wezterm** | 6.2x resize | ✅ Production | Pure Rust, efficient VT parser |
+| **ghostty** | 9.1x process_input, 4.7x large_output | ✅ Production | Zig 0.15.2, fastest VT parsing |
 | **alacritty** | - | 🚧 Stub | API compatibility issues |
 
 ### Backend Selection
