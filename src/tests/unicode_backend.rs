@@ -84,6 +84,89 @@ mod unicode_tests {
         pub const COMBINING_MULTIPLE: &str = "o\u{0302}\u{0323}"; // ộ (o + circumflex + dot below)
         pub const PRECOMPOSED_ACUTE: &str = "é"; // precomposed é
 
+        // === CJK (Chinese, Japanese) - width 2 ===
+        pub const CHINESE_SIMPLE: &str = "中文"; // Chinese
+        pub const CHINESE_SENTENCE: &str = "你好世界"; // "Hello World"
+        pub const CHINESE_TRADITIONAL: &str = "繁體中文"; // Traditional Chinese
+        pub const JAPANESE_HIRAGANA: &str = "ひらがな"; // Hiragana
+        pub const JAPANESE_KATAKANA: &str = "カタカナ"; // Katakana
+        pub const JAPANESE_KANJI: &str = "漢字"; // Kanji
+        pub const JAPANESE_MIXED: &str = "日本語テスト"; // Mixed Japanese
+        pub const CJK_MIXED: &str = "中文한글日本語"; // Chinese + Korean + Japanese
+
+        // === Thai - complex script with combining marks ===
+        // Thai vowels and tone marks combine with consonants
+        pub const THAI_SIMPLE: &str = "ไทย"; // "Thai"
+        pub const THAI_HELLO: &str = "สวัสดี"; // "Hello" - has combining marks
+        pub const THAI_COMBINING: &str = "ก\u{0E31}"; // ก + sara i (combining vowel)
+        pub const THAI_TONE_MARKS: &str = "ม\u{0E49}า"; // má with tone mark
+        pub const THAI_COMPLEX: &str = "ภาษาไทย"; // "Thai language" - multiple combining
+
+        // === Vietnamese - Latin with many diacritics ===
+        // Vietnamese uses combining marks extensively
+        pub const VIETNAMESE_SIMPLE: &str = "Việt Nam";
+        pub const VIETNAMESE_HELLO: &str = "Xin chào"; // "Hello"
+        pub const VIETNAMESE_COMBINING: &str = "o\u{031B}\u{0323}"; // ợ (o + horn + dot below)
+        pub const VIETNAMESE_PRECOMPOSED: &str = "ợ"; // precomposed
+        pub const VIETNAMESE_ALL_TONES: &str = "à á ả ã ạ"; // a with all tone marks
+        pub const VIETNAMESE_COMPLEX: &str = "Tiếng Việt"; // "Vietnamese language"
+
+        // === Hindi/Devanagari - complex combining ===
+        pub const HINDI_SIMPLE: &str = "हिंदी"; // "Hindi"
+        pub const HINDI_HELLO: &str = "नमस्ते"; // "Namaste"
+        pub const HINDI_COMBINING: &str = "क\u{094D}ष"; // क्ष (ksha - conjunct)
+        pub const HINDI_VOWEL_SIGNS: &str = "क\u{093E}\u{0902}"; // कां (ka + aa + anusvara)
+
+        // === Arabic - RTL with complex shaping ===
+        pub const ARABIC_HELLO: &str = "مرحبا"; // "Hello"
+        pub const ARABIC_WORLD: &str = "العالم"; // "World"
+        pub const ARABIC_SENTENCE: &str = "مرحبا بالعالم"; // "Hello World"
+        pub const ARABIC_NUMBERS: &str = "١٢٣٤٥"; // Arabic-Indic numerals
+        pub const ARABIC_MIXED: &str = "Hello مرحبا 123"; // Mixed LTR/RTL/numbers
+
+        // === Hebrew - RTL ===
+        pub const HEBREW_HELLO: &str = "שלום"; // "Shalom"
+        pub const HEBREW_WORLD: &str = "עולם"; // "World"
+        pub const HEBREW_VOWELS: &str = "שָׁלוֹם"; // With vowel points (nikkud)
+
+        // === Russian/Cyrillic ===
+        pub const RUSSIAN_SIMPLE: &str = "Русский"; // "Russian"
+        pub const RUSSIAN_HELLO: &str = "Привет"; // "Hello"
+        pub const RUSSIAN_MIXED: &str = "Hello Привет World";
+
+        // === Greek ===
+        pub const GREEK_SIMPLE: &str = "Ελληνικά"; // "Greek"
+        pub const GREEK_HELLO: &str = "Γειά σου"; // "Hello"
+        pub const GREEK_COMBINING: &str = "α\u{0301}"; // α with acute
+
+        // === Tamil - complex South Indian script ===
+        pub const TAMIL_SIMPLE: &str = "தமிழ்"; // "Tamil"
+        pub const TAMIL_HELLO: &str = "வணக்கம்"; // "Hello"
+        pub const TAMIL_COMBINING: &str = "க\u{0BCD}"; // க் (ka + pulli)
+
+        // === Bengali ===
+        pub const BENGALI_SIMPLE: &str = "বাংলা"; // "Bengali"
+        pub const BENGALI_HELLO: &str = "নমস্কার"; // "Hello"
+
+        // === Georgian ===
+        pub const GEORGIAN_SIMPLE: &str = "ქართული"; // "Georgian"
+        pub const GEORGIAN_HELLO: &str = "გამარჯობა"; // "Hello"
+
+        // === Armenian ===
+        pub const ARMENIAN_SIMPLE: &str = "Հայերեն"; // "Armenian"
+        pub const ARMENIAN_HELLO: &str = "Բdelays"; // "Hello"
+
+        // === Mixed scripts in single line ===
+        pub const MIXED_CJK_LATIN: &str = "Hello中文World한글End";
+        pub const MIXED_ALL_SCRIPTS: &str = "En中한ไทยहिंदीعربي";
+        pub const MIXED_RTL_LTR: &str = "ABC مرحبا DEF שלום GHI";
+
+        // === Width edge cases ===
+        // Ambiguous width characters (can be narrow or wide depending on context)
+        pub const AMBIGUOUS_WIDTH: &str = "①②③"; // Circled numbers
+        pub const FULLWIDTH_LATIN: &str = "ＡＢＣ"; // Fullwidth ASCII (width 2)
+        pub const HALFWIDTH_KATAKANA: &str = "ｱｲｳ"; // Halfwidth katakana (width 1)
+
         // Special Unicode
         pub const BOX_DRAWING: &str = "┌─┐│ │└─┘";
         pub const MATH_SYMBOLS: &str = "∑∏∫∂∇";
@@ -130,6 +213,164 @@ mod unicode_tests {
         pub const COMBINING_BOMB_10: &str =
             "Z\u{0300}\u{0301}\u{0302}\u{0303}\u{0304}\u{0305}\u{0306}\u{0307}\u{0308}\u{0309}";
         pub const COMBINING_BOMB_20: &str = "Z\u{0300}\u{0301}\u{0302}\u{0303}\u{0304}\u{0305}\u{0306}\u{0307}\u{0308}\u{0309}\u{030A}\u{030B}\u{030C}\u{030D}\u{030E}\u{030F}\u{0310}\u{0311}\u{0312}\u{0313}";
+
+        // === Terminal-breaking width edge cases ===
+
+        // Wide char at column boundary - causes wrap or truncation issues
+        pub fn wide_char_at_col_79() -> String {
+            "A".repeat(79) + "가" // Wide char starts at col 79, needs col 80 too
+        }
+        pub fn wide_char_at_col_78() -> String {
+            "A".repeat(78) + "가" // Wide char fits exactly at cols 78-79
+        }
+        pub fn wide_char_at_col_80() -> String {
+            "A".repeat(80) + "가" // Wide char after line wrap
+        }
+
+        // Multiple wide chars causing complex wrapping
+        pub fn alternating_wide_narrow() -> String {
+            "A가B나C다D라E마".to_string() // Alternating width 1 and 2
+        }
+
+        // Thai combining at line boundary
+        pub fn thai_combining_at_boundary() -> String {
+            "A".repeat(78) + "ก\u{0E31}" // Thai with combining vowel at boundary
+        }
+
+        // Vietnamese combining at line boundary
+        pub fn vietnamese_at_boundary() -> String {
+            "A".repeat(77) + "o\u{031B}\u{0323}" // ợ at boundary (base + 2 combining)
+        }
+
+        // Arabic at line boundary (RTL complexity)
+        pub fn arabic_at_boundary() -> String {
+            "A".repeat(75) + "مرحبا" // Arabic word at end
+        }
+
+        // === Grapheme cluster edge cases ===
+
+        // Emoji with skin tone modifier at boundary
+        pub fn emoji_skin_tone_boundary() -> String {
+            "A".repeat(78) + "👋🏻" // Wave + skin tone (2 codepoints, 1 grapheme)
+        }
+
+        // ZWJ emoji sequence at boundary
+        pub fn emoji_zwj_boundary() -> String {
+            "A".repeat(70) + "👨‍👩‍👧‍👦" // Family emoji (7 codepoints, 1 grapheme)
+        }
+
+        // Flag emoji at boundary (regional indicators)
+        pub fn flag_emoji_boundary() -> String {
+            "A".repeat(78) + "🇰🇷" // Korean flag (2 codepoints, 1 grapheme)
+        }
+
+        // === Cursor positioning issues ===
+
+        // Wide char then cursor back - should land on wide char start
+        pub const WIDE_THEN_BACK: &str = "가\x1b[D"; // Print wide, move back 1
+        pub const WIDE_THEN_BACK2: &str = "가\x1b[2D"; // Print wide, move back 2
+
+        // Overwrite half of wide char - should clear entire wide char
+        pub const OVERWRITE_WIDE_HALF: &str = "가\x1b[DX"; // Wide char, back, overwrite
+
+        // Insert in middle of wide char
+        pub const INSERT_IN_WIDE: &str = "가\x1b[D\x1b[@X"; // Wide, back, insert mode, X
+
+        // Delete half of wide char
+        pub const DELETE_WIDE_HALF: &str = "가\x1b[D\x1b[P"; // Wide, back, delete char
+
+        // === Line editing with wide chars ===
+
+        // Erase from cursor with wide char
+        pub const ERASE_WIDE_FROM_CURSOR: &str = "가나다\x1b[2D\x1b[K"; // Wide chars, back 2, erase to EOL
+
+        // Erase to cursor with wide char
+        pub const ERASE_WIDE_TO_CURSOR: &str = "가나다\x1b[2D\x1b[1K"; // Wide chars, back 2, erase to cursor
+
+        // Insert line with wide chars
+        pub const INSERT_LINE_WIDE: &str = "가나다\r\n라마바\x1b[A\x1b[L"; // Two lines, up, insert line
+
+        // Delete line with wide chars
+        pub const DELETE_LINE_WIDE: &str = "가나다\r\n라마바\x1b[A\x1b[M"; // Two lines, up, delete line
+
+        // === Scroll region with wide chars ===
+
+        pub const SCROLL_REGION_WIDE: &str = "\x1b[2;5r가나다라마\x1b[5;1H\n"; // Set region, fill, scroll
+
+        // === Tab stops with wide chars ===
+
+        pub const TAB_AFTER_WIDE: &str = "가\tB"; // Wide char then tab
+        pub const TAB_BEFORE_WIDE: &str = "A\t가"; // Tab then wide char
+        pub const WIDE_TAB_BOUNDARY: &str = "AAAAAA\t가"; // Tab near boundary then wide
+
+        // === Combining marks edge cases ===
+
+        // Combining mark without base (orphan)
+        pub const ORPHAN_COMBINING: &str = "\u{0301}ABC"; // Acute accent without base
+        pub const ORPHAN_COMBINING_MID: &str = "AB\u{0301}C"; // Orphan in middle (combines with B)
+
+        // Multiple combining on wide char
+        pub const WIDE_WITH_COMBINING: &str = "가\u{0301}"; // Korean + acute (unusual but valid)
+
+        // Combining after space
+        pub const SPACE_COMBINING: &str = " \u{0301}"; // Space + combining (valid grapheme)
+
+        // === Normalization issues ===
+
+        // Same visual, different bytes (NFC vs NFD)
+        pub const NORMALIZE_NFC: &str = "é"; // U+00E9 (precomposed)
+        pub const NORMALIZE_NFD: &str = "e\u{0301}"; // U+0065 U+0301 (decomposed)
+
+        // Korean Jamo vs Syllable
+        pub const KOREAN_JAMO: &str = "\u{1100}\u{1161}\u{11A8}"; // 각 (Jamo)
+        pub const KOREAN_SYLLABLE: &str = "각"; // U+AC01 (precomposed syllable)
+
+        // === Terminal state corruption attempts ===
+
+        // Incomplete escape in middle of wide char sequence
+        pub const INCOMPLETE_ESC_WIDE: &str = "가\x1b나"; // Wide, incomplete ESC, wide
+
+        // Mode switch during wide char output
+        pub const MODE_SWITCH_WIDE: &str = "가\x1b[4h나\x1b[4l다"; // Wide, insert mode, wide, replace mode, wide
+
+        // Character set switch with wide chars
+        pub const CHARSET_SWITCH_WIDE: &str = "가\x1b(0lqk\x1b(B나"; // Wide, line drawing, wide
+
+        // === Memory/buffer edge cases ===
+
+        // Very long line of wide chars (buffer overflow potential)
+        pub fn long_wide_line() -> String {
+            "가".repeat(1000) // 2000 columns worth
+        }
+
+        // Rapid alternating width (cache thrashing)
+        pub fn rapid_width_change() -> String {
+            "A가B나C다D라E마F바G사H아I자J차K카L타M파N하".repeat(10)
+        }
+
+        // Many small grapheme clusters
+        pub fn many_graphemes() -> String {
+            "e\u{0301}".repeat(500) // 500 é characters (decomposed)
+        }
+
+        // === Real-world problematic patterns ===
+
+        // ls -la with CJK filenames
+        pub const LS_CJK: &str = "-rw-r--r--  1 user staff  1234 Jan 20 12:00 文件名.txt\r\n-rw-r--r--  1 user staff  5678 Jan 20 12:01 ファイル.md";
+
+        // git log with mixed scripts
+        pub const GIT_LOG_MIXED: &str = "abc1234 feat: 한글 커밋 메시지\r\ndef5678 fix: 中文提交信息\r\nghi9012 docs: 日本語コミット";
+
+        // Path with combining characters
+        pub const PATH_COMBINING: &str = "/home/user/Café/naïve/résumé.txt";
+
+        // Prompt with emoji and wide chars
+        pub const PROMPT_EMOJI_WIDE: &str = "🚀 ~/프로젝트 ❯ ";
+
+        // Progress bar with wide chars
+        pub fn progress_bar_wide() -> String {
+            format!("진행: [{}{}] 50%", "█".repeat(25), "░".repeat(25))
+        }
 
         // Emoji edge cases
         pub const EMOJI_VARIATION_TEXT: &str = "☺\u{FE0E}"; // Text presentation selector
@@ -1780,6 +2021,548 @@ mod unicode_tests {
                             stringify!($backend_name)
                         );
                     }
+                }
+
+                // ==================== CJK Script Tests ====================
+
+                #[test]
+                fn test_chinese_simple() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, CHINESE_SIMPLE, 0);
+                    let text = extract_row_text(&cells);
+                    assert!(
+                        text.contains("中文"),
+                        "{}: Chinese should be preserved, got '{}'",
+                        stringify!($backend_name),
+                        text.trim()
+                    );
+                }
+
+                #[test]
+                fn test_japanese_mixed() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, JAPANESE_MIXED, 0);
+                    let text = extract_row_text(&cells);
+                    assert!(
+                        text.contains("日本語"),
+                        "{}: Japanese should be preserved, got '{}'",
+                        stringify!($backend_name),
+                        text.trim()
+                    );
+                }
+
+                #[test]
+                fn test_cjk_mixed() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, CJK_MIXED, 0);
+                    let text = extract_row_text(&cells);
+                    assert!(
+                        text.contains("中文") && text.contains("한글") && text.contains("日本語"),
+                        "{}: Mixed CJK should be preserved, got '{}'",
+                        stringify!($backend_name),
+                        text.trim()
+                    );
+                }
+
+                // ==================== Thai Script Tests ====================
+
+                #[test]
+                fn test_thai_simple() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, THAI_SIMPLE, 0);
+                    let non_empty = count_non_empty_cells(&cells);
+                    assert!(
+                        non_empty >= 1,
+                        "{}: Thai should produce output",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_thai_combining() {
+                    let mut backend = create_backend();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let cells = process_and_get_row(&mut backend, THAI_COMBINING, 0);
+                        let _ = extract_row_text(&cells);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: Thai combining should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_thai_complex() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, THAI_COMPLEX, 0);
+                    let non_empty = count_non_empty_cells(&cells);
+                    assert!(
+                        non_empty >= 1,
+                        "{}: Thai complex should produce output",
+                        stringify!($backend_name)
+                    );
+                }
+
+                // ==================== Vietnamese Tests ====================
+
+                #[test]
+                fn test_vietnamese_simple() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, VIETNAMESE_SIMPLE, 0);
+                    let text = extract_row_text(&cells);
+                    assert!(
+                        text.contains("Vi") && text.contains("Nam"),
+                        "{}: Vietnamese should be preserved, got '{}'",
+                        stringify!($backend_name),
+                        text.trim()
+                    );
+                }
+
+                #[test]
+                fn test_vietnamese_combining() {
+                    let mut backend = create_backend();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let cells = process_and_get_row(&mut backend, VIETNAMESE_COMBINING, 0);
+                        let _ = extract_row_text(&cells);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: Vietnamese combining should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_vietnamese_all_tones() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, VIETNAMESE_ALL_TONES, 0);
+                    let non_empty = count_non_empty_cells(&cells);
+                    assert!(
+                        non_empty >= 5,
+                        "{}: Vietnamese tones should produce output",
+                        stringify!($backend_name)
+                    );
+                }
+
+                // ==================== Hindi/Devanagari Tests ====================
+
+                #[test]
+                fn test_hindi_simple() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, HINDI_SIMPLE, 0);
+                    let non_empty = count_non_empty_cells(&cells);
+                    assert!(
+                        non_empty >= 1,
+                        "{}: Hindi should produce output",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_hindi_combining() {
+                    let mut backend = create_backend();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let cells = process_and_get_row(&mut backend, HINDI_COMBINING, 0);
+                        let _ = extract_row_text(&cells);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: Hindi conjunct should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                // ==================== Other Script Tests ====================
+
+                #[test]
+                fn test_russian_simple() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, RUSSIAN_SIMPLE, 0);
+                    let text = extract_row_text(&cells);
+                    assert!(
+                        text.contains("Русский"),
+                        "{}: Russian should be preserved, got '{}'",
+                        stringify!($backend_name),
+                        text.trim()
+                    );
+                }
+
+                #[test]
+                fn test_greek_combining() {
+                    let mut backend = create_backend();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let cells = process_and_get_row(&mut backend, GREEK_COMBINING, 0);
+                        let _ = extract_row_text(&cells);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: Greek combining should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_tamil_combining() {
+                    let mut backend = create_backend();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let cells = process_and_get_row(&mut backend, TAMIL_COMBINING, 0);
+                        let _ = extract_row_text(&cells);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: Tamil combining should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                // ==================== Width Edge Cases ====================
+
+                #[test]
+                fn test_fullwidth_latin() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, FULLWIDTH_LATIN, 0);
+                    let text = extract_row_text(&cells);
+                    assert!(
+                        !text.trim().is_empty(),
+                        "{}: Fullwidth Latin should produce output",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_halfwidth_katakana() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, HALFWIDTH_KATAKANA, 0);
+                    let text = extract_row_text(&cells);
+                    assert!(
+                        !text.trim().is_empty(),
+                        "{}: Halfwidth Katakana should produce output",
+                        stringify!($backend_name)
+                    );
+                }
+
+                // ==================== Terminal-Breaking Edge Cases ====================
+
+                #[test]
+                fn test_wide_char_boundary_cases() {
+                    let mut backend = create_backend();
+                    let inputs = [
+                        test_data::wide_char_at_col_79(),
+                        test_data::wide_char_at_col_78(),
+                        test_data::wide_char_at_col_80(),
+                        test_data::alternating_wide_narrow(),
+                    ];
+                    for input in &inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            let _ = backend.get_screen_line(0);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: Wide char boundary case should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_combining_at_boundary() {
+                    let mut backend = create_backend();
+                    let inputs = [
+                        test_data::thai_combining_at_boundary(),
+                        test_data::vietnamese_at_boundary(),
+                        test_data::arabic_at_boundary(),
+                    ];
+                    for input in &inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            let _ = backend.get_screen_line(0);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: Combining at boundary should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_emoji_at_boundary() {
+                    let mut backend = create_backend();
+                    let inputs = [
+                        test_data::emoji_skin_tone_boundary(),
+                        test_data::emoji_zwj_boundary(),
+                        test_data::flag_emoji_boundary(),
+                    ];
+                    for input in &inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            let _ = backend.get_screen_line(0);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: Emoji at boundary should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_cursor_with_wide_chars() {
+                    let mut backend = create_backend();
+                    let inputs = [
+                        WIDE_THEN_BACK,
+                        WIDE_THEN_BACK2,
+                        OVERWRITE_WIDE_HALF,
+                        INSERT_IN_WIDE,
+                        DELETE_WIDE_HALF,
+                    ];
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            let _ = backend.get_screen_line(0);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: Cursor with wide chars should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_line_editing_wide_chars() {
+                    let mut backend = create_backend();
+                    let inputs = [
+                        ERASE_WIDE_FROM_CURSOR,
+                        ERASE_WIDE_TO_CURSOR,
+                        INSERT_LINE_WIDE,
+                        DELETE_LINE_WIDE,
+                    ];
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            let _ = backend.get_screen_line(0);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: Line editing with wide chars should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_tab_with_wide_chars() {
+                    let mut backend = create_backend();
+                    let inputs = [TAB_AFTER_WIDE, TAB_BEFORE_WIDE, WIDE_TAB_BOUNDARY];
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            let _ = backend.get_screen_line(0);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: Tab with wide chars should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_orphan_combining_marks() {
+                    let mut backend = create_backend();
+                    let inputs = [ORPHAN_COMBINING, ORPHAN_COMBINING_MID, SPACE_COMBINING];
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            let _ = backend.get_screen_line(0);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: Orphan combining marks should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_wide_char_with_combining() {
+                    let mut backend = create_backend();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                        backend
+                            .process_input(WIDE_WITH_COMBINING.as_bytes())
+                            .unwrap();
+                        let _ = backend.get_screen_line(0);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: Wide char with combining should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_normalization_forms() {
+                    let mut backend = create_backend();
+                    let nfc_cells = process_and_get_row(&mut backend, NORMALIZE_NFC, 0);
+                    let nfc_text = extract_row_text(&nfc_cells);
+
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    let nfd_cells = process_and_get_row(&mut backend, NORMALIZE_NFD, 0);
+                    let nfd_text = extract_row_text(&nfd_cells);
+
+                    assert!(
+                        !nfc_text.trim().is_empty() && !nfd_text.trim().is_empty(),
+                        "{}: Both NFC and NFD should produce output",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_korean_jamo_vs_syllable() {
+                    let mut backend = create_backend();
+                    let jamo_cells = process_and_get_row(&mut backend, KOREAN_JAMO, 0);
+                    let jamo_non_empty = count_non_empty_cells(&jamo_cells);
+
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    let syllable_cells = process_and_get_row(&mut backend, KOREAN_SYLLABLE, 0);
+                    let syllable_non_empty = count_non_empty_cells(&syllable_cells);
+
+                    assert!(
+                        jamo_non_empty >= 1 && syllable_non_empty >= 1,
+                        "{}: Both Jamo and Syllable should produce output",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_terminal_state_corruption() {
+                    let mut backend = create_backend();
+                    let inputs = [INCOMPLETE_ESC_WIDE, MODE_SWITCH_WIDE, CHARSET_SWITCH_WIDE];
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            let _ = backend.get_screen_line(0);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: Terminal state corruption attempt should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_long_wide_line() {
+                    let mut backend = create_backend();
+                    let input = test_data::long_wide_line();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                        backend.process_input(input.as_bytes()).unwrap();
+                        for row in 0..24 {
+                            let _ = backend.get_screen_line(row);
+                        }
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: Long wide line should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_rapid_width_change() {
+                    let mut backend = create_backend();
+                    let input = test_data::rapid_width_change();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                        backend.process_input(input.as_bytes()).unwrap();
+                        let _ = backend.get_screen_line(0);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: Rapid width change should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_many_graphemes() {
+                    let mut backend = create_backend();
+                    let input = test_data::many_graphemes();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                        backend.process_input(input.as_bytes()).unwrap();
+                        let _ = backend.get_screen_line(0);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: Many graphemes should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_real_world_ls_cjk() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, LS_CJK, 0);
+                    let text = extract_row_text(&cells);
+                    assert!(
+                        text.contains("rw") || text.contains("文件"),
+                        "{}: ls with CJK should produce output, got '{}'",
+                        stringify!($backend_name),
+                        text.trim()
+                    );
+                }
+
+                #[test]
+                fn test_real_world_git_log() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, GIT_LOG_MIXED, 0);
+                    let text = extract_row_text(&cells);
+                    assert!(
+                        text.contains("feat") || text.contains("한글"),
+                        "{}: git log with mixed scripts should produce output, got '{}'",
+                        stringify!($backend_name),
+                        text.trim()
+                    );
+                }
+
+                #[test]
+                fn test_real_world_prompt() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, PROMPT_EMOJI_WIDE, 0);
+                    let text = extract_row_text(&cells);
+                    assert!(
+                        !text.trim().is_empty(),
+                        "{}: Prompt with emoji should produce output",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_real_world_progress_bar() {
+                    let mut backend = create_backend();
+                    let input = test_data::progress_bar_wide();
+                    let cells = process_and_get_row(&mut backend, &input, 0);
+                    let text = extract_row_text(&cells);
+                    assert!(
+                        text.contains("진행") || text.contains("█"),
+                        "{}: Progress bar should produce output, got '{}'",
+                        stringify!($backend_name),
+                        text.trim()
+                    );
                 }
             }
         };
