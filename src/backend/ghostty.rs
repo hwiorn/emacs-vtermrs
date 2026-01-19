@@ -520,41 +520,14 @@ impl VtBackend for GhosttyBackend {
     }
 
     fn get_screen_cell(&self, row: u16, col: u16) -> Cell {
-        if row >= self.rows {
+        if row >= self.rows || col >= self.cols {
             return Cell::new(' ');
         }
-
-        let cell_data = self.terminal.get_cell_at(row, col);
-
-        let fg = self.normalize_color(cell_data.fg.r, cell_data.fg.g, cell_data.fg.b, true);
-        let bg = self.normalize_color(cell_data.bg.r, cell_data.bg.g, cell_data.bg.b, false);
-
-        let mut attrs = CellAttrs::empty();
-        if cell_data.flags & 0x02 != 0 {
-            attrs |= CellAttrs::BOLD;
-        }
-        if cell_data.flags & 0x04 != 0 {
-            attrs |= CellAttrs::ITALIC;
-        }
-        if cell_data.flags & 0x08 != 0 {
-            attrs |= CellAttrs::UNDERLINE;
-        }
-        if cell_data.flags & 0x01 != 0 {
-            attrs |= CellAttrs::REVERSE;
-        }
-        if cell_data.flags & 0x40 != 0 {
-            attrs |= CellAttrs::STRIKE;
-        }
-
-        let mut chars = ['\0'; 6];
-        chars[0] = cell_data.char;
-        Cell {
-            chars,
-            char_count: 1,
-            width: cell_data.width,
-            fg,
-            bg,
-            attrs,
+        let batch = self.get_screen_rows_batch(row, row + 1);
+        if batch.is_empty() || col as usize >= batch[0].len() {
+            Cell::new(' ')
+        } else {
+            batch[0][col as usize].clone()
         }
     }
 
@@ -623,7 +596,6 @@ impl VtBackend for GhosttyBackend {
             .chunks(cols as usize)
             .map(|row_cells| {
                 let mut result = Vec::with_capacity(row_cells.len());
-                let mut skip_next = false;
 
                 for cell_data in row_cells.iter() {
                     let fg =
@@ -651,20 +623,10 @@ impl VtBackend for GhosttyBackend {
                     let mut chars = ['\0'; 6];
                     chars[0] = cell_data.char;
 
-                    let width = if skip_next {
-                        skip_next = false;
-                        0
-                    } else {
-                        if cell_data.width > 1 {
-                            skip_next = true;
-                        }
-                        cell_data.width
-                    };
-
                     result.push(Cell {
                         chars,
-                        char_count: if width == 0 { 0 } else { 1 },
-                        width,
+                        char_count: if cell_data.char == '\0' { 0 } else { 1 },
+                        width: cell_data.width,
                         fg,
                         bg,
                         attrs,
@@ -704,6 +666,10 @@ impl VtBackend for GhosttyBackend {
         false
     }
 
+    fn is_alt_screen(&self) -> bool {
+        false
+    }
+
     fn get_title(&self) -> Option<String> {
         None
     }
@@ -733,6 +699,14 @@ impl VtBackend for GhosttyBackend {
 
     fn get_cols(&self) -> u16 {
         self.cols
+    }
+
+    fn get_screen_rows_batch(&self, _start_row: u16, _end_row: u16) -> Vec<Vec<Cell>> {
+        vec![vec![Cell::new(' '); self.cols as usize]; (_end_row - _start_row) as usize]
+    }
+
+    fn get_screen_line(&self, _row: u16) -> Vec<Cell> {
+        vec![Cell::new(' '); self.cols as usize]
     }
 }
 

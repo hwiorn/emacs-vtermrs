@@ -818,6 +818,8 @@ impl BatchRenderer {
         row_cells: &[Cell],
         cols: u16,
     ) -> (String, Vec<(usize, usize, Color, Color, CellAttrs)>) {
+        use unicode_width::UnicodeWidthChar;
+
         let mut text = String::with_capacity(cols as usize);
         let mut spans: Vec<(usize, usize, Color, Color, CellAttrs)> = Vec::new();
 
@@ -829,12 +831,25 @@ impl BatchRenderer {
         let mut last_attrs = CellAttrs::empty();
         let mut first_cell = true;
 
+        let mut skip_next = false;
         while col < row_cells.len() && col < cols as usize {
             let cell = &row_cells[col];
 
+            // Skip continuation cells: width=0 only
             if cell.width == 0 {
                 col += 1;
                 continue;
+            }
+
+            // If previous was wide char, check if this is a continuation cell
+            if skip_next {
+                skip_next = false;
+                // Only skip if this looks like a true continuation cell (char_count=0 or null char)
+                if cell.char_count == 0 || (cell.char_count == 1 && cell.chars[0] == '\0') {
+                    col += 1;
+                    continue;
+                }
+                // Otherwise, it's a real character (including space) - don't skip
             }
 
             if !first_cell && (cell.fg != last_fg || cell.bg != last_bg || cell.attrs != last_attrs)
@@ -868,17 +883,22 @@ impl BatchRenderer {
                     };
                     text.push(ch);
                     pos += ch.len_utf8();
+                    if i == 0 && ch.width().unwrap_or(1) > 1 {
+                        skip_next = true;
+                    }
                 }
             }
 
-            col += cell.width as usize;
+            col += 1;
         }
 
         if pos > span_start {
             spans.push((span_start, pos, last_fg, last_bg, last_attrs));
         }
 
-        normalize_text_with_spans(&text, spans)
+        let (normalized_text, normalized_spans) = normalize_text_with_spans(&text, spans);
+
+        (normalized_text, normalized_spans)
     }
 
     fn delete_overlays_in_region(&self, env: &Env, start_row: i32, end_row: i32) -> Result<()> {
@@ -1013,17 +1033,25 @@ impl BatchRenderer {
         let mut last_attrs = row_cells[0].attrs;
         let mut first_cell = true;
 
+        let mut skip_next = false;
         while col < row_cells.len() && col < cols as usize {
             let cell = &row_cells[col];
 
-            // If the cell contains Hangul Jamo, force step to 1 to collect all jamos.
-            // Otherwise, use the cell's width (skipping continuation cells).
-            let is_jamo = cell.char_count > 0 && is_hangul_jamo(cell.chars[0]);
-
-            // Skip continuation cells (width=0) for wide characters
-            if !is_jamo && cell.width == 0 {
+            // Skip continuation cells: width=0 only
+            if cell.width == 0 {
                 col += 1;
                 continue;
+            }
+
+            // If previous was wide char, check if this is a continuation cell
+            if skip_next {
+                skip_next = false;
+                // Only skip if this looks like a true continuation cell (char_count=0 or null char)
+                if cell.char_count == 0 || (cell.char_count == 1 && cell.chars[0] == '\0') {
+                    col += 1;
+                    continue;
+                }
+                // Otherwise, it's a real character (including space) - don't skip
             }
 
             if !first_cell && (cell.fg != last_fg || cell.bg != last_bg || cell.attrs != last_attrs)
@@ -1045,38 +1073,32 @@ impl BatchRenderer {
             last_attrs = cell.attrs;
             first_cell = false;
 
-            let mut actual_width = 0usize;
             if cell.char_count == 0 {
                 text.push(' ');
-                actual_width = 1;
             } else {
                 for i in 0..cell.char_count as usize {
                     if cell.chars[i] != '\0' {
                         text.push(cell.chars[i]);
                         if i == 0 {
-                            // Use unicode_width to determine how many terminal columns to skip
                             use unicode_width::UnicodeWidthChar;
-                            actual_width = cell.chars[i].width().unwrap_or(1);
+                            if cell.chars[i].width().unwrap_or(1) > 1 {
+                                skip_next = true;
+                            }
                         }
                     }
                 }
             }
             byte_pos = text.len();
 
-            // Ensure we skip the correct number of columns based on the character's display width.
-            // This prevents the "spaced out" (한 글자씩 띄어짐) issue by skipping the
-            // backend's placeholder/continuation cells.
-            col += actual_width.max(cell.width as usize).max(1);
+            col += 1;
         }
 
         if byte_pos > span_start {
             spans.push((span_start, byte_pos, last_fg, last_bg, last_attrs));
         }
 
-        // Final NFC normalization to handle any remaining NFD characters from backends
         let normalized_text: String = text.nfc().collect();
 
-        // Phase 3: Single insert for entire line text
         let start_pos: i64 = env.call("point", [])?.into_rust()?;
         env.call("insert", [normalized_text.as_str().into_lisp(env)?])?;
 

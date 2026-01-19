@@ -759,5 +759,110 @@ mod unicode_tests {
                 ghostty_text.trim()
             );
         }
+
+        #[test]
+        fn test_wide_char_followed_by_space() {
+            let mut libvterm = LibvtermBackend::new(ROWS, COLS).unwrap();
+            let mut ghostty = GhosttyBackend::new(ROWS, COLS).unwrap();
+
+            // "무제 폴더" - wide chars followed by real space
+            let input = "무제 폴더";
+
+            libvterm.process_input(b"\x1b[2J\x1b[H").unwrap();
+            libvterm.process_input(input.as_bytes()).unwrap();
+            let libvterm_cells = libvterm.get_screen_line(0);
+            let libvterm_text = extract_row_text(&libvterm_cells);
+
+            ghostty.process_input(b"\x1b[2J\x1b[H").unwrap();
+            ghostty.process_input(input.as_bytes()).unwrap();
+            let ghostty_cells = ghostty.get_screen_line(0);
+            let ghostty_text = extract_row_text(&ghostty_cells);
+
+            // Both should preserve the space between words
+            assert!(
+                libvterm_text.contains("무제 폴더"),
+                "libvterm: space between wide chars should be preserved, got '{}'",
+                libvterm_text.trim()
+            );
+            assert!(
+                ghostty_text.contains("무제 폴더"),
+                "ghostty: space between wide chars should be preserved, got '{}'",
+                ghostty_text.trim()
+            );
+        }
+
+        #[test]
+        fn test_mixed_width_with_spaces() {
+            let mut libvterm = LibvtermBackend::new(ROWS, COLS).unwrap();
+            let mut ghostty = GhosttyBackend::new(ROWS, COLS).unwrap();
+
+            // "LG하이텔레v1" - ASCII + wide chars mixed
+            let input = "LG하이텔레v1";
+
+            libvterm.process_input(b"\x1b[2J\x1b[H").unwrap();
+            libvterm.process_input(input.as_bytes()).unwrap();
+            let libvterm_cells = libvterm.get_screen_line(0);
+            let libvterm_text = extract_row_text(&libvterm_cells);
+
+            ghostty.process_input(b"\x1b[2J\x1b[H").unwrap();
+            ghostty.process_input(input.as_bytes()).unwrap();
+            let ghostty_cells = ghostty.get_screen_line(0);
+            let ghostty_text = extract_row_text(&ghostty_cells);
+
+            assert_eq!(
+                libvterm_text.trim(),
+                ghostty_text.trim(),
+                "Mixed width text should match: libvterm='{}' vs ghostty='{}'",
+                libvterm_text.trim(),
+                ghostty_text.trim()
+            );
+
+            // Verify all characters are present
+            assert!(
+                ghostty_text.contains("LG")
+                    && ghostty_text.contains("하이텔레")
+                    && ghostty_text.contains("v1"),
+                "ghostty: all parts should be present, got '{}'",
+                ghostty_text.trim()
+            );
+        }
+
+        #[test]
+        fn test_ls_style_output_with_korean() {
+            let mut libvterm = LibvtermBackend::new(ROWS, COLS).unwrap();
+            let mut ghostty = GhosttyBackend::new(ROWS, COLS).unwrap();
+
+            // Simulates ls -l output with Korean filename
+            let input = "-rw-r--r--  1 user  staff  1234 Jan 19 12:00 무제 폴더";
+
+            libvterm.process_input(b"\x1b[2J\x1b[H").unwrap();
+            libvterm.process_input(input.as_bytes()).unwrap();
+            let libvterm_cells = libvterm.get_screen_line(0);
+            let libvterm_text = extract_row_text(&libvterm_cells);
+
+            ghostty.process_input(b"\x1b[2J\x1b[H").unwrap();
+            ghostty.process_input(input.as_bytes()).unwrap();
+            let ghostty_cells = ghostty.get_screen_line(0);
+            let ghostty_text = extract_row_text(&ghostty_cells);
+
+            // Both should preserve the full filename with space
+            assert!(
+                libvterm_text.contains("무제 폴더"),
+                "libvterm: Korean filename with space should be preserved, got '{}'",
+                libvterm_text.trim()
+            );
+            assert!(
+                ghostty_text.contains("무제 폴더"),
+                "ghostty: Korean filename with space should be preserved, got '{}'",
+                ghostty_text.trim()
+            );
+
+            // Verify permissions and other parts are present
+            assert!(
+                ghostty_text.contains("-rw-r--r--"),
+                "ghostty: permissions should be present, got '{}'",
+                ghostty_text.trim()
+            );
+        }
     }
 }

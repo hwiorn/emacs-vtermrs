@@ -136,6 +136,101 @@ fn bench_resize<B: VtBackend>(name: &str) {
     );
 }
 
+fn bench_korean_output<B: VtBackend>(name: &str) {
+    let mut backend = B::new(ROWS, COLS).expect("Failed to create backend");
+
+    // Korean text with spaces (the pattern that caused the bug)
+    let korean_data =
+        "무제 폴더\r\nLG하이텔레v1_prompt.xlsx\r\n한글 테스트 파일.txt\r\n".as_bytes();
+
+    let start = Instant::now();
+    for _ in 0..ITERATIONS {
+        backend.process_input(korean_data).unwrap();
+    }
+    let elapsed = start.elapsed();
+    let total_bytes = korean_data.len() as u64 * ITERATIONS as u64;
+
+    println!(
+        "{}: korean_output {} bytes in {:?} ({:.2} MB/sec)",
+        name,
+        total_bytes,
+        elapsed,
+        (total_bytes as f64 / 1_000_000.0) / elapsed.as_secs_f64()
+    );
+}
+
+fn bench_korean_cell_extraction<B: VtBackend>(name: &str) {
+    let mut backend = B::new(ROWS, COLS).expect("Failed to create backend");
+
+    // Fill screen with Korean text
+    let korean_line = "가나다라마바사아자차카타파하 테스트\r\n";
+    for _ in 0..ROWS {
+        backend.process_input(korean_line.as_bytes()).unwrap();
+    }
+
+    let start = Instant::now();
+    for _ in 0..ITERATIONS {
+        let rows = backend.get_screen_rows_batch(0, ROWS);
+        for row in &rows {
+            let mut text = String::new();
+            let mut prev_width = 0u8;
+            for cell in row {
+                if cell.width == 0 {
+                    continue;
+                }
+                if prev_width > 1 && cell.char_count == 1 && cell.chars[0] == ' ' {
+                    prev_width = cell.width;
+                    continue;
+                }
+                for i in 0..cell.char_count as usize {
+                    if cell.chars[i] != '\0' {
+                        text.push(cell.chars[i]);
+                    }
+                }
+                prev_width = cell.width;
+            }
+            std::hint::black_box(&text);
+        }
+    }
+    let elapsed = start.elapsed();
+
+    println!(
+        "{}: korean_cell_extraction {} iterations in {:?} ({:.2} ops/sec)",
+        name,
+        ITERATIONS,
+        elapsed,
+        ITERATIONS as f64 / elapsed.as_secs_f64()
+    );
+}
+
+fn bench_ls_style_output<B: VtBackend>(name: &str) {
+    let mut backend = B::new(ROWS, COLS).expect("Failed to create backend");
+
+    // Simulates ls -lah output with Korean filenames
+    let ls_output = concat!(
+        "-rw-r--r--  1 user  staff  1.2K Jan 19 12:00 무제 폴더\r\n",
+        "-rw-r--r--  1 user  staff   16K Mar 27  2025 LG하이텔레v1_prompt.xlsx\r\n",
+        "-rw-r--r--  1 user  staff   12K Nov 26 10:42 LLMflow_입력변수_20251125.xlsx\r\n",
+        "-rw-r--r--  1 user  staff  4.5K Dec 15 09:30 고도화 라피치 디파이 상세 분석.pptx\r\n",
+        "drwxr-xr-x  5 user  staff   160 Jan 10 14:22 2차 고도화-변경개발-\r\n",
+    );
+
+    let start = Instant::now();
+    for _ in 0..ITERATIONS {
+        backend.process_input(ls_output.as_bytes()).unwrap();
+    }
+    let elapsed = start.elapsed();
+    let total_bytes = ls_output.len() as u64 * ITERATIONS as u64;
+
+    println!(
+        "{}: ls_style_output {} bytes in {:?} ({:.2} MB/sec)",
+        name,
+        total_bytes,
+        elapsed,
+        (total_bytes as f64 / 1_000_000.0) / elapsed.as_secs_f64()
+    );
+}
+
 fn test_keyboard<B: VtBackend>(name: &str) {
     use backend::{Modifiers, TermKey};
 
@@ -484,6 +579,9 @@ fn main() {
         bench_get_rows_batch::<LibvtermBackend>("libvterm");
         bench_large_output::<LibvtermBackend>("libvterm");
         bench_resize::<LibvtermBackend>("libvterm");
+        bench_korean_output::<LibvtermBackend>("libvterm");
+        bench_korean_cell_extraction::<LibvtermBackend>("libvterm");
+        bench_ls_style_output::<LibvtermBackend>("libvterm");
         println!();
     }
 
@@ -496,6 +594,9 @@ fn main() {
         bench_get_rows_batch::<GhosttyBackend>("ghostty");
         bench_large_output::<GhosttyBackend>("ghostty");
         bench_resize::<GhosttyBackend>("ghostty");
+        bench_korean_output::<GhosttyBackend>("ghostty");
+        bench_korean_cell_extraction::<GhosttyBackend>("ghostty");
+        bench_ls_style_output::<GhosttyBackend>("ghostty");
         println!();
     }
 
@@ -508,6 +609,9 @@ fn main() {
         bench_get_rows_batch::<WeztermBackend>("wezterm");
         bench_large_output::<WeztermBackend>("wezterm");
         bench_resize::<WeztermBackend>("wezterm");
+        bench_korean_output::<WeztermBackend>("wezterm");
+        bench_korean_cell_extraction::<WeztermBackend>("wezterm");
+        bench_ls_style_output::<WeztermBackend>("wezterm");
         println!();
     }
 

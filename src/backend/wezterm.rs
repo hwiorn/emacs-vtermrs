@@ -1,17 +1,16 @@
-use super::{Cell, CellAttrs, Color, CursorPos, DamageRegion, Modifiers, TermKey, VtBackend};
+use crate::backend::{
+    Cell, CellAttrs, Color, CursorPos, DamageRegion, Modifiers, TermKey, VtBackend,
+};
 use anyhow::Result;
 
 #[cfg(feature = "backend-wezterm")]
 use crate::event::{EventSender, TermEvent};
-
 #[cfg(feature = "backend-wezterm")]
 use crate::scrollback::ScrollbackLine;
-
-#[cfg(feature = "backend-wezterm")]
-use std::sync::Arc;
-
 #[cfg(feature = "backend-wezterm")]
 use parking_lot::RwLock;
+#[cfg(feature = "backend-wezterm")]
+use std::sync::Arc;
 
 #[cfg(feature = "backend-wezterm")]
 #[derive(Debug)]
@@ -60,25 +59,27 @@ impl wezterm_term::TerminalConfiguration for SharedConfig {
     }
 }
 
-#[cfg(feature = "backend-wezterm")]
 pub struct WeztermBackend {
+    #[cfg(feature = "backend-wezterm")]
     terminal: Arc<RwLock<wezterm_term::Terminal>>,
+    #[cfg(feature = "backend-wezterm")]
     config: Arc<SharedConfig>,
     rows: u16,
     cols: u16,
+    #[cfg(feature = "backend-wezterm")]
     output_buffer: Vec<u8>,
+    #[cfg(feature = "backend-wezterm")]
     is_invalidated: bool,
+    #[cfg(feature = "backend-wezterm")]
     event_tx: Option<EventSender>,
+    #[cfg(feature = "backend-wezterm")]
     prev_scrollback_len: usize,
+    #[cfg(feature = "backend-wezterm")]
     damage: DamageRegion,
+    #[cfg(feature = "backend-wezterm")]
     last_render_seqno: usize,
+    #[cfg(feature = "backend-wezterm")]
     prev_alt_screen: bool,
-}
-
-#[cfg(not(feature = "backend-wezterm"))]
-pub struct WeztermBackend {
-    rows: u16,
-    cols: u16,
 }
 
 #[cfg(feature = "backend-wezterm")]
@@ -101,13 +102,6 @@ impl WeztermBackend {
         config.custom_bg = Some(bg);
     }
 
-    fn send_event(&self, event: TermEvent) {
-        if let Some(ref tx) = self.event_tx {
-            tx.send(event);
-        }
-    }
-
-    #[inline(always)]
     fn convert_color(attr: wezterm_term::color::ColorAttribute) -> Color {
         match attr {
             wezterm_term::color::ColorAttribute::Default => Color::Default,
@@ -120,7 +114,6 @@ impl WeztermBackend {
         }
     }
 
-    #[inline(always)]
     fn convert_attrs(attrs: &wezterm_term::CellAttributes) -> CellAttrs {
         use wezterm_term::{Blink, Intensity, Underline};
 
@@ -145,64 +138,6 @@ impl WeztermBackend {
         }
         cell_attrs
     }
-
-    fn compute_damage(&mut self) {
-        let terminal = self.terminal.read();
-        let current_seqno = terminal.current_seqno();
-
-        if self.last_render_seqno == current_seqno {
-            self.damage = DamageRegion {
-                start_row: self.rows,
-                end_row: 0,
-                is_full_redraw: false,
-            };
-            return;
-        }
-
-        let screen = terminal.screen();
-        let visible_range = 0..(self.rows as isize);
-        let changed_rows = screen.get_changed_stable_rows(visible_range, self.last_render_seqno);
-        let cursor_row = terminal.cursor_pos().y as u16;
-
-        drop(terminal);
-        self.last_render_seqno = current_seqno;
-
-        if changed_rows.is_empty() {
-            // Even if no rows changed, always include cursor row
-            self.damage = DamageRegion {
-                start_row: cursor_row,
-                end_row: (cursor_row + 1).min(self.rows),
-                is_full_redraw: false,
-            };
-        } else if changed_rows.len() as u16 >= self.rows / 2 {
-            self.damage = DamageRegion {
-                start_row: 0,
-                end_row: self.rows,
-                is_full_redraw: true,
-            };
-        } else {
-            let min_row = *changed_rows.iter().min().unwrap_or(&0) as u16;
-            let max_row = (*changed_rows.iter().max().unwrap_or(&0) + 1) as u16;
-            // Always include cursor row in damage region
-            let min_with_cursor = min_row.min(cursor_row);
-            let max_with_cursor = max_row.max(cursor_row + 1);
-            self.damage = DamageRegion {
-                start_row: min_with_cursor,
-                end_row: max_with_cursor.min(self.rows),
-                is_full_redraw: false,
-            };
-        }
-    }
-}
-
-#[cfg(not(feature = "backend-wezterm"))]
-impl WeztermBackend {
-    pub fn set_event_sender(&mut self, _tx: crate::event::EventSender) {}
-    pub fn is_invalidated(&self) -> bool {
-        false
-    }
-    pub fn clear_invalidated(&mut self) {}
-    pub fn set_default_colors(&mut self, _fg: (u8, u8, u8), _bg: (u8, u8, u8)) {}
 }
 
 #[cfg(feature = "backend-wezterm")]
@@ -265,9 +200,6 @@ impl VtBackend for WeztermBackend {
                 let mut lines_to_send = Vec::with_capacity(delta);
                 let cols = self.cols as usize;
 
-                // Pre-allocate empty cell to avoid repeated construction
-                let empty_cell = Cell::new(' ');
-
                 for i in (0..delta).rev() {
                     let row_index = -(i as i32 + 1);
                     let phys_row = screen.scrollback_or_visible_row(row_index);
@@ -300,7 +232,9 @@ impl VtBackend for WeztermBackend {
                         col += width as usize;
                     }
 
-                    cells.resize(cols, empty_cell.clone());
+                    while cells.len() < cols {
+                        cells.push(Cell::new(' '));
+                    }
 
                     lines_to_send.push(ScrollbackLine {
                         cells,
@@ -308,80 +242,43 @@ impl VtBackend for WeztermBackend {
                     });
                 }
 
-                drop(terminal);
-                if !lines_to_send.is_empty() {
-                    self.send_event(TermEvent::ScrollbackPushBatch(lines_to_send));
+                if let Some(tx) = &self.event_tx {
+                    let _ = tx.send(TermEvent::ScrollbackPushBatch(lines_to_send));
                 }
                 self.prev_scrollback_len = actual_scrollback;
-                self.damage = DamageRegion {
-                    start_row: 0,
-                    end_row: self.rows,
-                    is_full_redraw: false,
-                };
-                self.is_invalidated = true;
-                return Ok(());
             }
         }
 
-        {
-            let terminal = self.terminal.read();
-            let current_alt_screen = terminal.is_alt_screen_active();
-            if current_alt_screen != self.prev_alt_screen {
-                drop(terminal);
-                self.send_event(TermEvent::AltScreenChanged(current_alt_screen));
-                self.prev_alt_screen = current_alt_screen;
-                self.damage = DamageRegion {
-                    start_row: 0,
-                    end_row: self.rows,
-                    is_full_redraw: true,
-                };
-            }
-        }
-
-        self.compute_damage();
         self.is_invalidated = true;
         Ok(())
     }
 
-    fn get_cell(&self, row: i32, col: u16) -> Cell {
-        if row < 0 {
+    fn get_screen_cell(&self, row: u16, col: u16) -> Cell {
+        if row >= self.rows || col >= self.cols {
             return Cell::new(' ');
         }
-
-        let mut terminal = self.terminal.write();
-        let screen = terminal.screen_mut();
-        let phys_row = screen.scrollback_or_visible_row(row);
-        let line = screen.line_mut(phys_row);
-
-        if col as usize >= line.len() {
-            return Cell::new(' ');
+        let batch = self.get_screen_rows_batch(row, row + 1);
+        if batch.is_empty() || col as usize >= batch[0].len() {
+            Cell::new(' ')
+        } else {
+            batch[0][col as usize].clone()
         }
+    }
 
-        let cell = line.get_cell(col as usize);
-        match cell {
-            Some(c) => {
-                let mut chars = ['\0'; 6];
-                let mut char_count = 0;
-                for ch in c.str().chars().take(6) {
-                    chars[char_count] = ch;
-                    char_count += 1;
-                }
-                let attrs = c.attrs();
-
-                Cell {
-                    chars,
-                    char_count: char_count as u8,
-                    width: c.width() as u8,
-                    fg: Self::convert_color(attrs.foreground()),
-                    bg: Self::convert_color(attrs.background()),
-                    attrs: Self::convert_attrs(attrs),
-                }
-            }
-            None => Cell::new(' '),
+    fn get_screen_line(&self, row: u16) -> Vec<Cell> {
+        if row >= self.rows {
+            return vec![Cell::new(' '); self.cols as usize];
+        }
+        let batch = self.get_screen_rows_batch(row, row + 1);
+        if batch.is_empty() {
+            vec![Cell::new(' '); self.cols as usize]
+        } else {
+            batch[0].clone()
         }
     }
 
     fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
+        let mut terminal = self.terminal.write();
         let size = wezterm_term::TerminalSize {
             rows: rows as usize,
             cols: cols as usize,
@@ -389,72 +286,54 @@ impl VtBackend for WeztermBackend {
             pixel_height: 0,
             dpi: 0,
         };
-
-        let mut terminal = self.terminal.write();
         terminal.resize(size);
-        drop(terminal);
-
         self.rows = rows;
         self.cols = cols;
-        self.last_render_seqno = 0;
-        self.damage = DamageRegion {
-            start_row: 0,
-            end_row: rows,
-            is_full_redraw: true,
-        };
         self.is_invalidated = true;
         Ok(())
     }
 
     fn get_cursor(&self) -> CursorPos {
         let terminal = self.terminal.read();
-        let cursor = terminal.cursor_pos();
+        let pos = terminal.cursor_pos();
         CursorPos {
-            row: cursor.y as u16,
-            col: cursor.x as u16,
+            row: pos.y as u16,
+            col: pos.x as u16,
         }
     }
 
-    fn is_eol(&self, row: i32, col: u16) -> bool {
-        if row < 0 {
-            return true;
-        }
-
+    fn is_screen_eol(&self, row: u16, col: u16) -> bool {
         let mut terminal = self.terminal.write();
         let screen = terminal.screen_mut();
-
-        for c in col as usize..self.cols as usize {
-            if let Some(cell) = screen.get_cell(c, row as i64) {
-                let ch = cell.str().chars().next().unwrap_or(' ');
-                if ch != ' ' && ch != '\0' {
-                    return false;
-                }
-            }
-        }
-        true
+        let phys_row = screen.scrollback_or_visible_row(row as i32);
+        let line = screen.line_mut(phys_row);
+        col as usize >= line.len()
     }
 
     fn get_title(&self) -> Option<String> {
         let terminal = self.terminal.read();
-        let title = terminal.get_title();
-        if title.is_empty() {
-            None
-        } else {
-            Some(title.to_string())
-        }
+        Some(terminal.get_title().to_string())
     }
 
     fn get_directory(&self) -> Option<String> {
         let terminal = self.terminal.read();
-        terminal.get_current_dir().map(|u| u.to_string())
+        terminal.get_current_dir().map(|url| url.path().to_string())
     }
 
     fn get_damage(&self) -> DamageRegion {
-        self.damage.clone()
+        if self.is_invalidated {
+            DamageRegion {
+                start_row: 0,
+                end_row: self.rows,
+                is_full_redraw: true,
+            }
+        } else {
+            DamageRegion::default()
+        }
     }
 
     fn clear_damage(&mut self) {
-        self.damage = DamageRegion::default();
+        self.is_invalidated = false;
     }
 
     fn keyboard_unichar(&mut self, c: char, modifiers: Modifiers) {
@@ -571,60 +450,6 @@ impl VtBackend for WeztermBackend {
         self.cols
     }
 
-    fn get_screen_cell(&self, row: u16, col: u16) -> Cell {
-        let mut terminal = self.terminal.write();
-        let screen = terminal.screen_mut();
-        let phys_row = screen.scrollback_or_visible_row(row as i32);
-        let line = screen.line_mut(phys_row);
-
-        if col as usize >= line.len() {
-            return Cell::new(' ');
-        }
-
-        let cell = line.get_cell(col as usize);
-        match cell {
-            Some(c) => {
-                let mut chars = ['\0'; 6];
-                let mut char_count = 0;
-                for ch in c.str().chars().take(6) {
-                    chars[char_count] = ch;
-                    char_count += 1;
-                }
-                let attrs = c.attrs();
-
-                Cell {
-                    chars,
-                    char_count: char_count as u8,
-                    width: c.width() as u8,
-                    fg: Self::convert_color(attrs.foreground()),
-                    bg: Self::convert_color(attrs.background()),
-                    attrs: Self::convert_attrs(attrs),
-                }
-            }
-            None => Cell::new(' '),
-        }
-    }
-
-    fn is_screen_eol(&self, row: u16, col: u16) -> bool {
-        let mut terminal = self.terminal.write();
-        let screen = terminal.screen_mut();
-
-        for c in col as usize..self.cols as usize {
-            if let Some(cell) = screen.get_cell(c, row as i64) {
-                let ch = cell.str().chars().next().unwrap_or(' ');
-                if ch != ' ' && ch != '\0' {
-                    return false;
-                }
-            }
-        }
-        true
-    }
-
-    fn is_alt_screen(&self) -> bool {
-        let terminal = self.terminal.read();
-        terminal.is_alt_screen_active()
-    }
-
     fn get_screen_rows_batch(&self, start_row: u16, end_row: u16) -> Vec<Vec<Cell>> {
         let cols = self.cols;
         let mut terminal = self.terminal.write();
@@ -635,7 +460,6 @@ impl VtBackend for WeztermBackend {
                 let phys_row = screen.scrollback_or_visible_row(row as i32);
                 let line = screen.line_mut(phys_row);
                 let mut result = Vec::with_capacity(cols as usize);
-                let mut skip_next = false;
 
                 for col in 0..cols {
                     if col as usize >= line.len() {
@@ -653,28 +477,24 @@ impl VtBackend for WeztermBackend {
                             let attrs = c.attrs();
                             let raw_width = c.width() as u8;
 
-                            let (width, char_count) = if skip_next {
-                                skip_next = false;
-                                (0, 0)
-                            } else {
-                                if raw_width > 1 {
-                                    skip_next = true;
-                                }
-                                (raw_width, char_count as u8)
-                            };
-
                             result.push(Cell {
                                 chars,
-                                char_count,
-                                width,
+                                char_count: char_count as u8,
+                                width: raw_width,
                                 fg: Self::convert_color(attrs.foreground()),
                                 bg: Self::convert_color(attrs.background()),
                                 attrs: Self::convert_attrs(attrs),
                             });
                         }
                         None => {
-                            result.push(Cell::new(' '));
-                            skip_next = false;
+                            result.push(Cell {
+                                chars: ['\0'; 6],
+                                char_count: 0,
+                                width: 0,
+                                fg: Color::Default,
+                                bg: Color::Default,
+                                attrs: CellAttrs::empty(),
+                            });
                         }
                     }
                 }
@@ -682,6 +502,16 @@ impl VtBackend for WeztermBackend {
             })
             .collect()
     }
+}
+
+#[cfg(not(feature = "backend-wezterm"))]
+impl WeztermBackend {
+    pub fn set_event_sender(&mut self, _tx: crate::event::EventSender) {}
+    pub fn is_invalidated(&self) -> bool {
+        false
+    }
+    pub fn clear_invalidated(&mut self) {}
+    pub fn set_default_colors(&mut self, _fg: (u8, u8, u8), _bg: (u8, u8, u8)) {}
 }
 
 #[cfg(not(feature = "backend-wezterm"))]
@@ -695,13 +525,15 @@ impl VtBackend for WeztermBackend {
     }
 
     fn get_screen_cell(&self, _row: u16, _col: u16) -> Cell {
-        Cell {
-            char: ' ',
-            width: 1,
-            fg: Color::Default,
-            bg: Color::Default,
-            attrs: CellAttrs::empty(),
-        }
+        Cell::new(' ')
+    }
+
+    fn get_screen_line(&self, _row: u16) -> Vec<Cell> {
+        vec![Cell::new(' '); self.cols as usize]
+    }
+
+    fn get_screen_rows_batch(&self, _start_row: u16, _end_row: u16) -> Vec<Vec<Cell>> {
+        vec![vec![Cell::new(' '); self.cols as usize]; (_end_row - _start_row) as usize]
     }
 
     fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
@@ -753,9 +585,4 @@ impl VtBackend for WeztermBackend {
 #[cfg(feature = "backend-wezterm")]
 unsafe impl Send for WeztermBackend {}
 #[cfg(feature = "backend-wezterm")]
-unsafe impl Sync for WeztermBackend {}
-
-#[cfg(not(feature = "backend-wezterm"))]
-unsafe impl Send for WeztermBackend {}
-#[cfg(not(feature = "backend-wezterm"))]
 unsafe impl Sync for WeztermBackend {}
