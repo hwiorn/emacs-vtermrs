@@ -844,7 +844,183 @@ cargo build --release --bin backend_bench --features "backend-libvterm,backend-w
 ./target/release/backend_bench --interceptor
 ```
 
-### 8.5 libvterm 콜백 구현 상태
+### 8.5 Kitty Protocol 구현 상태 (2026-01-19)
+
+Kitty 터미널의 확장 프로토콜 지원 현황.
+
+#### 8.5.1 구현 완료된 기능
+
+**Underline Styles (CSI 4:Xm, CSI 58m, CSI 59m)**
+
+| 기능 | 상태 | 설명 | 구현 위치 |
+|------|------|------|-----------|
+| CSI 4:0m | ✅ | Underline off | `UnderlineStyle::None` |
+| CSI 4:1m | ✅ | Single underline | `UnderlineStyle::Single` |
+| CSI 4:2m | ✅ | Double underline | `UnderlineStyle::Double` |
+| CSI 4:3m | ✅ | Curly underline (wavy) | `UnderlineStyle::Curly` |
+| CSI 4:4m | ✅ | Dotted underline | `UnderlineStyle::Dotted` |
+| CSI 4:5m | ✅ | Dashed underline | `UnderlineStyle::Dashed` |
+| CSI 58:2:r:g:bm | ⚠️ | Underline RGB color | 파싱 완료, 백엔드 통합 필요 |
+| CSI 58:5:Nm | ⚠️ | Underline indexed color | 파싱 완료, 백엔드 통합 필요 |
+| CSI 59m | ⚠️ | Reset underline color | 파싱 완료, 백엔드 통합 필요 |
+
+**구현 상세:**
+```rust
+// src/backend/mod.rs
+pub enum UnderlineStyle {
+    None,
+    Single,   // CSI 4:1m or CSI 4m
+    Double,   // CSI 4:2m
+    Curly,    // CSI 4:3m (wavy, for IDE error highlighting)
+    Dotted,   // CSI 4:4m
+    Dashed,   // CSI 4:5m
+}
+
+pub struct Cell {
+    pub underline_style: UnderlineStyle,
+    pub underline_color: Option<Color>,
+    // ...
+}
+```
+
+**백엔드 지원:**
+- ✅ **libvterm**: CSI 4:0-3m 지원 (libvterm API 제한)
+- ✅ **wezterm**: CSI 4:0-5m 완전 지원
+- ⚠️ **ghostty**: Stub 구현 (항상 None 반환)
+
+**Elisp 렌더링 (미구현):**
+```elisp
+;; TODO: src/renderer.rs에서 구현 필요
+;; UnderlineStyle → Emacs face 매핑:
+;; - Single  → :underline t
+;; - Double  → :underline (:style double-line)
+;; - Curly   → :underline (:style wave)
+;; - Dotted  → :underline (:style dotted)
+;; - Dashed  → :underline (:style dashed)
+```
+
+**CSI 확장 시퀀스**
+
+| 시퀀스 | 상태 | 설명 | 이벤트 |
+|--------|------|------|--------|
+| CSI 22 J | ✅ | 화면 내용을 스크롤백으로 이동 | `TermEvent::MoveScreenToScrollback` |
+| CSI n + T | ✅ | 스크롤백에서 n행 복원 (unscroll) | `TermEvent::Unscroll(u16)` |
+
+**구현 위치:**
+- `src/osc_interceptor.rs`: CSI 시퀀스 파싱
+- `src/event.rs`: 이벤트 정의
+- `vtermrs.el`: Elisp 핸들러 (미구현)
+
+**Kitty Graphics Protocol (APC G)**
+
+| 기능 | 상태 | 설명 |
+|------|------|------|
+| 이미지 전송 | ✅ | APC G 시퀀스 파싱, 청크 전송 지원 |
+| 이미지 렌더링 | ⚠️ | 파싱 완료, Elisp 렌더링 미구현 |
+| 이미지 삭제 | ✅ | 파싱 완료 |
+| 이미지 쿼리 | ✅ | 파싱 완료 |
+
+**Kitty Keyboard Protocol**
+
+| 기능 | 상태 | 설명 |
+|------|------|------|
+| CSI > u | ✅ | Push keyboard mode |
+| CSI < u | ✅ | Pop keyboard mode |
+| CSI ? u | ✅ | Query keyboard mode |
+| Enhanced key events | ✅ | 내부 상태 관리 |
+
+#### 8.5.2 미구현 기능 (향후 작업)
+
+**Kitty Graphics Protocol - 고급 기능**
+
+| 기능 | 우선순위 | 설명 |
+|------|----------|------|
+| 공유 메모리 전송 | 낮음 | 대용량 이미지 최적화 |
+| 애니메이션 GIF | 낮음 | 프레임 단위 렌더링 |
+| 이미지 배치 제어 | 중간 | z-index, 투명도 등 |
+
+**Kitty Remote Control Protocol**
+
+| 기능 | 우선순위 | 설명 |
+|------|----------|------|
+| 창 관리 | 낮음 | 창 생성/삭제/이동 |
+| 레이아웃 제어 | 낮음 | 탭, 분할 화면 |
+| 텍스트 가져오기 | 중간 | 화면/스크롤백 내용 추출 |
+
+**OSC 99 고급 알림 (Kitty 확장)**
+
+| 기능 | 상태 | 설명 |
+|------|------|------|
+| 기본 알림 | ✅ | OSC 9/777로 지원 |
+| 버튼 추가 | ❌ | 알림에 액션 버튼 |
+| 아이콘 지정 | ❌ | 커스텀 아이콘 |
+| 닫기 이벤트 | ❌ | 알림 닫힘 감지 |
+
+**현재 구현 (기본 알림):**
+```rust
+// src/osc_interceptor.rs
+// OSC 9;body 또는 OSC 777;notify;title;body
+TermEvent::Notification { title, body }
+```
+
+**Kitty 확장 (미구현):**
+```
+OSC 99 ; i=<id> : p=error : a=<action> : <body> ST
+```
+
+#### 8.5.3 렌더러 통합 작업 (TODO)
+
+**필요 작업:**
+
+1. **Underline Style 렌더링** (`src/renderer.rs`)
+   ```rust
+   // render_line_from_cells()에서 구현 필요
+   let face_spec = match cell.underline_style {
+       UnderlineStyle::None => "",
+       UnderlineStyle::Single => ":underline t",
+       UnderlineStyle::Double => ":underline (:style double-line)",
+       UnderlineStyle::Curly => ":underline (:style wave)",
+       UnderlineStyle::Dotted => ":underline (:style dotted)",
+       UnderlineStyle::Dashed => ":underline (:style dashed)",
+   };
+   ```
+
+2. **Underline Color 렌더링**
+   ```rust
+   if let Some(color) = cell.underline_color {
+       // :underline (:color "#RRGGBB" :style ...)
+   }
+   ```
+
+3. **CSI 22 J / CSI +T Elisp 핸들러** (`vtermrs.el`)
+   ```elisp
+   (defun vtermrs--handle-move-screen-to-scrollback ()
+     "Move current screen content to scrollback.")
+   
+   (defun vtermrs--handle-unscroll (count)
+     "Restore COUNT lines from scrollback to screen.")
+   ```
+
+#### 8.5.4 테스트 커버리지
+
+**단위 테스트 (src/backend/mod.rs):**
+- ✅ `test_underline_style_from_sgr_param`
+- ✅ `test_underline_style_to_sgr_param`
+- ✅ `test_underline_style_is_underlined`
+- ✅ `test_underline_style_roundtrip`
+- ✅ `test_cell_new_has_default_underline`
+- ✅ `test_underline_style_default`
+
+**단위 테스트 (src/osc_interceptor.rs):**
+- ✅ `test_csi_22_j_move_screen_to_scrollback`
+- ✅ `test_csi_unscroll_default`
+- ✅ `test_csi_unscroll_with_count`
+
+**통합 테스트 (필요):**
+- ⚠️ Underline style 렌더링 E2E 테스트
+- ⚠️ CSI 22 J / CSI +T 동작 테스트
+
+### 8.6 libvterm 콜백 구현 상태
 
 | 콜백 | 상태 | 이벤트 |
 |------|------|--------|
@@ -858,7 +1034,7 @@ cargo build --release --bin backend_bench --features "backend-libvterm,backend-w
 | sb_popline | ✅ | 스크롤백 복원 |
 | sb_clear | ✅ | 스크롤백 초기화 |
 
-### 8.6 Thread-Safety 설계
+### 8.7 Thread-Safety 설계
 
 | 컴포넌트 | Thread-Safe | 구현 방식 |
 |----------|-------------|-----------|
@@ -877,7 +1053,7 @@ let snapshot = backend.snapshot_screen();  // 단일 스레드에서 수집
     .collect()
 ```
 
-### 8.7 vterm.el 수정 사항
+### 8.8 vterm.el 수정 사항
 
 `vterm-send-key` 함수에서 `vterm--update` 반환값을 process에 전송하도록 수정:
 
@@ -902,7 +1078,7 @@ let snapshot = backend.snapshot_screen();  // 단일 스레드에서 수집
 
 이 수정이 없으면 shell 출력이 VT 파서에 전달되어도 Emacs 버퍼가 업데이트되지 않습니다.
 
-### 8.8 PTY 초기화 (중요)
+### 8.9 PTY 초기화 (중요)
 
 vtermrs.el에서 shell을 시작할 때 반드시 `stty sane` 설정이 필요합니다:
 
@@ -923,7 +1099,7 @@ vtermrs.el에서 shell을 시작할 때 반드시 `stty sane` 설정이 필요�
 - 터미널에서 `\n`은 커서를 아래로만 이동시키고, column 0으로 리셋하지 않음
 - 결과적으로 출력이 계단식으로 표시되는 버그 발생
 
-### 8.9 알려진 이슈 및 향후 작업
+### 8.10 알려진 이슈 및 향후 작업
 
 1. ~~**Shell이 시작되지 않는 문제**~~: 해결됨. `vterm-send-key`에서 키보드 출력을 process에 전송하고, `vterm--filter`에서 `vterm--invalidate` 호출.
 
@@ -945,7 +1121,7 @@ vtermrs.el에서 shell을 시작할 때 반드시 `stty sane` 설정이 필요�
    - **Alacritty**: 🚧 Stub. `alacritty_terminal` 크레이트의 API가 크게 변경됨
    - **권장사항**: libvterm (안정적), wezterm (고성능), ghostty (최적화) 중 선택
 
-### 8.10 알려진 백엔드 제한사항 및 테스트 제외 케이스
+### 8.11 알려진 백엔드 제한사항 및 테스트 제외 케이스
 
 아래는 각 백엔드에서 알려진 제한사항과 이로 인해 제외되거나 수정된 테스트 케이스입니다.
 향후 백엔드 업데이트 시 이 케이스들을 다시 테스트해야 합니다.
@@ -1017,7 +1193,7 @@ fn test_ghostty_streaming_nfd_handling() { ... }
 - 크로스 백엔드 비교 테스트: 7개
 - 총 Rust 테스트: 377개
 
-### 8.11 테스트 실행 방법
+### 8.12 테스트 실행 방법
 
 ```bash
 # Rust 단위 테스트
