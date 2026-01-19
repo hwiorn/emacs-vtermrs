@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 mod backend;
 mod event;
+mod image_storage;
 mod io;
 mod osc_interceptor;
 mod renderer;
@@ -927,8 +928,7 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                 )?);
             }
             TermEvent::InlineImage(img) => {
-                use base64::Engine;
-                let data_b64 = base64::engine::general_purpose::STANDARD.encode(&img.data);
+                use crate::image_storage::ImageSource;
                 let width_str = img
                     .width
                     .as_ref()
@@ -939,12 +939,43 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                     .as_ref()
                     .map(|d| format!("{:?}", d))
                     .unwrap_or_default();
+
+                let (source_type, source_data) = match &img.source {
+                    Some(ImageSource::TempFile(path)) => {
+                        ("file".to_string(), path.to_string_lossy().to_string())
+                    }
+                    Some(ImageSource::LocalFile(path)) => {
+                        ("file".to_string(), path.to_string_lossy().to_string())
+                    }
+                    Some(ImageSource::Inline(data)) => {
+                        use base64::Engine;
+                        (
+                            "inline".to_string(),
+                            base64::engine::general_purpose::STANDARD.encode(data),
+                        )
+                    }
+                    None => {
+                        use base64::Engine;
+                        (
+                            "inline".to_string(),
+                            base64::engine::general_purpose::STANDARD.encode(&img.data),
+                        )
+                    }
+                    Some(ImageSource::SharedMemory { name, .. }) => {
+                        ("shm".to_string(), name.clone())
+                    }
+                    Some(ImageSource::Rejected { reason }) => {
+                        ("rejected".to_string(), reason.clone())
+                    }
+                };
+
                 result_events.push(env.call(
                     "list",
                     [
                         env.intern("inline-image")?,
                         img.name.clone().unwrap_or_default().into_lisp(env)?,
-                        data_b64.into_lisp(env)?,
+                        source_type.into_lisp(env)?,
+                        source_data.into_lisp(env)?,
                         width_str.into_lisp(env)?,
                         height_str.into_lisp(env)?,
                         if img.preserve_aspect_ratio {
@@ -987,17 +1018,47 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                 )?);
             }
             TermEvent::KittyImage(img) => {
-                use base64::Engine;
-                let data_b64 = base64::engine::general_purpose::STANDARD.encode(&img.data);
+                use crate::image_storage::ImageSource;
                 let action_str = format!("{:?}", img.action);
                 let format_str = format!("{:?}", img.format);
+
+                let (source_type, source_data) = match &img.source {
+                    Some(ImageSource::TempFile(path)) => {
+                        ("file".to_string(), path.to_string_lossy().to_string())
+                    }
+                    Some(ImageSource::LocalFile(path)) => {
+                        ("file".to_string(), path.to_string_lossy().to_string())
+                    }
+                    Some(ImageSource::Inline(data)) => {
+                        use base64::Engine;
+                        (
+                            "inline".to_string(),
+                            base64::engine::general_purpose::STANDARD.encode(data),
+                        )
+                    }
+                    None => {
+                        use base64::Engine;
+                        (
+                            "inline".to_string(),
+                            base64::engine::general_purpose::STANDARD.encode(&img.data),
+                        )
+                    }
+                    Some(ImageSource::SharedMemory { name, .. }) => {
+                        ("shm".to_string(), name.clone())
+                    }
+                    Some(ImageSource::Rejected { reason }) => {
+                        ("rejected".to_string(), reason.clone())
+                    }
+                };
+
                 result_events.push(env.call(
                     "list",
                     [
                         env.intern("kitty-image")?,
                         action_str.into_lisp(env)?,
                         format_str.into_lisp(env)?,
-                        data_b64.into_lisp(env)?,
+                        source_type.into_lisp(env)?,
+                        source_data.into_lisp(env)?,
                         (img.width.unwrap_or(0) as i64).into_lisp(env)?,
                         (img.height.unwrap_or(0) as i64).into_lisp(env)?,
                         (img.image_id.unwrap_or(0) as i64).into_lisp(env)?,

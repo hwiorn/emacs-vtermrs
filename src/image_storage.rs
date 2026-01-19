@@ -1,0 +1,606 @@
+//! Image Storage Module - Memory-efficient handling of large images
+//!
+//! This module provides:
+//! - Size limits to prevent memory exhaustion
+//! - Streaming to temp files for large images
+//! - FIFO eviction for storage management
+//! - Separation of image data from scrollback
+
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+// =============================================================================
+// Configuration
+// =============================================================================
+
+/// Image handling limits and thresholds
+#[derive(Debug, Clone)]
+pub struct ImageLimits {
+    /// Maximum size for a single image in bytes (default: 50MB)
+    pub max_image_size: usize,
+    /// Total storage limit for all images (default: 256MB)
+    pub total_storage_limit: usize,
+    /// Maximum pixels (width * height) for a single image (default: 64M = 8192x8192)
+    pub max_pixels: u64,
+    /// Threshold below which data is kept inline (default: 1MB)
+    pub inline_threshold: usize,
+    /// Directory for temporary files (default: system temp dir)
+    pub temp_dir: Option<PathBuf>,
+}
+
+impl Default for ImageLimits {
+    fn default() -> Self {
+        Self {
+            max_image_size: 50 * 1024 * 1024,       // 50MB
+            total_storage_limit: 256 * 1024 * 1024, // 256MB
+            max_pixels: 64 * 1024 * 1024,           // 64M pixels
+            inline_threshold: 1024 * 1024,          // 1MB
+            temp_dir: None,
+        }
+    }
+}
+
+impl ImageLimits {
+    /// Create limits suitable for low-memory environments
+    pub fn low_memory() -> Self {
+        Self {
+            max_image_size: 10 * 1024 * 1024,      // 10MB
+            total_storage_limit: 64 * 1024 * 1024, // 64MB
+            max_pixels: 16 * 1024 * 1024,          // 16M pixels
+            inline_threshold: 256 * 1024,          // 256KB
+            temp_dir: None,
+        }
+    }
+
+    /// Create limits for high-performance environments
+    pub fn high_performance() -> Self {
+        Self {
+            max_image_size: 200 * 1024 * 1024,       // 200MB
+            total_storage_limit: 1024 * 1024 * 1024, // 1GB
+            max_pixels: 256 * 1024 * 1024,           // 256M pixels
+            inline_threshold: 4 * 1024 * 1024,       // 4MB
+            temp_dir: None,
+        }
+    }
+
+    fn get_temp_dir(&self) -> PathBuf {
+        self.temp_dir
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir().join("vtermrs-images"))
+    }
+}
+
+// =============================================================================
+// Image Source - Where image data lives
+// =============================================================================
+
+/// Represents where image data is stored
+#[derive(Debug, Clone, PartialEq)]
+pub enum ImageSource {
+    /// Small images: data kept in memory
+    Inline(Vec<u8>),
+    /// Large images: data stored in temp file
+    TempFile(PathBuf),
+    /// Local file reference (Kitty t=f)
+    LocalFile(PathBuf),
+    /// Shared memory (Kitty t=s)
+    SharedMemory {
+        name: String,
+        offset: u64,
+        size: u64,
+    },
+    /// Image was rejected due to size limits
+    Rejected { reason: String },
+}
+
+impl ImageSource {
+    /// Get the size of the image data
+    pub fn size(&self) -> io::Result<u64> {
+        match self {
+            Self::Inline(data) => Ok(data.len() as u64),
+            Self::TempFile(path) | Self::LocalFile(path) => fs::metadata(path).map(|m| m.len()),
+            Self::SharedMemory { size, .. } => Ok(*size),
+            Self::Rejected { .. } => Ok(0),
+        }
+    }
+
+    /// Read the image data (for small images or when needed)
+    pub fn read_data(&self) -> io::Result<Vec<u8>> {
+        match self {
+            Self::Inline(data) => Ok(data.clone()),
+            Self::TempFile(path) | Self::LocalFile(path) => fs::read(path),
+            Self::SharedMemory { .. } => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Shared memory read not implemented",
+            )),
+            Self::Rejected { reason } => {
+                Err(io::Error::new(io::ErrorKind::InvalidData, reason.clone()))
+            }
+        }
+    }
+
+    /// Check if this is a valid image source
+    pub fn is_valid(&self) -> bool {
+        !matches!(self, Self::Rejected { .. })
+    }
+
+    /// Get file path if available (for Elisp to use directly)
+    pub fn file_path(&self) -> Option<&PathBuf> {
+        match self {
+            Self::TempFile(p) | Self::LocalFile(p) => Some(p),
+            _ => None,
+        }
+    }
+}
+
+// =============================================================================
+// Chunked Image Builder - For streaming large images
+// =============================================================================
+
+/// Accumulates chunks for a single image being transmitted
+pub struct ChunkedImageBuilder {
+    id: u32,
+    buffer: Vec<u8>,
+    temp_file: Option<PathBuf>,
+    total_size: usize,
+    limits: ImageLimits,
+    rejected: bool,
+    reject_reason: Option<String>,
+}
+
+impl ChunkedImageBuilder {
+    pub fn new(id: u32, limits: ImageLimits) -> Self {
+        Self {
+            id,
+            buffer: Vec::with_capacity(limits.inline_threshold.min(64 * 1024)),
+            temp_file: None,
+            total_size: 0,
+            limits,
+            rejected: false,
+            reject_reason: None,
+        }
+    }
+
+    /// Add a chunk of data
+    pub fn add_chunk(&mut self, data: &[u8]) -> io::Result<()> {
+        if self.rejected {
+            return Ok(()); // Silently discard if already rejected
+        }
+
+        let new_total = self.total_size + data.len();
+
+        // Check size limit
+        if new_total > self.limits.max_image_size {
+            self.rejected = true;
+            self.reject_reason = Some(format!(
+                "Image exceeds maximum size limit ({} > {} bytes)",
+                new_total, self.limits.max_image_size
+            ));
+            // Clean up temp file if exists
+            if let Some(ref path) = self.temp_file {
+                let _ = fs::remove_file(path);
+            }
+            self.buffer.clear();
+            self.temp_file = None;
+            return Ok(());
+        }
+
+        self.total_size = new_total;
+
+        // Check if we need to switch to temp file
+        if self.temp_file.is_none() && self.total_size > self.limits.inline_threshold {
+            self.switch_to_temp_file()?;
+        }
+
+        // Write to appropriate destination
+        if let Some(ref path) = self.temp_file {
+            let mut file = OpenOptions::new().append(true).open(path)?;
+            file.write_all(data)?;
+        } else {
+            self.buffer.extend_from_slice(data);
+        }
+
+        Ok(())
+    }
+
+    fn switch_to_temp_file(&mut self) -> io::Result<()> {
+        let temp_dir = self.limits.get_temp_dir();
+        fs::create_dir_all(&temp_dir)?;
+
+        let path = temp_dir.join(format!("img-{}-{}.tmp", self.id, std::process::id()));
+        let mut file = File::create(&path)?;
+
+        // Write existing buffer to file
+        file.write_all(&self.buffer)?;
+        self.buffer.clear();
+        self.buffer.shrink_to_fit();
+
+        self.temp_file = Some(path);
+        Ok(())
+    }
+
+    pub fn finalize(mut self) -> ImageSource {
+        if self.rejected {
+            return ImageSource::Rejected {
+                reason: self
+                    .reject_reason
+                    .take()
+                    .unwrap_or_else(|| "Unknown error".to_string()),
+            };
+        }
+
+        if let Some(path) = self.temp_file.take() {
+            ImageSource::TempFile(path)
+        } else {
+            ImageSource::Inline(std::mem::take(&mut self.buffer))
+        }
+    }
+
+    pub fn current_size(&self) -> usize {
+        self.total_size
+    }
+
+    pub fn is_rejected(&self) -> bool {
+        self.rejected
+    }
+}
+
+impl Drop for ChunkedImageBuilder {
+    fn drop(&mut self) {
+        // Clean up temp file if builder is dropped without finalizing
+        // (e.g., on error or incomplete transmission)
+        if let Some(ref path) = self.temp_file {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+// =============================================================================
+// Image Storage - Manages all stored images
+// =============================================================================
+
+/// Metadata for a stored image
+#[derive(Debug, Clone)]
+pub struct ImageMetadata {
+    pub id: u64,
+    pub source: ImageSource,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub format: ImageFormat,
+    pub created_at: std::time::Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImageFormat {
+    #[default]
+    Unknown,
+    Png,
+    Jpeg,
+    Gif,
+    Rgb,
+    Rgba,
+}
+
+/// Global image storage with FIFO eviction
+pub struct ImageStorage {
+    images: HashMap<u64, ImageMetadata>,
+    insertion_order: Vec<u64>,
+    total_size: AtomicU64,
+    next_id: AtomicU64,
+    limits: ImageLimits,
+}
+
+impl ImageStorage {
+    pub fn new(limits: ImageLimits) -> Self {
+        // Ensure temp directory exists
+        let temp_dir = limits.get_temp_dir();
+        let _ = fs::create_dir_all(&temp_dir);
+
+        Self {
+            images: HashMap::new(),
+            insertion_order: Vec::new(),
+            total_size: AtomicU64::new(0),
+            next_id: AtomicU64::new(1),
+            limits,
+        }
+    }
+
+    /// Store an image and return its ID
+    pub fn store(
+        &mut self,
+        source: ImageSource,
+        width: Option<u32>,
+        height: Option<u32>,
+        format: ImageFormat,
+    ) -> Option<u64> {
+        if !source.is_valid() {
+            return None;
+        }
+
+        // Check pixel limit
+        if let (Some(w), Some(h)) = (width, height) {
+            let pixels = w as u64 * h as u64;
+            if pixels > self.limits.max_pixels {
+                return None;
+            }
+        }
+
+        let size = source.size().unwrap_or(0);
+
+        // Evict old images if needed
+        self.evict_if_needed(size);
+
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+
+        let metadata = ImageMetadata {
+            id,
+            source,
+            width,
+            height,
+            format,
+            created_at: std::time::Instant::now(),
+        };
+
+        self.images.insert(id, metadata);
+        self.insertion_order.push(id);
+        self.total_size.fetch_add(size, Ordering::SeqCst);
+
+        Some(id)
+    }
+
+    /// Get image metadata by ID
+    pub fn get(&self, id: u64) -> Option<&ImageMetadata> {
+        self.images.get(&id)
+    }
+
+    /// Remove an image by ID
+    pub fn remove(&mut self, id: u64) -> Option<ImageMetadata> {
+        if let Some(metadata) = self.images.remove(&id) {
+            self.insertion_order.retain(|&x| x != id);
+
+            if let Ok(size) = metadata.source.size() {
+                self.total_size.fetch_sub(size, Ordering::SeqCst);
+            }
+
+            // Clean up temp file
+            if let ImageSource::TempFile(ref path) = metadata.source {
+                let _ = fs::remove_file(path);
+            }
+
+            Some(metadata)
+        } else {
+            None
+        }
+    }
+
+    /// Evict oldest images until we have room for new_size bytes
+    fn evict_if_needed(&mut self, new_size: u64) {
+        let limit = self.limits.total_storage_limit as u64;
+
+        while self.total_size.load(Ordering::SeqCst) + new_size > limit {
+            if let Some(&oldest_id) = self.insertion_order.first() {
+                self.remove(oldest_id);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Get current total storage used
+    pub fn total_size(&self) -> u64 {
+        self.total_size.load(Ordering::SeqCst)
+    }
+
+    /// Get number of stored images
+    pub fn count(&self) -> usize {
+        self.images.len()
+    }
+
+    /// Clear all images
+    pub fn clear(&mut self) {
+        for (_, metadata) in self.images.drain() {
+            if let ImageSource::TempFile(ref path) = metadata.source {
+                let _ = fs::remove_file(path);
+            }
+        }
+        self.insertion_order.clear();
+        self.total_size.store(0, Ordering::SeqCst);
+    }
+
+    /// Clean up temp directory
+    pub fn cleanup_temp_dir(&self) {
+        let temp_dir = self.limits.get_temp_dir();
+        if temp_dir.exists() {
+            let _ = fs::remove_dir_all(&temp_dir);
+        }
+    }
+}
+
+impl Drop for ImageStorage {
+    fn drop(&mut self) {
+        self.clear();
+        self.cleanup_temp_dir();
+    }
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_image_limits_default() {
+        let limits = ImageLimits::default();
+        assert_eq!(limits.max_image_size, 50 * 1024 * 1024);
+        assert_eq!(limits.inline_threshold, 1024 * 1024);
+    }
+
+    #[test]
+    fn test_image_source_inline() {
+        let data = vec![1, 2, 3, 4, 5];
+        let source = ImageSource::Inline(data.clone());
+        assert!(source.is_valid());
+        assert_eq!(source.size().unwrap(), 5);
+        assert_eq!(source.read_data().unwrap(), data);
+        assert!(source.file_path().is_none());
+    }
+
+    #[test]
+    fn test_image_source_rejected() {
+        let source = ImageSource::Rejected {
+            reason: "Too large".to_string(),
+        };
+        assert!(!source.is_valid());
+        assert!(source.read_data().is_err());
+    }
+
+    #[test]
+    fn test_chunked_builder_small_image() {
+        let limits = ImageLimits {
+            inline_threshold: 1024,
+            ..Default::default()
+        };
+        let mut builder = ChunkedImageBuilder::new(1, limits);
+
+        builder.add_chunk(b"Hello").unwrap();
+        builder.add_chunk(b"World").unwrap();
+
+        let source = builder.finalize();
+        match source {
+            ImageSource::Inline(data) => {
+                assert_eq!(data, b"HelloWorld");
+            }
+            _ => panic!("Expected inline source"),
+        }
+    }
+
+    #[test]
+    fn test_chunked_builder_large_image_to_file() {
+        let limits = ImageLimits {
+            inline_threshold: 10, // Very small threshold for testing
+            max_image_size: 1000,
+            temp_dir: Some(std::env::temp_dir().join("vtermrs-test")),
+            ..Default::default()
+        };
+        let mut builder = ChunkedImageBuilder::new(1, limits);
+
+        // Add data that exceeds inline threshold
+        builder.add_chunk(b"12345678901234567890").unwrap();
+
+        let source = builder.finalize();
+        match source {
+            ImageSource::TempFile(path) => {
+                assert!(path.exists());
+                let data = fs::read(&path).unwrap();
+                assert_eq!(data, b"12345678901234567890");
+                // Clean up
+                let _ = fs::remove_file(&path);
+            }
+            _ => panic!("Expected temp file source"),
+        }
+    }
+
+    #[test]
+    fn test_chunked_builder_exceeds_max_size() {
+        let limits = ImageLimits {
+            max_image_size: 10,
+            inline_threshold: 100, // Keep inline to avoid temp file creation
+            ..Default::default()
+        };
+        let mut builder = ChunkedImageBuilder::new(1, limits);
+
+        builder.add_chunk(b"12345").unwrap();
+        builder.add_chunk(b"67890").unwrap();
+        builder.add_chunk(b"X").unwrap(); // This exceeds the limit
+
+        assert!(builder.is_rejected());
+
+        let source = builder.finalize();
+        match source {
+            ImageSource::Rejected { reason } => {
+                assert!(reason.contains("exceeds maximum size"));
+            }
+            _ => panic!("Expected rejected source"),
+        }
+    }
+
+    #[test]
+    fn test_image_storage_store_and_get() {
+        let limits = ImageLimits::default();
+        let mut storage = ImageStorage::new(limits);
+
+        let source = ImageSource::Inline(vec![1, 2, 3]);
+        let id = storage.store(source, Some(100), Some(100), ImageFormat::Png);
+
+        assert!(id.is_some());
+        let id = id.unwrap();
+
+        let metadata = storage.get(id);
+        assert!(metadata.is_some());
+        assert_eq!(metadata.unwrap().width, Some(100));
+    }
+
+    #[test]
+    fn test_image_storage_fifo_eviction() {
+        let limits = ImageLimits {
+            total_storage_limit: 100,
+            ..Default::default()
+        };
+        let mut storage = ImageStorage::new(limits);
+
+        // Store images that total more than limit
+        let id1 = storage.store(
+            ImageSource::Inline(vec![0; 40]),
+            None,
+            None,
+            ImageFormat::Unknown,
+        );
+        let id2 = storage.store(
+            ImageSource::Inline(vec![0; 40]),
+            None,
+            None,
+            ImageFormat::Unknown,
+        );
+        let id3 = storage.store(
+            ImageSource::Inline(vec![0; 40]),
+            None,
+            None,
+            ImageFormat::Unknown,
+        );
+
+        assert!(id1.is_some());
+        assert!(id2.is_some());
+        assert!(id3.is_some());
+
+        // First image should have been evicted
+        assert!(storage.get(id1.unwrap()).is_none());
+        // Later images should still exist
+        assert!(storage.get(id2.unwrap()).is_some());
+        assert!(storage.get(id3.unwrap()).is_some());
+    }
+
+    #[test]
+    fn test_image_storage_pixel_limit() {
+        let limits = ImageLimits {
+            max_pixels: 100,
+            ..Default::default()
+        };
+        let mut storage = ImageStorage::new(limits);
+
+        // This should fail - too many pixels
+        let id = storage.store(
+            ImageSource::Inline(vec![1, 2, 3]),
+            Some(20),
+            Some(20), // 400 pixels > 100 limit
+            ImageFormat::Png,
+        );
+
+        assert!(id.is_none());
+    }
+}

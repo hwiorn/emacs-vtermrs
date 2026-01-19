@@ -865,8 +865,8 @@ The function receives the URL as its argument.")
           ('attention-request
            (vtermrs--handle-attention-request (nth 1 event)))
           ('inline-image
-           (vtermrs--handle-inline-image (nth 1 event) (nth 2 event)
-                                         (nth 3 event) (nth 4 event) (nth 5 event)))
+           (vtermrs--handle-inline-image (nth 1 event) (nth 2 event) (nth 3 event)
+                                         (nth 4 event) (nth 5 event) (nth 6 event)))
           ('file-transfer
            (vtermrs--handle-file-transfer (nth 1 event) (nth 2 event)
                                           (nth 3 event) (nth 4 event)))
@@ -874,7 +874,8 @@ The function receives the URL as its argument.")
            (vtermrs--handle-audio-data (nth 1 event) (nth 2 event) (nth 3 event)))
           ('kitty-image
            (vtermrs--handle-kitty-image (nth 1 event) (nth 2 event) (nth 3 event)
-                                        (nth 4 event) (nth 5 event) (nth 6 event)))
+                                        (nth 4 event) (nth 5 event) (nth 6 event)
+                                        (nth 7 event)))
           ('icon-name-changed
            (vtermrs--handle-icon-name-changed (nth 1 event)))
           ('window-title-changed
@@ -1147,24 +1148,41 @@ Returns pixel value or nil. Supports: N (pixels), Npx, N%, Nauto."
      ((string-equal dim-str "auto") nil)
      (t nil))))
 
-(defun vtermrs--handle-inline-image (name data-b64 width height preserve-aspect)
-  "Handle inline image with NAME, DATA-B64, WIDTH, HEIGHT, PRESERVE-ASPECT."
+(defun vtermrs--handle-inline-image (name source-type source-data width height preserve-aspect)
+  "Handle inline image with NAME, SOURCE-TYPE, SOURCE-DATA, WIDTH, HEIGHT, PRESERVE-ASPECT.
+SOURCE-TYPE is one of: \"inline\" (base64 data), \"file\" (file path),
+\"shm\" (shared memory name), \"rejected\" (error reason)."
   (when vtermrs-enable-inline-images
     (condition-case err
-        (let* ((data (base64-decode-string data-b64))
+        (let* ((data (pcase source-type
+                       ("inline" (base64-decode-string source-data))
+                       ("file" nil)
+                       (_ nil)))
+               (file-path (when (string= source-type "file") source-data))
                (parsed-width (vtermrs--parse-image-dimension width))
                (parsed-height (vtermrs--parse-image-dimension height))
                (max-w (or parsed-width (window-body-width nil t)))
                (max-h (or parsed-height (/ (window-body-height nil t) 2)))
-               (image (create-image data nil t
-                                    :max-width max-w
-                                    :max-height max-h
-                                    :scale 1.0)))
+               (image (cond
+                       (data (create-image data nil t
+                                           :max-width max-w
+                                           :max-height max-h
+                                           :scale 1.0))
+                       (file-path (create-image file-path nil nil
+                                                :max-width max-w
+                                                :max-height max-h
+                                                :scale 1.0))
+                       ((string= source-type "rejected")
+                        (message "vtermrs: Image rejected: %s" source-data)
+                        nil))))
           (when image
             (let ((inhibit-read-only t))
               (goto-char (point-max))
               (insert-image image (or name "[image]"))
-              (insert "\n"))))
+              (insert "\n")
+              (when file-path
+                (put-text-property (1- (point)) (point)
+                                   'vtermrs-image-file file-path)))))
       (error (message "vtermrs: Failed to display image: %s" (error-message-string err))))))
 
 (defun vtermrs--handle-file-transfer (name data-b64 size inline)
@@ -1179,7 +1197,7 @@ Returns pixel value or nil. Supports: N (pixels), Npx, N%, Nauto."
             (set-buffer-multibyte nil)
             (insert data))
           (if inline
-              (vtermrs--handle-inline-image name data-b64 nil nil nil)
+              (vtermrs--handle-inline-image name "file" file-path nil nil nil)
             (message "vtermrs: File saved to %s" file-path)))
       (error (message "vtermrs: Failed to save file: %s" (error-message-string err))))))
 
@@ -1219,66 +1237,70 @@ Returns pixel value or nil. Supports: N (pixels), Npx, N%, Nauto."
 (defvar-local vtermrs--kitty-images (make-hash-table :test 'equal)
   "Hash table of Kitty images by ID.")
 
-(defun vtermrs--handle-kitty-image (action format data-b64 width height id)
+(defun vtermrs--handle-kitty-image (action format source-type source-data width height id)
   "Handle Kitty graphics protocol image.
 ACTION is the action type, FORMAT is the image format,
-DATA-B64 is base64-encoded data, WIDTH and HEIGHT are dimensions, ID is image id."
+SOURCE-TYPE is \"inline\", \"file\", \"shm\", or \"rejected\",
+SOURCE-DATA is base64 data, file path, shm name, or error reason,
+WIDTH and HEIGHT are dimensions, ID is image id."
   (when vtermrs-enable-inline-images
-    (pcase action
-      ("Transmit"
-       (when (and data-b64 (not (string-empty-p data-b64)))
-         (let ((data (condition-case nil
-                         (base64-decode-string data-b64)
-                       (error nil))))
-           (when data
-             (puthash (or id 0) data vtermrs--kitty-images)))))
-      ("TransmitAndDisplay"
-       (condition-case err
-           (let* ((data (base64-decode-string data-b64))
-                  (max-w (or width (window-body-width nil t)))
-                  (max-h (or height (/ (window-body-height nil t) 2)))
-                  (image (create-image data nil t
-                                       :max-width max-w
-                                       :max-height max-h)))
-             (when image
-               (puthash (or id 0) data vtermrs--kitty-images)
-               (let ((inhibit-read-only t))
-                 (goto-char (point-max))
-                 (insert-image image (format "[kitty:%d]" (or id 0)))
-                 (insert "\n"))))
-         (error (message "vtermrs: Failed to display Kitty image: %s" (error-message-string err)))))
-      ("Display"
-       (let ((data (gethash (or id 0) vtermrs--kitty-images)))
-         (when data
-           (condition-case err
-               (let* ((max-w (or width (window-body-width nil t)))
-                      (max-h (or height (/ (window-body-height nil t) 2)))
-                      (image (create-image data nil t
-                                           :max-width max-w
-                                           :max-height max-h)))
-                 (when image
-                   (let ((inhibit-read-only t))
-                     (goto-char (point-max))
-                     (insert-image image (format "[kitty:%d]" (or id 0)))
-                     (insert "\n"))))
-             (error (message "vtermrs: Failed to display Kitty image: %s" (error-message-string err)))))))
-      ("Delete"
-       (remhash (or id 0) vtermrs--kitty-images))
-      (_
-       (when (and data-b64 (not (string-empty-p data-b64)))
-         (condition-case err
-             (let* ((data (base64-decode-string data-b64))
-                    (max-w (or width (window-body-width nil t)))
-                    (max-h (or height (/ (window-body-height nil t) 2)))
-                    (image (create-image data nil t
-                                         :max-width max-w
-                                         :max-height max-h)))
-               (when image
-                 (let ((inhibit-read-only t))
-                   (goto-char (point-max))
-                   (insert-image image (format "[kitty:%d]" (or id 0)))
-                   (insert "\n"))))
-           (error (message "vtermrs: Failed to display Kitty image: %s" (error-message-string err)))))))))
+    (cond
+     ((string= source-type "rejected")
+      (message "vtermrs: Kitty image rejected: %s" source-data))
+     (t
+      (let* ((data (pcase source-type
+                     ("inline" (condition-case nil
+                                   (base64-decode-string source-data)
+                                 (error nil)))
+                     (_ nil)))
+             (file-path (when (string= source-type "file") source-data))
+             (max-w (or width (window-body-width nil t)))
+             (max-h (or height (/ (window-body-height nil t) 2))))
+        (pcase action
+          ("Transmit"
+           (when (or data file-path)
+             (puthash (or id 0) (or data file-path) vtermrs--kitty-images)))
+          ("TransmitAndDisplay"
+           (vtermrs--kitty-display-image data file-path max-w max-h id t))
+          ("Display"
+           (let ((stored (gethash (or id 0) vtermrs--kitty-images)))
+             (when stored
+               (if (stringp stored)
+                   (vtermrs--kitty-display-image nil stored max-w max-h id nil)
+                 (vtermrs--kitty-display-image stored nil max-w max-h id nil)))))
+          ("Delete"
+           (let ((stored (gethash (or id 0) vtermrs--kitty-images)))
+             (when (and stored (stringp stored) (file-exists-p stored)
+                        (string-prefix-p (temporary-file-directory) stored))
+               (delete-file stored))
+             (remhash (or id 0) vtermrs--kitty-images)))
+          (_
+           (vtermrs--kitty-display-image data file-path max-w max-h id nil))))))))
+
+(defun vtermrs--kitty-display-image (data file-path max-w max-h id store-p)
+  "Display a Kitty image with DATA or FILE-PATH.
+MAX-W and MAX-H are maximum dimensions, ID is image id.
+If STORE-P is non-nil, store the image data in the hash table."
+  (when (or data file-path)
+    (condition-case err
+        (let ((image (cond
+                      (data (create-image data nil t
+                                          :max-width max-w
+                                          :max-height max-h))
+                      (file-path (create-image file-path nil nil
+                                               :max-width max-w
+                                               :max-height max-h)))))
+          (when image
+            (when store-p
+              (puthash (or id 0) (or data file-path) vtermrs--kitty-images))
+            (let ((inhibit-read-only t))
+              (goto-char (point-max))
+              (insert-image image (format "[kitty:%d]" (or id 0)))
+              (insert "\n")
+              (when file-path
+                (put-text-property (1- (point)) (point)
+                                   'vtermrs-image-file file-path)))))
+      (error (message "vtermrs: Failed to display Kitty image: %s" (error-message-string err))))))
 
 ;;; ============================================================
 ;;; Mouse Support

@@ -6,6 +6,9 @@ mod backend;
 #[path = "../src/scrollback.rs"]
 mod scrollback;
 
+#[path = "../src/image_storage.rs"]
+mod image_storage;
+
 #[path = "../src/osc_interceptor.rs"]
 mod osc_interceptor;
 

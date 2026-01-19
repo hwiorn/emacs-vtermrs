@@ -15,6 +15,7 @@
 //! - Custom Audio Protocol
 
 use crate::event::{EventSender, TermEvent};
+use crate::image_storage::{ChunkedImageBuilder, ImageLimits, ImageSource};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use std::collections::HashMap;
 
@@ -63,6 +64,7 @@ pub struct InlineImage {
     pub height: Option<ImageDimension>,
     pub preserve_aspect_ratio: bool,
     pub data: Vec<u8>,
+    pub source: Option<ImageSource>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -133,6 +135,7 @@ pub struct KittyImage {
     pub y_offset: Option<u32>,
     pub data: Vec<u8>,
     pub more_data: bool,
+    pub source: Option<ImageSource>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -534,7 +537,8 @@ pub struct OscInterceptor {
     mouse_mode: MouseMode,
     kitty_keyboard_flags: KittyKeyboardFlags,
     kitty_keyboard_stack: Vec<KittyKeyboardFlags>,
-    kitty_image_chunks: HashMap<u32, Vec<u8>>,
+    kitty_image_chunks: HashMap<u32, ChunkedImageBuilder>,
+    image_limits: ImageLimits,
 }
 
 impl Default for OscInterceptor {
@@ -545,6 +549,10 @@ impl Default for OscInterceptor {
 
 impl OscInterceptor {
     pub fn new() -> Self {
+        Self::with_limits(ImageLimits::default())
+    }
+
+    pub fn with_limits(limits: ImageLimits) -> Self {
         Self {
             state: ParserState::Ground,
             osc_param: 0,
@@ -559,7 +567,16 @@ impl OscInterceptor {
             kitty_keyboard_flags: KittyKeyboardFlags::default(),
             kitty_keyboard_stack: Vec::new(),
             kitty_image_chunks: HashMap::new(),
+            image_limits: limits,
         }
+    }
+
+    pub fn set_image_limits(&mut self, limits: ImageLimits) {
+        self.image_limits = limits;
+    }
+
+    pub fn image_limits(&self) -> &ImageLimits {
+        &self.image_limits
     }
 
     pub fn set_event_sender(&mut self, sender: EventSender) {
@@ -1951,6 +1968,18 @@ impl OscInterceptor {
             Err(_) => return false,
         };
 
+        if data.len() > self.image_limits.max_image_size {
+            return false;
+        }
+
+        let source = if data.len() > self.image_limits.inline_threshold {
+            let mut builder = ChunkedImageBuilder::new(0, self.image_limits.clone());
+            let _ = builder.add_chunk(&data);
+            Some(builder.finalize())
+        } else {
+            Some(ImageSource::Inline(data.clone()))
+        };
+
         if let Some(ref sender) = self.event_sender {
             if inline {
                 sender.send(TermEvent::InlineImage(InlineImage {
@@ -1959,6 +1988,7 @@ impl OscInterceptor {
                     height,
                     preserve_aspect_ratio,
                     data,
+                    source,
                 }));
             } else {
                 sender.send(TermEvent::FileTransfer(FileTransfer {
@@ -2156,6 +2186,7 @@ impl OscInterceptor {
             y_offset: None,
             data: Vec::new(),
             more_data: false,
+            source: None,
         };
 
         for param in params_str.split(',') {
@@ -2210,27 +2241,46 @@ impl OscInterceptor {
             }
         }
 
-        if !base64_data.is_empty() {
-            if let Ok(decoded) = BASE64.decode(base64_data) {
-                image.data = decoded;
-            }
-        }
+        let decoded_data = if !base64_data.is_empty() {
+            BASE64.decode(base64_data).ok()
+        } else {
+            None
+        };
+
+        let id = image.image_id.unwrap_or(0);
 
         if image.more_data {
-            let id = image.image_id.unwrap_or(0);
-            self.kitty_image_chunks
+            let builder = self
+                .kitty_image_chunks
                 .entry(id)
-                .or_default()
-                .extend_from_slice(&image.data);
+                .or_insert_with(|| ChunkedImageBuilder::new(id, self.image_limits.clone()));
+            if let Some(data) = decoded_data {
+                let _ = builder.add_chunk(&data);
+            }
             return true;
         }
 
-        if let Some(id) = image.image_id {
-            if let Some(mut chunks) = self.kitty_image_chunks.remove(&id) {
-                chunks.extend_from_slice(&image.data);
-                image.data = chunks;
+        let source = if let Some(mut builder) = self.kitty_image_chunks.remove(&id) {
+            if let Some(data) = decoded_data {
+                let _ = builder.add_chunk(&data);
             }
+            builder.finalize()
+        } else if let Some(data) = decoded_data {
+            if data.len() > self.image_limits.inline_threshold {
+                let mut builder = ChunkedImageBuilder::new(id, self.image_limits.clone());
+                let _ = builder.add_chunk(&data);
+                builder.finalize()
+            } else {
+                ImageSource::Inline(data)
+            }
+        } else {
+            ImageSource::Inline(Vec::new())
+        };
+
+        if let ImageSource::Inline(ref data) = source {
+            image.data = data.clone();
         }
+        image.source = Some(source);
 
         if let Some(ref sender) = self.event_sender {
             sender.send(TermEvent::KittyImage(image));

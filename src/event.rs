@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use crate::scrollback::ScrollbackLine;
 
+pub use crate::image_storage::{ImageFormat, ImageLimits, ImageSource};
 pub use crate::osc_interceptor::{
     AudioData, ClipboardSelection, ColorSpec, ColorTarget, Context, ContextExitStatus,
     ContextMetadata, ContextType, CursorShape, DesktopNotification, FileTransfer, Hyperlink,
