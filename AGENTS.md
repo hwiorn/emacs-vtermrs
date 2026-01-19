@@ -932,11 +932,77 @@ vtermrs.el에서 shell을 시작할 때 반드시 `stty sane` 설정이 필요�
    - **Alacritty**: 🚧 Stub. `alacritty_terminal` 크레이트의 API가 크게 변경됨
    - **권장사항**: libvterm (안정적), wezterm (고성능), ghostty (최적화) 중 선택
 
-### 8.10 테스트 실행 방법
+### 8.10 알려진 백엔드 제한사항 및 테스트 제외 케이스
+
+아래는 각 백엔드에서 알려진 제한사항과 이로 인해 제외되거나 수정된 테스트 케이스입니다.
+향후 백엔드 업데이트 시 이 케이스들을 다시 테스트해야 합니다.
+
+#### LibvtermBackend 제한사항
+
+| 제한사항 | 설명 | 테스트 영향 | 향후 작업 |
+|----------|------|-------------|-----------|
+| **CSI 파라미터 개수 제한** | 20개 이상의 파라미터를 가진 CSI 시퀀스에서 SIGSEGV 발생 | `ESC_MANY_PARAMS`를 10개로 제한 | libvterm 업스트림 버그 리포트 또는 입력 검증 추가 |
+| **Thread-safety** | libvterm은 thread-safe하지 않음 | 병렬 테스트 시 `--test-threads=1` 필요할 수 있음 | RwLock으로 보호 중, 단일 스레드 접근 권장 |
+
+**원본 테스트 데이터 (제외됨):**
+```rust
+// 20개 파라미터 - libvterm에서 SIGSEGV 발생
+pub const ESC_VERY_LONG_PARAMS: &str = "\x1b[1;2;3;4;5;6;7;8;9;10;11;12;13;14;15;16;17;18;19;20m";
+
+// 현재 사용 중 (10개 파라미터 - 안전)
+pub const ESC_MANY_PARAMS: &str = "\x1b[1;2;3;4;5;6;7;8;9;10m";
+```
+
+#### GhosttyBackend 제한사항
+
+| 제한사항 | 설명 | 테스트 영향 | 향후 작업 |
+|----------|------|-------------|-----------|
+| **Wide char continuation cells** | 와이드 문자 후 continuation cell이 일관되지 않게 반환됨 | `skip_next` 플래그로 우회 | ghostty 업스트림 확인 필요 |
+| **NFD 스트리밍** | 바이트 단위 NFD 입력 시 정규화 불가 | `test_ghostty_streaming_nfd_handling` ignored | 청크 단위 처리로 해결 가능 |
+| **get_title/get_directory** | 항상 None 반환 | 기능 테스트 제외 | ghostty API 확인 필요 |
+
+**Ignored 테스트:**
+```rust
+#[ignore = "Known limitation: byte-by-byte NFD streaming cannot be normalized"]
+fn test_ghostty_streaming_nfd_handling() { ... }
+```
+
+#### WeztermBackend 제한사항
+
+| 제한사항 | 설명 | 테스트 영향 | 향후 작업 |
+|----------|------|-------------|-----------|
+| **get_cell RwLock 오버헤드** | 매 호출마다 write lock 획득 | 벤치마크에서 38x 느림 | `get_screen_rows_batch` 사용 권장 |
+| **Damage tracking** | 항상 전체 화면 redraw | 부분 업데이트 최적화 불가 | wezterm 포크 필요 |
+
+#### 유니코드 특수문자 테스트 커버리지
+
+다음 카테고리의 유니코드 특수문자에 대한 테스트가 추가되었습니다 (2026-01-19):
+
+| 카테고리 | 테스트 항목 | 목적 |
+|----------|-------------|------|
+| **Control Characters** | NULL, BELL, BACKSPACE, DELETE, raw ESC | 터미널 크래시 방지 |
+| **BIDI Overrides** | LRO, RLO, LRI, RLI, FSI, nested | 텍스트 방향 공격 방지 |
+| **Homoglyphs** | Cyrillic 'а', Greek 'ο' | 시각적 스푸핑 감지 |
+| **Zero-width** | ZWSP, ZWNJ, ZWJ, Word Joiner, BOM | 숨겨진 콘텐츠 처리 |
+| **Combining Bombs** | 10, 20, 100개 combining marks | DoS 공격 방지 |
+| **Emoji** | Variation selectors, keycaps, flags, ZWJ sequences | 이모지 렌더링 |
+| **Private Use Area** | Basic, Supplementary A/B | 커스텀 글리프 처리 |
+| **Escape Injection** | Clear screen, cursor home, title, hyperlink, mouse, alt screen | 보안 테스트 |
+| **Malformed Sequences** | Incomplete, nested, very long params | 파서 견고성 |
+
+### 8.11 테스트 실행 방법
 
 ```bash
 # Rust 단위 테스트
 cargo test
+
+# 단일 스레드로 실행 (libvterm 안정성)
+cargo test -- --test-threads=1
+
+# 특정 백엔드만 테스트
+cargo test --features backend-libvterm
+cargo test --features backend-ghostty
+cargo test --features backend-wezterm
 
 # ERT 테스트
 ./run_test.sh

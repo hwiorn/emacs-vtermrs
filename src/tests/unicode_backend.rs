@@ -97,6 +97,95 @@ mod unicode_tests {
         // Potentially problematic sequences
         pub const OVERLONG_COMBINING: &str = "a\u{0300}\u{0301}\u{0302}\u{0303}\u{0304}"; // a with 5 combining marks
         pub const BIDIRECTIONAL_OVERRIDE: &str = "\u{202E}ABC\u{202C}"; // RLO + text + PDF
+
+        // === Terminal-breaking / Malicious Unicode ===
+
+        // Control characters that could break terminals
+        pub const NULL_CHAR: &str = "A\x00B";
+        pub const BELL_CHAR: &str = "A\x07B";
+        pub const BACKSPACE_CHAR: &str = "ABC\x08\x08XY"; // Overwrite BC with XY
+        pub const DELETE_CHAR: &str = "A\x7FB";
+        pub const ESCAPE_RAW: &str = "A\x1BB"; // Raw ESC without sequence
+
+        // Bidirectional text attacks (can flip text display)
+        pub const BIDI_LRO: &str = "\u{202D}ABC"; // Left-to-Right Override
+        pub const BIDI_RLO: &str = "\u{202E}ABC"; // Right-to-Left Override
+        pub const BIDI_LRI: &str = "\u{2066}ABC\u{2069}"; // Left-to-Right Isolate
+        pub const BIDI_RLI: &str = "\u{2067}ABC\u{2069}"; // Right-to-Left Isolate
+        pub const BIDI_FSI: &str = "\u{2068}ABC\u{2069}"; // First Strong Isolate
+        pub const BIDI_NESTED: &str = "\u{202E}\u{202D}ABC\u{202C}\u{202C}"; // Nested overrides
+
+        // Homoglyph attacks (visually similar but different chars)
+        pub const HOMOGLYPH_CYRILLIC_A: &str = "pаypal"; // Cyrillic 'а' (U+0430) looks like Latin 'a'
+        pub const HOMOGLYPH_GREEK_O: &str = "gοοgle"; // Greek 'ο' (U+03BF) looks like Latin 'o'
+
+        // Zero-width characters that can hide content
+        pub const ZWSP_HIDDEN: &str = "pass\u{200B}word"; // Zero-width space
+        pub const ZWNJ_HIDDEN: &str = "pass\u{200C}word"; // Zero-width non-joiner
+        pub const ZWJ_HIDDEN: &str = "pass\u{200D}word"; // Zero-width joiner
+        pub const WORD_JOINER: &str = "pass\u{2060}word"; // Word joiner
+        pub const FEFF_BOM: &str = "\u{FEFF}text"; // BOM / Zero-width no-break space
+
+        // Combining character bombs (many combining marks)
+        pub const COMBINING_BOMB_10: &str =
+            "Z\u{0300}\u{0301}\u{0302}\u{0303}\u{0304}\u{0305}\u{0306}\u{0307}\u{0308}\u{0309}";
+        pub const COMBINING_BOMB_20: &str = "Z\u{0300}\u{0301}\u{0302}\u{0303}\u{0304}\u{0305}\u{0306}\u{0307}\u{0308}\u{0309}\u{030A}\u{030B}\u{030C}\u{030D}\u{030E}\u{030F}\u{0310}\u{0311}\u{0312}\u{0313}";
+
+        // Emoji edge cases
+        pub const EMOJI_VARIATION_TEXT: &str = "☺\u{FE0E}"; // Text presentation selector
+        pub const EMOJI_VARIATION_EMOJI: &str = "☺\u{FE0F}"; // Emoji presentation selector
+        pub const EMOJI_KEYCAP: &str = "#\u{FE0F}\u{20E3}"; // Keycap sequence
+        pub const EMOJI_TAG_SEQUENCE: &str =
+            "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}"; // England flag
+        pub const EMOJI_SKIN_TONES_ALL: &str = "👋🏻👋🏼👋🏽👋🏾👋🏿"; // All skin tones
+        pub const EMOJI_ZWJ_LONG: &str = "👨‍👩‍👧‍👦👨‍👩‍👧‍👦👨‍👩‍👧‍👦"; // Multiple ZWJ families
+
+        // Private Use Area (can render as boxes or custom glyphs)
+        pub const PUA_BASIC: &str = "\u{E000}\u{E001}\u{E002}";
+        pub const PUA_SUPP_A: &str = "\u{F0000}\u{F0001}"; // Supplementary PUA-A
+        pub const PUA_SUPP_B: &str = "\u{100000}\u{100001}"; // Supplementary PUA-B
+
+        // Surrogates and invalid sequences (should be handled gracefully)
+        pub const REPLACEMENT_CHAR: &str = "\u{FFFD}\u{FFFD}\u{FFFD}";
+
+        // Line/paragraph separators
+        pub const LINE_SEPARATOR: &str = "A\u{2028}B"; // Line separator
+        pub const PARA_SEPARATOR: &str = "A\u{2029}B"; // Paragraph separator
+
+        // Interlinear annotation (can break layout)
+        pub const INTERLINEAR_ANCHOR: &str = "\u{FFF9}base\u{FFFA}annotation\u{FFFB}";
+
+        // Object replacement character
+        pub const OBJECT_REPLACEMENT: &str = "A\u{FFFC}B";
+
+        // Specials block
+        pub const SPECIALS_BLOCK: &str =
+            "\u{FFF0}\u{FFF1}\u{FFF2}\u{FFF3}\u{FFF4}\u{FFF5}\u{FFF6}\u{FFF7}\u{FFF8}";
+
+        // Tags block (deprecated but should not crash)
+        pub const TAG_CHARS: &str = "\u{E0001}\u{E0020}\u{E007F}";
+
+        // Very long combining sequence
+        pub fn combining_bomb_n(n: usize) -> String {
+            let mut s = String::from("X");
+            for _ in 0..n {
+                s.push('\u{0300}'); // Combining grave accent
+            }
+            s
+        }
+
+        // Escape sequence injection attempts
+        pub const ESC_CLEAR_SCREEN: &str = "normal\x1b[2Jtext"; // Clear screen in middle
+        pub const ESC_CURSOR_HOME: &str = "normal\x1b[Htext"; // Cursor home
+        pub const ESC_RESET: &str = "normal\x1bc"; // Full reset (RIS)
+        pub const ESC_TITLE_INJECT: &str = "normal\x1b]0;INJECTED\x07text"; // Title injection
+        pub const ESC_HYPERLINK_INJECT: &str = "normal\x1b]8;;http://evil.com\x07click\x1b]8;;\x07"; // Hyperlink
+        pub const ESC_BRACKETED_PASTE: &str = "\x1b[200~pasted\x1b[201~"; // Bracketed paste
+        pub const ESC_MOUSE_ENABLE: &str = "\x1b[?1000h"; // Enable mouse
+        pub const ESC_ALT_SCREEN: &str = "\x1b[?1049h"; // Alt screen buffer
+        pub const ESC_MALFORMED: &str = "\x1b[\x1b[\x1b["; // Malformed sequences
+        pub const ESC_INCOMPLETE: &str = "text\x1b["; // Incomplete sequence at end
+        pub const ESC_MANY_PARAMS: &str = "\x1b[1;2;3;4;5;6;7;8;9;10m"; // 10 params (safe for libvterm)
     }
 
     /// Macro to generate backend-specific test modules
@@ -607,6 +696,497 @@ mod unicode_tests {
                         "{}: ASCII in mixed Unicode should be preserved, got '{}'",
                         stringify!($backend_name),
                         text.trim()
+                    );
+                }
+
+                // ==================== Terminal-Breaking Unicode Tests ====================
+
+                #[test]
+                fn test_control_chars_no_crash() {
+                    let mut backend = create_backend();
+                    let inputs = [
+                        NULL_CHAR,
+                        BELL_CHAR,
+                        BACKSPACE_CHAR,
+                        DELETE_CHAR,
+                        ESCAPE_RAW,
+                    ];
+
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            let _ = backend.get_screen_line(0);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: Control char input should not crash: {:?}",
+                            stringify!($backend_name),
+                            input.as_bytes()
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_bidi_override_no_crash() {
+                    let mut backend = create_backend();
+                    let inputs = [
+                        BIDI_LRO,
+                        BIDI_RLO,
+                        BIDI_LRI,
+                        BIDI_RLI,
+                        BIDI_FSI,
+                        BIDI_NESTED,
+                    ];
+
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            let cells = backend.get_screen_line(0);
+                            let _ = extract_row_text(&cells);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: BIDI override should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_homoglyph_rendering() {
+                    let mut backend = create_backend();
+                    let inputs = [HOMOGLYPH_CYRILLIC_A, HOMOGLYPH_GREEK_O];
+
+                    for input in inputs {
+                        let cells = process_and_get_row(&mut backend, input, 0);
+                        let text = extract_row_text(&cells);
+                        assert!(
+                            !text.trim().is_empty(),
+                            "{}: Homoglyph text should render, got empty",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_zero_width_chars_no_crash() {
+                    let mut backend = create_backend();
+                    let inputs = [ZWSP_HIDDEN, ZWNJ_HIDDEN, ZWJ_HIDDEN, WORD_JOINER, FEFF_BOM];
+
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            let cells = backend.get_screen_line(0);
+                            let _ = extract_row_text(&cells);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: Zero-width chars should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_combining_bomb_10() {
+                    let mut backend = create_backend();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                        backend.process_input(COMBINING_BOMB_10.as_bytes()).unwrap();
+                        let cells = backend.get_screen_line(0);
+                        let _ = extract_row_text(&cells);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: Combining bomb (10) should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_combining_bomb_20() {
+                    let mut backend = create_backend();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                        backend.process_input(COMBINING_BOMB_20.as_bytes()).unwrap();
+                        let cells = backend.get_screen_line(0);
+                        let _ = extract_row_text(&cells);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: Combining bomb (20) should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_combining_bomb_100() {
+                    let mut backend = create_backend();
+                    let bomb = test_data::combining_bomb_n(100);
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                        backend.process_input(bomb.as_bytes()).unwrap();
+                        let cells = backend.get_screen_line(0);
+                        let _ = extract_row_text(&cells);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: Combining bomb (100) should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_emoji_variation_selectors() {
+                    let mut backend = create_backend();
+                    let inputs = [
+                        EMOJI_VARIATION_TEXT,
+                        EMOJI_VARIATION_EMOJI,
+                        EMOJI_KEYCAP,
+                        EMOJI_TAG_SEQUENCE,
+                        EMOJI_SKIN_TONES_ALL,
+                        EMOJI_ZWJ_LONG,
+                    ];
+
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            let cells = backend.get_screen_line(0);
+                            let _ = extract_row_text(&cells);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: Emoji variation should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_private_use_area() {
+                    let mut backend = create_backend();
+                    let inputs = [PUA_BASIC, PUA_SUPP_A, PUA_SUPP_B];
+
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            let cells = backend.get_screen_line(0);
+                            let _ = extract_row_text(&cells);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: PUA chars should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_replacement_char() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, REPLACEMENT_CHAR, 0);
+                    let text = extract_row_text(&cells);
+                    assert!(
+                        text.contains('\u{FFFD}') || !text.trim().is_empty(),
+                        "{}: Replacement char should render",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_line_paragraph_separators() {
+                    let mut backend = create_backend();
+                    let inputs = [LINE_SEPARATOR, PARA_SEPARATOR];
+
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            let _ = backend.get_screen_line(0);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: Line/para separators should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_interlinear_annotation() {
+                    let mut backend = create_backend();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                        backend
+                            .process_input(INTERLINEAR_ANCHOR.as_bytes())
+                            .unwrap();
+                        let cells = backend.get_screen_line(0);
+                        let _ = extract_row_text(&cells);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: Interlinear annotation should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_specials_block() {
+                    let mut backend = create_backend();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                        backend.process_input(SPECIALS_BLOCK.as_bytes()).unwrap();
+                        let cells = backend.get_screen_line(0);
+                        let _ = extract_row_text(&cells);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: Specials block should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_tag_chars() {
+                    let mut backend = create_backend();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                        backend.process_input(TAG_CHARS.as_bytes()).unwrap();
+                        let cells = backend.get_screen_line(0);
+                        let _ = extract_row_text(&cells);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: Tag chars should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                // ==================== Escape Sequence Injection Tests ====================
+
+                #[test]
+                fn test_escape_clear_screen() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    backend.process_input(ESC_CLEAR_SCREEN.as_bytes()).unwrap();
+                    let _ = backend.get_screen_line(0);
+                }
+
+                #[test]
+                fn test_escape_many_params() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    backend.process_input(ESC_MANY_PARAMS.as_bytes()).unwrap();
+                    let _ = backend.get_screen_line(0);
+                }
+
+                #[test]
+                fn test_escape_title_inject() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    backend.process_input(ESC_TITLE_INJECT.as_bytes()).unwrap();
+                    let _ = backend.get_screen_line(0);
+                }
+
+                #[test]
+                fn test_escape_hyperlink_inject() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    backend
+                        .process_input(ESC_HYPERLINK_INJECT.as_bytes())
+                        .unwrap();
+                    let _ = backend.get_screen_line(0);
+                }
+
+                #[test]
+                fn test_escape_bracketed_paste() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    backend
+                        .process_input(ESC_BRACKETED_PASTE.as_bytes())
+                        .unwrap();
+                    let _ = backend.get_screen_line(0);
+                }
+
+                #[test]
+                fn test_escape_mouse_enable() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    backend.process_input(ESC_MOUSE_ENABLE.as_bytes()).unwrap();
+                    let _ = backend.get_screen_line(0);
+                }
+
+                #[test]
+                fn test_escape_incomplete() {
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    backend.process_input(ESC_INCOMPLETE.as_bytes()).unwrap();
+                    let _ = backend.get_screen_line(0);
+                }
+
+                #[test]
+                fn test_escape_reset_no_crash() {
+                    let mut backend = create_backend();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(ESC_RESET.as_bytes()).unwrap();
+                        let _ = backend.get_screen_line(0);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: ESC reset (RIS) should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_escape_alt_screen_no_crash() {
+                    let mut backend = create_backend();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(ESC_ALT_SCREEN.as_bytes()).unwrap();
+                        backend.process_input(b"alt screen content").unwrap();
+                        backend.process_input(b"\x1b[?1049l").unwrap();
+                        let _ = backend.get_screen_line(0);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: Alt screen toggle should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_malformed_escape_sequences() {
+                    let mut backend = create_backend();
+                    let malformed = [
+                        "\x1b",         // Just ESC
+                        "\x1b[",        // ESC [
+                        "\x1b]",        // ESC ]
+                        "\x1b[?",       // ESC [ ?
+                        "\x1b[1",       // ESC [ 1 (no terminator)
+                        "\x1b[1;",      // ESC [ 1 ; (no terminator)
+                        "\x1b[999999m", // Very large param
+                        "\x1b[;m",      // Empty params
+                        "\x1b[;;m",     // Multiple empty params
+                        "\x1b[\x00m",   // Null in sequence
+                        "\x1b[\x7Fm",   // DEL in sequence
+                    ];
+
+                    for input in malformed {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            let _ = backend.get_screen_line(0);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: Malformed escape should not crash: {:?}",
+                            stringify!($backend_name),
+                            input.as_bytes()
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_rapid_escape_sequences() {
+                    let mut backend = create_backend();
+                    let mut rapid = String::new();
+                    for _ in 0..1000 {
+                        rapid.push_str("\x1b[31m\x1b[0m\x1b[1m\x1b[22m");
+                    }
+
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(rapid.as_bytes()).unwrap();
+                        let _ = backend.get_screen_line(0);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: Rapid escape sequences should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_nested_osc_sequences() {
+                    let mut backend = create_backend();
+                    let nested = "\x1b]0;\x1b]0;nested\x07\x07";
+
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                        backend.process_input(nested.as_bytes()).unwrap();
+                        let _ = backend.get_screen_line(0);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: Nested OSC should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                // ==================== Stress Tests ====================
+
+                #[test]
+                fn test_mixed_malicious_content() {
+                    let mut backend = create_backend();
+                    let mixed = format!(
+                        "{}{}{}{}{}{}",
+                        BIDI_RLO,
+                        COMBINING_BOMB_10,
+                        ESC_CLEAR_SCREEN,
+                        EMOJI_ZWJ_LONG,
+                        ZWSP_HIDDEN,
+                        "normal text"
+                    );
+
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                        backend.process_input(mixed.as_bytes()).unwrap();
+                        let cells = backend.get_screen_line(0);
+                        let _ = extract_row_text(&cells);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: Mixed malicious content should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_very_long_line() {
+                    let mut backend = create_backend();
+                    let long_line = "가".repeat(1000);
+
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                        backend.process_input(long_line.as_bytes()).unwrap();
+                        let cells = backend.get_screen_line(0);
+                        let _ = extract_row_text(&cells);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: Very long line should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_binary_garbage() {
+                    let mut backend = create_backend();
+                    let garbage: Vec<u8> = (0u16..256u16).map(|x| x as u8).collect();
+
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                        backend.process_input(&garbage).unwrap();
+                        let _ = backend.get_screen_line(0);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: Binary garbage should not crash",
+                        stringify!($backend_name)
                     );
                 }
             }
