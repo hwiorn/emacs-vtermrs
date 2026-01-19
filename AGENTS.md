@@ -989,6 +989,20 @@ fn test_ghostty_streaming_nfd_handling() { ... }
 | **Private Use Area** | Basic, Supplementary A/B | 커스텀 글리프 처리 |
 | **Escape Injection** | Clear screen, cursor home, title, hyperlink, mouse, alt screen | 보안 테스트 |
 | **Malformed Sequences** | Incomplete, nested, very long params | 파서 견고성 |
+| **Invalid UTF-8** | Surrogate pairs, overlong, truncated, out-of-range | UTF-8 디코더 견고성 |
+| **SGR Attributes** | Underline styles, overline, 256-color, RGB, combined | 텍스트 속성 렌더링 |
+| **DCS/APC Sequences** | Sixel, DECRQSS, Kitty graphics | 특수 프로토콜 처리 |
+| **Cursor Movement** | Beyond boundaries, negative positions | 경계 조건 처리 |
+| **Tab Handling** | Simple, many tabs, with Unicode | 탭 문자 처리 |
+| **Scroll Region** | Set/reset scroll region | 스크롤 영역 처리 |
+| **Character Sets** | G0/G1 special graphics, SO/SI | 문자셋 전환 |
+| **Mode Switches** | Insert, replace, origin, autowrap | 터미널 모드 전환 |
+| **Line Wrapping** | Wide char at boundary, wrap multiple | 줄바꿈 경계 조건 |
+
+**테스트 통계 (2026-01-19):**
+- 총 유니코드 테스트: 258개 (백엔드당 86개 × 3)
+- 크로스 백엔드 비교 테스트: 7개
+- 총 Rust 테스트: 377개
 
 ### 8.11 테스트 실행 방법
 

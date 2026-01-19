@@ -186,6 +186,127 @@ mod unicode_tests {
         pub const ESC_MALFORMED: &str = "\x1b[\x1b[\x1b["; // Malformed sequences
         pub const ESC_INCOMPLETE: &str = "text\x1b["; // Incomplete sequence at end
         pub const ESC_MANY_PARAMS: &str = "\x1b[1;2;3;4;5;6;7;8;9;10m"; // 10 params (safe for libvterm)
+
+        // === Invalid UTF-8 sequences (from ghostty UTF8Decoder tests) ===
+
+        // Illegally terminated sequence (starts 4-byte but ends early)
+        pub const UTF8_ILLEGAL_TERMINATE: &[u8] = b"\xF0\x9F"; // Incomplete 4-byte sequence
+                                                               // Illegal surrogate pair (U+D800 encoded as UTF-8)
+        pub const UTF8_SURROGATE: &[u8] = b"\xED\xA0\x80"; // U+D800 (invalid)
+                                                           // Overlong encoding of ASCII (2-byte encoding of '/')
+        pub const UTF8_OVERLONG: &[u8] = b"\xC0\xAF"; // Overlong '/'
+                                                      // Invalid continuation byte
+        pub const UTF8_BAD_CONTINUATION: &[u8] = b"\xE0\x80\x80"; // Invalid
+                                                                  // Truncated 3-byte sequence
+        pub const UTF8_TRUNCATED_3: &[u8] = b"\xE2\x82"; // Incomplete Euro sign
+                                                         // Truncated 4-byte sequence
+        pub const UTF8_TRUNCATED_4: &[u8] = b"\xF0\x9F\x98"; // Incomplete emoji
+                                                             // Out of range (> U+10FFFF)
+        pub const UTF8_OUT_OF_RANGE: &[u8] = b"\xF4\x90\x80\x80"; // U+110000 (invalid)
+                                                                  // Mixed valid and invalid
+        pub const UTF8_MIXED_INVALID: &[u8] = b"Hello\xF0\x9F\xE2\x82World"; // Valid + invalid + valid
+
+        // === SGR (Select Graphic Rendition) edge cases ===
+
+        // Underline styles (SGR 4:x)
+        pub const SGR_UNDERLINE_SINGLE: &str = "\x1b[4mtext\x1b[24m";
+        pub const SGR_UNDERLINE_DOUBLE: &str = "\x1b[4:2mtext\x1b[24m";
+        pub const SGR_UNDERLINE_CURLY: &str = "\x1b[4:3mtext\x1b[24m";
+        pub const SGR_UNDERLINE_DOTTED: &str = "\x1b[4:4mtext\x1b[24m";
+        pub const SGR_UNDERLINE_DASHED: &str = "\x1b[4:5mtext\x1b[24m";
+
+        // Underline color (SGR 58)
+        pub const SGR_UNDERLINE_COLOR_RGB: &str = "\x1b[4m\x1b[58:2::255:0:0mtext\x1b[59m\x1b[24m";
+        pub const SGR_UNDERLINE_COLOR_256: &str = "\x1b[4m\x1b[58:5:196mtext\x1b[59m\x1b[24m";
+
+        // Overline (SGR 53/55)
+        pub const SGR_OVERLINE: &str = "\x1b[53mtext\x1b[55m";
+
+        // 256-color (SGR 38;5;n / 48;5;n)
+        pub const SGR_256_FG: &str = "\x1b[38;5;196mred\x1b[39m";
+        pub const SGR_256_BG: &str = "\x1b[48;5;21mblue\x1b[49m";
+
+        // RGB color (SGR 38;2;r;g;b / 48;2;r;g;b)
+        pub const SGR_RGB_FG: &str = "\x1b[38;2;255;128;0morange\x1b[39m";
+        pub const SGR_RGB_BG: &str = "\x1b[48;2;0;255;128mgreen\x1b[49m";
+
+        // RGB with colorspace (SGR 38:2:cs:r:g:b)
+        pub const SGR_RGB_COLORSPACE: &str = "\x1b[38:2:1:255:0:0mred\x1b[39m";
+
+        // Combined attributes
+        pub const SGR_COMBINED: &str = "\x1b[1;3;4;38;2;255;0;0mbold italic underline red\x1b[0m";
+
+        // Bright colors (SGR 90-97, 100-107)
+        pub const SGR_BRIGHT_FG: &str = "\x1b[91mbright red\x1b[39m";
+        pub const SGR_BRIGHT_BG: &str = "\x1b[101mbright red bg\x1b[49m";
+
+        // Faint/dim (SGR 2)
+        pub const SGR_FAINT: &str = "\x1b[2mfaint\x1b[22m";
+
+        // Invisible (SGR 8)
+        pub const SGR_INVISIBLE: &str = "\x1b[8minvisible\x1b[28m";
+
+        // === DCS/APC sequences ===
+
+        // Device Control String (Sixel placeholder)
+        pub const DCS_SIXEL_START: &str = "\x1bPq\x1b\\"; // Empty sixel
+                                                          // DECRQSS (Request Selection or Setting)
+        pub const DCS_DECRQSS: &str = "\x1bP$qm\x1b\\"; // Request SGR
+
+        // APC (Application Program Command)
+        pub const APC_SIMPLE: &str = "\x1b_test\x1b\\";
+        // Kitty graphics placeholder
+        pub const APC_KITTY_GRAPHICS: &str = "\x1b_Ga=T,f=100,s=1,v=1;AAAA\x1b\\";
+
+        // === Cursor movement edge cases ===
+
+        // Move cursor beyond screen boundaries
+        pub const CURSOR_BEYOND_RIGHT: &str = "\x1b[999C"; // Move right 999 columns
+        pub const CURSOR_BEYOND_DOWN: &str = "\x1b[999B"; // Move down 999 rows
+        pub const CURSOR_BEYOND_LEFT: &str = "\x1b[999D"; // Move left 999 columns
+        pub const CURSOR_BEYOND_UP: &str = "\x1b[999A"; // Move up 999 rows
+        pub const CURSOR_ABSOLUTE_BEYOND: &str = "\x1b[999;999H"; // Absolute position beyond screen
+        pub const CURSOR_NEGATIVE: &str = "\x1b[0;0H"; // Row/col 0 (should be treated as 1)
+
+        // === Tab handling ===
+
+        pub const TAB_SIMPLE: &str = "A\tB\tC";
+        pub const TAB_MANY: &str = "\t\t\t\t\t\t\t\t\t\t"; // 10 tabs
+        pub const TAB_WITH_UNICODE: &str = "한글\t이모지😀\t끝";
+
+        // === Line wrapping edge cases ===
+
+        // Wide char at exact boundary (col 79 with width 2)
+        pub fn wide_at_boundary() -> String {
+            " ".repeat(79) + "가"
+        }
+
+        // Wide char one before boundary (col 78 with width 2 - fits exactly)
+        pub fn wide_fits_exactly() -> String {
+            " ".repeat(78) + "가"
+        }
+
+        // Multiple wide chars wrapping
+        pub fn wide_wrap_multiple() -> String {
+            "가".repeat(50) // 100 columns, wraps on 80-col terminal
+        }
+
+        // === Scroll region tests ===
+
+        pub const SCROLL_REGION_SET: &str = "\x1b[5;20r"; // Set scroll region lines 5-20
+        pub const SCROLL_REGION_RESET: &str = "\x1b[r"; // Reset scroll region
+
+        // === Character set switching ===
+
+        pub const CHARSET_G0_SPECIAL: &str = "\x1b(0lqk\x1b(B"; // Line drawing: ┌─┐
+        pub const CHARSET_G1_SPECIAL: &str = "\x1b)0\x0elqk\x0f"; // Via SO/SI
+
+        // === Mode switches ===
+
+        pub const MODE_INSERT: &str = "\x1b[4h"; // Insert mode
+        pub const MODE_REPLACE: &str = "\x1b[4l"; // Replace mode
+        pub const MODE_ORIGIN: &str = "\x1b[?6h"; // Origin mode
+        pub const MODE_AUTOWRAP: &str = "\x1b[?7h"; // Autowrap mode
     }
 
     /// Macro to generate backend-specific test modules
@@ -1188,6 +1309,477 @@ mod unicode_tests {
                         "{}: Binary garbage should not crash",
                         stringify!($backend_name)
                     );
+                }
+
+                // ==================== Invalid UTF-8 Tests ====================
+
+                #[test]
+                fn test_utf8_illegal_terminate() {
+                    let mut backend = create_backend();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                        backend.process_input(UTF8_ILLEGAL_TERMINATE).unwrap();
+                        let cells = backend.get_screen_line(0);
+                        let _ = extract_row_text(&cells);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: Illegally terminated UTF-8 should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_utf8_surrogate() {
+                    let mut backend = create_backend();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                        backend.process_input(UTF8_SURROGATE).unwrap();
+                        let cells = backend.get_screen_line(0);
+                        let _ = extract_row_text(&cells);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: UTF-8 surrogate pair should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_utf8_overlong() {
+                    let mut backend = create_backend();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                        backend.process_input(UTF8_OVERLONG).unwrap();
+                        let cells = backend.get_screen_line(0);
+                        let _ = extract_row_text(&cells);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: Overlong UTF-8 encoding should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_utf8_bad_continuation() {
+                    let mut backend = create_backend();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                        backend.process_input(UTF8_BAD_CONTINUATION).unwrap();
+                        let cells = backend.get_screen_line(0);
+                        let _ = extract_row_text(&cells);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: Bad UTF-8 continuation should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_utf8_truncated() {
+                    let mut backend = create_backend();
+                    let inputs = [UTF8_TRUNCATED_3, UTF8_TRUNCATED_4];
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input).unwrap();
+                            let cells = backend.get_screen_line(0);
+                            let _ = extract_row_text(&cells);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: Truncated UTF-8 should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_utf8_out_of_range() {
+                    let mut backend = create_backend();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                        backend.process_input(UTF8_OUT_OF_RANGE).unwrap();
+                        let cells = backend.get_screen_line(0);
+                        let _ = extract_row_text(&cells);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: Out-of-range UTF-8 should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_utf8_mixed_invalid() {
+                    let mut backend = create_backend();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                        backend.process_input(UTF8_MIXED_INVALID).unwrap();
+                        let cells = backend.get_screen_line(0);
+                        let text = extract_row_text(&cells);
+                        assert!(
+                            text.contains("Hello") && text.contains("World"),
+                            "Valid parts should be preserved around invalid UTF-8"
+                        );
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: Mixed valid/invalid UTF-8 should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                // ==================== SGR Attribute Tests ====================
+
+                #[test]
+                fn test_sgr_underline_styles() {
+                    let mut backend = create_backend();
+                    let inputs = [
+                        SGR_UNDERLINE_SINGLE,
+                        SGR_UNDERLINE_DOUBLE,
+                        SGR_UNDERLINE_CURLY,
+                        SGR_UNDERLINE_DOTTED,
+                        SGR_UNDERLINE_DASHED,
+                    ];
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            let cells = backend.get_screen_line(0);
+                            let text = extract_row_text(&cells);
+                            assert!(text.contains("text"), "Text should be rendered");
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: Underline style should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_sgr_underline_color() {
+                    let mut backend = create_backend();
+                    let inputs = [SGR_UNDERLINE_COLOR_RGB, SGR_UNDERLINE_COLOR_256];
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            let cells = backend.get_screen_line(0);
+                            let text = extract_row_text(&cells);
+                            assert!(text.contains("text"), "Text should be rendered");
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: Underline color should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_sgr_overline() {
+                    let mut backend = create_backend();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                        backend.process_input(SGR_OVERLINE.as_bytes()).unwrap();
+                        let cells = backend.get_screen_line(0);
+                        let text = extract_row_text(&cells);
+                        assert!(text.contains("text"), "Text should be rendered");
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: Overline should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_sgr_256_colors() {
+                    let mut backend = create_backend();
+                    let inputs = [SGR_256_FG, SGR_256_BG];
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            let _ = backend.get_screen_line(0);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: 256-color should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_sgr_rgb_colors() {
+                    let mut backend = create_backend();
+                    let inputs = [SGR_RGB_FG, SGR_RGB_BG, SGR_RGB_COLORSPACE];
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            let _ = backend.get_screen_line(0);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: RGB color should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_sgr_combined_attributes() {
+                    let mut backend = create_backend();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                        backend.process_input(SGR_COMBINED.as_bytes()).unwrap();
+                        let cells = backend.get_screen_line(0);
+                        let text = extract_row_text(&cells);
+                        assert!(text.contains("bold"), "Text should be rendered");
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: Combined SGR attributes should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_sgr_bright_colors() {
+                    let mut backend = create_backend();
+                    let inputs = [SGR_BRIGHT_FG, SGR_BRIGHT_BG];
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            let _ = backend.get_screen_line(0);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: Bright colors should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_sgr_faint_invisible() {
+                    let mut backend = create_backend();
+                    let inputs = [SGR_FAINT, SGR_INVISIBLE];
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            let _ = backend.get_screen_line(0);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: Faint/invisible should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                // ==================== DCS/APC Tests ====================
+
+                #[test]
+                fn test_dcs_sequences() {
+                    let mut backend = create_backend();
+                    let inputs = [DCS_SIXEL_START, DCS_DECRQSS];
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            let _ = backend.get_screen_line(0);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: DCS sequence should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                #[test]
+                fn test_apc_sequences() {
+                    let mut backend = create_backend();
+                    let inputs = [APC_SIMPLE, APC_KITTY_GRAPHICS];
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            let _ = backend.get_screen_line(0);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: APC sequence should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                // ==================== Cursor Movement Tests ====================
+
+                #[test]
+                fn test_cursor_beyond_boundaries() {
+                    let mut backend = create_backend();
+                    let inputs = [
+                        CURSOR_BEYOND_RIGHT,
+                        CURSOR_BEYOND_DOWN,
+                        CURSOR_BEYOND_LEFT,
+                        CURSOR_BEYOND_UP,
+                        CURSOR_ABSOLUTE_BEYOND,
+                        CURSOR_NEGATIVE,
+                    ];
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            backend.process_input(b"X").unwrap();
+                            let _ = backend.get_screen_line(0);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: Cursor beyond boundaries should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                // ==================== Tab Handling Tests ====================
+
+                #[test]
+                fn test_tab_simple() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, TAB_SIMPLE, 0);
+                    let text = extract_row_text(&cells);
+                    assert!(
+                        text.contains('A') && text.contains('B') && text.contains('C'),
+                        "{}: Tab-separated text should be preserved, got '{}'",
+                        stringify!($backend_name),
+                        text.trim()
+                    );
+                }
+
+                #[test]
+                fn test_tab_many() {
+                    let mut backend = create_backend();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                        backend.process_input(TAB_MANY.as_bytes()).unwrap();
+                        let _ = backend.get_screen_line(0);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: Many tabs should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_tab_with_unicode() {
+                    let mut backend = create_backend();
+                    let cells = process_and_get_row(&mut backend, TAB_WITH_UNICODE, 0);
+                    let text = extract_row_text(&cells);
+                    assert!(
+                        text.contains("한글") && text.contains("끝"),
+                        "{}: Tab with Unicode should preserve text, got '{}'",
+                        stringify!($backend_name),
+                        text.trim()
+                    );
+                }
+
+                // ==================== Scroll Region Tests ====================
+
+                #[test]
+                fn test_scroll_region() {
+                    let mut backend = create_backend();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                        backend.process_input(SCROLL_REGION_SET.as_bytes()).unwrap();
+                        backend.process_input(b"text in region").unwrap();
+                        backend
+                            .process_input(SCROLL_REGION_RESET.as_bytes())
+                            .unwrap();
+                        let _ = backend.get_screen_line(0);
+                    }));
+                    assert!(
+                        result.is_ok(),
+                        "{}: Scroll region should not crash",
+                        stringify!($backend_name)
+                    );
+                }
+
+                // ==================== Character Set Tests ====================
+
+                #[test]
+                fn test_charset_switching() {
+                    let mut backend = create_backend();
+                    let inputs = [CHARSET_G0_SPECIAL, CHARSET_G1_SPECIAL];
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            let _ = backend.get_screen_line(0);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: Character set switching should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                // ==================== Mode Switch Tests ====================
+
+                #[test]
+                fn test_mode_switches() {
+                    let mut backend = create_backend();
+                    let inputs = [MODE_INSERT, MODE_REPLACE, MODE_ORIGIN, MODE_AUTOWRAP];
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            backend.process_input(b"test").unwrap();
+                            let _ = backend.get_screen_line(0);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: Mode switch should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
+                }
+
+                // ==================== Line Wrapping Tests ====================
+
+                #[test]
+                fn test_wide_char_wrapping() {
+                    let mut backend = create_backend();
+                    let inputs = [
+                        test_data::wide_at_boundary(),
+                        test_data::wide_fits_exactly(),
+                        test_data::wide_wrap_multiple(),
+                    ];
+                    for input in inputs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                            backend.process_input(input.as_bytes()).unwrap();
+                            let _ = backend.get_screen_line(0);
+                            let _ = backend.get_screen_line(1);
+                        }));
+                        assert!(
+                            result.is_ok(),
+                            "{}: Wide char wrapping should not crash",
+                            stringify!($backend_name)
+                        );
+                    }
                 }
             }
         };
