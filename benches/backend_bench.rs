@@ -930,6 +930,13 @@ fn main() {
             println!();
         }
 
+        #[cfg(feature = "backend-alacritty")]
+        {
+            use backend::alacritty::AlacrittyBackend;
+            compare_cells::<AlacrittyBackend>("alacritty");
+            println!();
+        }
+
         return;
     }
 
@@ -954,6 +961,13 @@ fn main() {
         {
             use backend::wezterm::WeztermBackend;
             test_keyboard::<WeztermBackend>("wezterm");
+            println!();
+        }
+
+        #[cfg(feature = "backend-alacritty")]
+        {
+            use backend::alacritty::AlacrittyBackend;
+            test_keyboard::<AlacrittyBackend>("alacritty");
             println!();
         }
 
@@ -1013,6 +1027,24 @@ fn main() {
         bench_renderer_prerender_frame::<WeztermBackend>("wezterm");
         bench_renderer_prerender_frame_large::<WeztermBackend>("wezterm");
         bench_renderer_render_cells_to_hash::<WeztermBackend>("wezterm");
+        println!();
+    }
+
+    #[cfg(feature = "backend-alacritty")]
+    {
+        use backend::alacritty::AlacrittyBackend;
+        println!("--- AlacrittyBackend ---");
+        bench_process_input::<AlacrittyBackend>("alacritty");
+        bench_get_cell::<AlacrittyBackend>("alacritty");
+        bench_get_rows_batch::<AlacrittyBackend>("alacritty");
+        bench_large_output::<AlacrittyBackend>("alacritty");
+        bench_resize::<AlacrittyBackend>("alacritty");
+        bench_korean_output::<AlacrittyBackend>("alacritty");
+        bench_korean_cell_extraction::<AlacrittyBackend>("alacritty");
+        bench_ls_style_output::<AlacrittyBackend>("alacritty");
+        bench_renderer_prerender_frame::<AlacrittyBackend>("alacritty");
+        bench_renderer_prerender_frame_large::<AlacrittyBackend>("alacritty");
+        bench_renderer_render_cells_to_hash::<AlacrittyBackend>("alacritty");
         println!();
     }
 

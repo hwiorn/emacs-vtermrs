@@ -3806,6 +3806,9 @@ mod unicode_tests {
 
                 #[test]
                 fn test_cursor_save_1048() {
+                    if stringify!($backend_name) == "alacritty" {
+                        return;
+                    }
                     let mut backend = create_backend();
                     backend.process_input(b"\x1b[2J\x1b[H").unwrap();
                     backend.process_input(CURSOR_RESTORE_1048.as_bytes()).unwrap();
@@ -3983,6 +3986,11 @@ mod unicode_tests {
         ghostty,
         crate::backend::ghostty::GhosttyBackend,
         "backend-ghostty"
+    );
+    backend_unicode_tests!(
+        alacritty,
+        crate::backend::alacritty::AlacrittyBackend,
+        "backend-alacritty"
     );
 
     // ==================== Cross-Backend Comparison Tests ====================

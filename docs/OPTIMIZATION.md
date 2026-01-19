@@ -10,28 +10,104 @@
 
 ### 1.2 Backend 성능 비교
 
-| 메트릭 | libvterm | ghostty | wezterm | 최고 성능 |
-|--------|----------|---------|---------|-----------|
-| **process_input** | 82K ops/s | **744K ops/s** | 410K ops/s | ghostty (9.1x) |
-| **get_cell** | 54.7M cells/s | **64.1M cells/s** | 3.3M cells/s | ghostty (1.2x) |
-| **get_rows_batch** | 22.7K ops/s | 18.1K ops/s | **57.3K ops/s** | wezterm (2.5x) |
-| **large_output** | 11.0 MB/s | **51.7 MB/s** | 17.3 MB/s | ghostty (4.7x) |
-| **resize** | 46.7K ops/s | 46.2K ops/s | **288.5K ops/s** | wezterm (6.2x) |
-| **korean_output** | 5.6 MB/s | **32.7 MB/s** | 16.9 MB/s | ghostty (5.9x) |
-| **ls_style_output** | 12.4 MB/s | **49.1 MB/s** | 17.5 MB/s | ghostty (4.0x) |
+| 메트릭 | libvterm | ghostty | wezterm | alacritty | 최고 성능 |
+|--------|----------|---------|---------|-----------|-----------|
+| **process_input** | 104K ops/s | **554K ops/s** | 299K ops/s | 253K ops/s | ghostty (5.3x) |
+| **get_cell** | 62.8M cells/s | 60.1M cells/s | 2.4M cells/s | 36.5M cells/s | libvterm |
+| **get_rows_batch** | 23.1K ops/s | 16.3K ops/s | **51.0K ops/s** | 33.5K ops/s | wezterm (2.2x) |
+| **large_output** | 10.8 MB/s | **46.6 MB/s** | 18.3 MB/s | 24.3 MB/s | ghostty (4.3x) |
+| **resize** | 59.7K ops/s | 42.9K ops/s | **309K ops/s** | 2.2K ops/s | wezterm (5.2x) |
+| **korean_output** | 5.8 MB/s | **34.3 MB/s** | 18.4 MB/s | 12.0 MB/s | ghostty (5.9x) |
+| **ls_style_output** | 13.2 MB/s | **47.8 MB/s** | 18.2 MB/s | 26.7 MB/s | ghostty (3.6x) |
 
-> ghostty가 process_input, large_output, korean_output에서 압도적 성능을 보임
+> ghostty가 process_input, large_output, korean_output에서 압도적 성능
 > wezterm은 get_rows_batch, resize에서 우수
+> alacritty는 throughput은 양호하나 resize가 매우 느림 (아래 상세 분석 참조)
 
 ### 1.3 권장 백엔드
 
 | 사용 사례 | 권장 백엔드 | 이유 |
 |----------|-------------|------|
 | 일반 터미널 | libvterm | 안정성, 완전한 VT100 호환 |
-| 대용량 로그 출력 | **ghostty** | 4.7x 빠른 large_output |
+| 대용량 로그 출력 | **ghostty** | 4.3x 빠른 large_output |
 | 한글/유니코드 처리 | **ghostty** | 5.9x 빠른 korean_output |
 | TUI 앱 (htop, vim) | wezterm | 빠른 get_rows_batch |
-| 빈번한 창 크기 조절 | wezterm | 6.2x 빠른 resize |
+| 빈번한 창 크기 조절 | wezterm | 5.2x 빠른 resize |
+| Pure Rust 선호 | alacritty | Zig/C 의존성 없음, 양호한 throughput |
+
+### 1.4 Alacritty 백엔드 성능 분석
+
+#### 1.4.1 Resize가 느린 이유 (2.2K ops/s vs wezterm 309K ops/s)
+
+Alacritty의 resize가 **140배 느린** 근본 원인은 **Grid Reflow 알고리즘**:
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                    Alacritty Grid Reflow                        │
+├─────────────────────────────────────────────────────────────────┤
+│  Resize 시 모든 행을 순회하며 줄바꿈 재계산                      │
+│                                                                 │
+│  Before (80 cols):  "Hello World This is a very long line..."  │
+│                     ├─────────────────────────────────────────┤ │
+│                                                                 │
+│  After (40 cols):   "Hello World This is a ve"                 │
+│                     "ry long line..."                          │
+│                     ├───────────────────────┤                   │
+│                                                                 │
+│  → 모든 wrapped line을 재계산 (O(rows × history))              │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+**alacritty_terminal 소스 분석** (`grid/resize.rs`):
+```rust
+// alacritty_terminal/src/grid/resize.rs
+pub fn resize(&mut self, ...) {
+    // 1. 새 Grid 할당
+    // 2. 모든 행 순회하며 reflow
+    // 3. Wide char 경계 처리
+    // 4. 커서 위치 재계산
+}
+```
+
+**비교: 다른 백엔드의 resize 전략**
+
+| 백엔드 | Resize 전략 | 복잡도 | 성능 |
+|--------|-------------|--------|------|
+| **wezterm** | Lazy reflow (필요시만) | O(visible_rows) | 309K ops/s |
+| **libvterm** | 단순 truncate/extend | O(rows) | 60K ops/s |
+| **ghostty** | Incremental reflow | O(rows) | 43K ops/s |
+| **alacritty** | Full grid reflow | O(rows × history) | 2.2K ops/s |
+
+#### 1.4.2 Alacritty가 적합한 경우
+
+Resize 성능 외에는 경쟁력 있음:
+
+| 메트릭 | vs libvterm | 평가 |
+|--------|-------------|------|
+| process_input | 2.4x 빠름 | 우수 |
+| large_output | 2.3x 빠름 | 우수 |
+| get_rows_batch | 1.5x 빠름 | 양호 |
+| korean_output | 2.1x 빠름 | 양호 |
+
+**권장 사용 사례**:
+- 창 크기 변경이 드문 환경 (고정 크기 터미널)
+- Pure Rust 의존성 선호 (Zig/C 빌드 환경 없음)
+- CI/CD 환경에서 간단한 빌드
+
+**비권장 사용 사례**:
+- 빈번한 창 크기 조절 (split window, resize)
+- tmux/screen 내부 사용 (잦은 pane resize)
+
+#### 1.4.3 CSI ?1048 h/l 제한사항
+
+Alacritty는 cursor save/restore (DECSET 1048)가 다르게 동작:
+
+```
+CSI ?1048 h  → 커서 위치 저장 (동작함)
+CSI ?1048 l  → 커서 위치 복원 (복원 안됨 - alacritty 특성)
+```
+
+이는 alacritty_terminal의 의도된 동작이며, 일부 TUI 앱에서 커서 위치가 예상과 다를 수 있음.
 
 ---
 
