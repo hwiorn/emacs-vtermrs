@@ -466,7 +466,7 @@ impl VtBackend for WeztermBackend {
     }
 
     fn get_screen_rows_batch(&self, start_row: u16, end_row: u16) -> Vec<Vec<Cell>> {
-        let cols = self.cols;
+        let cols = self.cols as usize;
         let mut terminal = self.terminal.write();
         let screen = terminal.screen_mut();
 
@@ -474,48 +474,35 @@ impl VtBackend for WeztermBackend {
             .map(|row| {
                 let phys_row = screen.scrollback_or_visible_row(row as i32);
                 let line = screen.line_mut(phys_row);
-                let mut result = Vec::with_capacity(cols as usize);
+                let line_ref: &wezterm_term::Line = &*line;
 
-                for col in 0..cols {
-                    if col as usize >= line.len() {
-                        result.push(Cell::new(' '));
-                        continue;
-                    }
-                    match line.get_cell(col as usize) {
-                        Some(c) => {
-                            let mut chars = ['\0'; 6];
-                            let mut char_count = 0;
-                            for ch in c.str().chars().take(6) {
-                                chars[char_count] = ch;
-                                char_count += 1;
-                            }
-                            let attrs = c.attrs();
-                            let raw_width = c.width() as u8;
+                let mut result = vec![Cell::new(' '); cols];
 
-                            result.push(Cell {
-                                chars,
-                                char_count: char_count as u8,
-                                width: raw_width,
-                                fg: Self::convert_color(attrs.foreground()),
-                                bg: Self::convert_color(attrs.background()),
-                                attrs: Self::convert_attrs(attrs),
-                                underline_style: Self::convert_underline_style(attrs.underline()),
-                                underline_color: None,
-                            });
-                        }
-                        None => {
-                            result.push(Cell {
-                                chars: ['\0'; 6],
-                                char_count: 0,
-                                width: 0,
-                                fg: Color::Default,
-                                bg: Color::Default,
-                                attrs: CellAttrs::empty(),
-                                underline_style: UnderlineStyle::None,
-                                underline_color: None,
-                            });
-                        }
+                for cell_ref in line_ref.visible_cells() {
+                    let col = cell_ref.cell_index();
+                    if col >= cols {
+                        break;
                     }
+
+                    let mut chars = ['\0'; 6];
+                    let mut char_count = 0;
+                    for ch in cell_ref.str().chars().take(6) {
+                        chars[char_count] = ch;
+                        char_count += 1;
+                    }
+                    let attrs = cell_ref.attrs();
+                    let width = cell_ref.width() as u8;
+
+                    result[col] = Cell {
+                        chars,
+                        char_count: char_count as u8,
+                        width,
+                        fg: Self::convert_color(attrs.foreground()),
+                        bg: Self::convert_color(attrs.background()),
+                        attrs: Self::convert_attrs(attrs),
+                        underline_style: Self::convert_underline_style(attrs.underline()),
+                        underline_color: None,
+                    };
                 }
                 result
             })
