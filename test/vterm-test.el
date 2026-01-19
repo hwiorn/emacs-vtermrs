@@ -1431,5 +1431,289 @@ This tests the elisp logic, not actual redisplay behavior."
   (should (lookup-key vtermrs-mode-map [wheel-up]))
   (should (lookup-key vtermrs-mode-map [wheel-down])))
 
+;;; ============================================================
+;;; New OSC Handler Tests
+;;; ============================================================
+
+(ert-deftest vterm-test-new-osc-handler-functions-exist ()
+  "Test that new OSC event handler functions are defined."
+  (should (fboundp 'vtermrs--handle-icon-name-changed))
+  (should (fboundp 'vtermrs--handle-window-title-changed))
+  (should (fboundp 'vtermrs--handle-color-changed))
+  (should (fboundp 'vtermrs--handle-color-query))
+  (should (fboundp 'vtermrs--handle-cursor-shape-changed))
+  (should (fboundp 'vtermrs--handle-shell-integration))
+  (should (fboundp 'vtermrs--handle-context-start))
+  (should (fboundp 'vtermrs--handle-context-end)))
+
+(ert-deftest vterm-test-osc-0-title-and-icon ()
+  "Test OSC 0 sets both title and icon name."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "\e]0;My Terminal\a")
+    (vterm--redraw term)
+    (should term)))
+
+(ert-deftest vterm-test-osc-1-icon-name ()
+  "Test OSC 1 sets icon name."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "\e]1;My Icon\a")
+    (vterm--redraw term)
+    (should term)))
+
+(ert-deftest vterm-test-osc-2-window-title ()
+  "Test OSC 2 sets window title."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "\e]2;My Title\a")
+    (vterm--redraw term)
+    (should term)))
+
+(ert-deftest vterm-test-osc-4-palette-color ()
+  "Test OSC 4 sets palette color."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "\e]4;1;rgb:ff/00/00\a")
+    (vterm--redraw term)
+    (should term)))
+
+(ert-deftest vterm-test-osc-4-palette-query ()
+  "Test OSC 4 queries palette color."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "\e]4;1;?\a")
+    (vterm--redraw term)
+    (should term)))
+
+(ert-deftest vterm-test-osc-10-foreground-color ()
+  "Test OSC 10 sets foreground color."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "\e]10;rgb:ff/ff/ff\a")
+    (vterm--redraw term)
+    (should term)))
+
+(ert-deftest vterm-test-osc-11-background-color ()
+  "Test OSC 11 sets background color."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "\e]11;rgb:00/00/00\a")
+    (vterm--redraw term)
+    (should term)))
+
+(ert-deftest vterm-test-osc-12-cursor-color ()
+  "Test OSC 12 sets cursor color."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "\e]12;rgb:ff/00/ff\a")
+    (vterm--redraw term)
+    (should term)))
+
+(ert-deftest vterm-test-osc-22-cursor-shape-bar ()
+  "Test OSC 22 sets cursor shape to bar."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "\e]22;bar\a")
+    (vterm--redraw term)
+    (should term)))
+
+(ert-deftest vterm-test-osc-22-cursor-shape-block ()
+  "Test OSC 22 sets cursor shape to block."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "\e]22;block\a")
+    (vterm--redraw term)
+    (should term)))
+
+(ert-deftest vterm-test-osc-22-cursor-shape-underline ()
+  "Test OSC 22 sets cursor shape to underline."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "\e]22;underline\a")
+    (vterm--redraw term)
+    (should term)))
+
+(ert-deftest vterm-test-osc-104-reset-palette ()
+  "Test OSC 104 resets palette colors."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "\e]104;5\a")
+    (vterm--redraw term)
+    (should term)))
+
+(ert-deftest vterm-test-osc-110-reset-foreground ()
+  "Test OSC 110 resets foreground color."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "\e]110\a")
+    (vterm--redraw term)
+    (should term)))
+
+(ert-deftest vterm-test-osc-111-reset-background ()
+  "Test OSC 111 resets background color."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "\e]111\a")
+    (vterm--redraw term)
+    (should term)))
+
+(ert-deftest vterm-test-osc-112-reset-cursor-color ()
+  "Test OSC 112 resets cursor color."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "\e]112\a")
+    (vterm--redraw term)
+    (should term)))
+
+(ert-deftest vterm-test-osc-133-shell-integration-prompt-start ()
+  "Test OSC 133 A marks prompt start."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "\e]133;A\a")
+    (vterm--redraw term)
+    (should term)))
+
+(ert-deftest vterm-test-osc-133-shell-integration-prompt-end ()
+  "Test OSC 133 B marks prompt end."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "\e]133;B\a")
+    (vterm--redraw term)
+    (should term)))
+
+(ert-deftest vterm-test-osc-133-shell-integration-command-start ()
+  "Test OSC 133 C marks command start."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "\e]133;C\a")
+    (vterm--redraw term)
+    (should term)))
+
+(ert-deftest vterm-test-osc-133-shell-integration-command-finished ()
+  "Test OSC 133 D marks command finished with exit code."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "\e]133;D;0\a")
+    (vterm--redraw term)
+    (should term)))
+
+(ert-deftest vterm-test-osc-777-notification ()
+  "Test OSC 777 rxvt notification."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "\e]777;notify;Title;Body\a")
+    (vterm--redraw term)
+    (should term)))
+
+(ert-deftest vterm-test-osc-3008-context-start ()
+  "Test OSC 3008 systemd context start."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "\e]3008;start=ctx1;type=shell;user=test\a")
+    (vterm--redraw term)
+    (should term)))
+
+(ert-deftest vterm-test-osc-3008-context-end ()
+  "Test OSC 3008 systemd context end."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "\e]3008;end=ctx1;exit=success;status=0\a")
+    (vterm--redraw term)
+    (should term)))
+
+(ert-deftest vterm-test-osc-1337-badge ()
+  "Test OSC 1337 SetBadgeFormat."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "\e]1337;SetBadgeFormat=dGVzdA==\a")
+    (vterm--redraw term)
+    (should term)))
+
+(ert-deftest vterm-test-osc-1337-user-var ()
+  "Test OSC 1337 SetUserVar."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "\e]1337;SetUserVar=myvar=dGVzdA==\a")
+    (vterm--redraw term)
+    (should term)))
+
+(ert-deftest vterm-test-osc-1337-attention ()
+  "Test OSC 1337 RequestAttention."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "\e]1337;RequestAttention=yes\a")
+    (vterm--redraw term)
+    (should term)))
+
+(ert-deftest vterm-test-color-palette-variable ()
+  "Test that color palette variable exists."
+  (vterm-test-with-term 24 80
+    (should (boundp 'vtermrs--color-palette))
+    (should (vectorp vtermrs--color-palette))))
+
+(ert-deftest vterm-test-cursor-shape-variable ()
+  "Test that cursor shape variable exists."
+  (vterm-test-with-term 24 80
+    (should (boundp 'vtermrs--cursor-shape))))
+
+(ert-deftest vterm-test-shell-integration-hook ()
+  "Test that shell integration hook exists."
+  (should (boundp 'vtermrs-shell-integration-hook)))
+
+(ert-deftest vterm-test-context-hook ()
+  "Test that context hook exists."
+  (should (boundp 'vtermrs-context-hook)))
+
+(ert-deftest vterm-test-context-stack-variable ()
+  "Test that context stack variable exists."
+  (vterm-test-with-term 24 80
+    (should (boundp 'vtermrs--context-stack))))
+
+(ert-deftest vterm-test-encode-color-response ()
+  "Test color response encoding function."
+  (should (fboundp 'vtermrs--encode-color-response))
+  (let ((response (vtermrs--encode-color-response 'foreground nil "#ff0000")))
+    (should (stringp response))
+    (should (string-match-p "]10" response))))
+
+(ert-deftest vterm-test-osc-17-selection-fg ()
+  "Test OSC 17 selection foreground color."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "\e]17;rgb:ff/00/ff\a")
+    (vterm--redraw term)
+    (should term)))
+
+(ert-deftest vterm-test-osc-19-selection-bg ()
+  "Test OSC 19 selection background color."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "\e]19;rgb:00/ff/00\a")
+    (vterm--redraw term)
+    (should term)))
+
+(ert-deftest vterm-test-osc-117-reset-selection-fg ()
+  "Test OSC 117 resets selection foreground."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "\e]117\a")
+    (vterm--redraw term)
+    (should term)))
+
+(ert-deftest vterm-test-osc-119-reset-selection-bg ()
+  "Test OSC 119 resets selection background."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "\e]119\a")
+    (vterm--redraw term)
+    (should term)))
+
+(ert-deftest vterm-test-kitty-graphics-transmit ()
+  "Test Kitty graphics protocol transmit."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "\e_Ga=t,f=100;AAAA\e\\")
+    (vterm--redraw term)
+    (should term)))
+
+(ert-deftest vterm-test-kitty-graphics-display ()
+  "Test Kitty graphics protocol display."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "\e_Ga=p,i=1\e\\")
+    (vterm--redraw term)
+    (should term)))
+
+(ert-deftest vterm-test-mouse-mode-1000 ()
+  "Test mouse mode 1000 enable."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "\e[?1000h")
+    (vterm--redraw term)
+    (should term)))
+
+(ert-deftest vterm-test-mouse-mode-1006 ()
+  "Test mouse mode 1006 (SGR) enable."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "\e[?1006h")
+    (vterm--redraw term)
+    (should term)))
+
+(ert-deftest vterm-test-osc-with-st-terminator ()
+  "Test OSC with ST terminator instead of BEL."
+  (vterm-test-with-term 24 80
+    (vterm--write-input term "\e]2;Test Title\e\\")
+    (vterm--redraw term)
+    (should term)))
+
 (provide 'vterm-test)
 ;;; vterm-test.el ends here

@@ -2677,4 +2677,635 @@ mod tests {
         assert_eq!(CursorShape::from_str("default"), Some(CursorShape::Default));
         assert_eq!(CursorShape::from_str(""), Some(CursorShape::Default));
     }
+
+    #[test]
+    fn test_osc_111_reset_background() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]111\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::ColorChanged { target, color } => {
+                assert_eq!(target, ColorTarget::Background);
+                assert_eq!(color, None);
+            }
+            _ => panic!("Expected ColorChanged with None for background"),
+        }
+    }
+
+    #[test]
+    fn test_osc_112_reset_cursor_color() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]112\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::ColorChanged { target, color } => {
+                assert_eq!(target, ColorTarget::Cursor);
+                assert_eq!(color, None);
+            }
+            _ => panic!("Expected ColorChanged with None for cursor"),
+        }
+    }
+
+    #[test]
+    fn test_osc_117_reset_selection_fg() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]117\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::ColorChanged { target, color } => {
+                assert_eq!(target, ColorTarget::SelectionForeground);
+                assert_eq!(color, None);
+            }
+            _ => panic!("Expected ColorChanged with None for selection fg"),
+        }
+    }
+
+    #[test]
+    fn test_osc_119_reset_selection_bg() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]119\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::ColorChanged { target, color } => {
+                assert_eq!(target, ColorTarget::SelectionBackground);
+                assert_eq!(color, None);
+            }
+            _ => panic!("Expected ColorChanged with None for selection bg"),
+        }
+    }
+
+    #[test]
+    fn test_osc_104_reset_all_palette() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]104\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let mut count = 0;
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                TermEvent::ColorChanged {
+                    target: ColorTarget::Palette(_),
+                    color: None,
+                } => {
+                    count += 1;
+                }
+                _ => panic!("Expected ColorChanged for palette"),
+            }
+        }
+        assert_eq!(count, 256);
+    }
+
+    #[test]
+    fn test_osc_104_reset_multiple_palette() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]104;1;5;10\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let indices: Vec<u8> = rx
+            .try_iter()
+            .filter_map(|e| match e {
+                TermEvent::ColorChanged {
+                    target: ColorTarget::Palette(i),
+                    color: None,
+                } => Some(i),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(indices, vec![1, 5, 10]);
+    }
+
+    #[test]
+    fn test_osc_17_selection_fg_color() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]17;rgb:ff/00/ff\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::ColorChanged { target, color } => {
+                assert_eq!(target, ColorTarget::SelectionForeground);
+                assert_eq!(
+                    color,
+                    Some(ColorSpec {
+                        r: 255,
+                        g: 0,
+                        b: 255
+                    })
+                );
+            }
+            _ => panic!("Expected ColorChanged for selection fg"),
+        }
+    }
+
+    #[test]
+    fn test_osc_19_selection_bg_color() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]19;rgb:00/ff/00\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::ColorChanged { target, color } => {
+                assert_eq!(target, ColorTarget::SelectionBackground);
+                assert_eq!(color, Some(ColorSpec { r: 0, g: 255, b: 0 }));
+            }
+            _ => panic!("Expected ColorChanged for selection bg"),
+        }
+    }
+
+    #[test]
+    fn test_osc_17_selection_fg_query() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]17;?\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::ColorQuery(target) => {
+                assert_eq!(target, ColorTarget::SelectionForeground);
+            }
+            _ => panic!("Expected ColorQuery for selection fg"),
+        }
+    }
+
+    #[test]
+    fn test_osc_19_selection_bg_query() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]19;?\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::ColorQuery(target) => {
+                assert_eq!(target, ColorTarget::SelectionBackground);
+            }
+            _ => panic!("Expected ColorQuery for selection bg"),
+        }
+    }
+
+    #[test]
+    fn test_osc_133_with_exit_code() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]133;D;127\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::ShellIntegration(ShellIntegrationMark::CommandFinished { exit_code }) => {
+                assert_eq!(exit_code, Some(127));
+            }
+            _ => panic!("Expected CommandFinished with exit code 127"),
+        }
+    }
+
+    #[test]
+    fn test_osc_133_prompt_marker() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]133;P\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        assert!(matches!(
+            event,
+            TermEvent::ShellIntegration(ShellIntegrationMark::PromptStart)
+        ));
+    }
+
+    #[test]
+    fn test_osc_1337_badge() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]1337;SetBadgeFormat=dGVzdA==\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::BadgeChanged(badge) => {
+                assert_eq!(badge, "test");
+            }
+            _ => panic!("Expected BadgeChanged"),
+        }
+    }
+
+    #[test]
+    fn test_osc_1337_user_var() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]1337;SetUserVar=myvar=dGVzdHZhbHVl\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::UserVarChanged { name, value } => {
+                assert_eq!(name, "myvar");
+                assert_eq!(value, "testvalue");
+            }
+            _ => panic!("Expected UserVarChanged"),
+        }
+    }
+
+    #[test]
+    fn test_osc_1337_request_attention() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]1337;RequestAttention=yes\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::AttentionRequest(urgent) => {
+                assert!(urgent);
+            }
+            _ => panic!("Expected AttentionRequest"),
+        }
+    }
+
+    #[test]
+    fn test_osc_1337_request_attention_fireworks() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]1337;RequestAttention=fireworks\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::AttentionRequest(urgent) => {
+                assert!(urgent);
+            }
+            _ => panic!("Expected AttentionRequest"),
+        }
+    }
+
+    #[test]
+    fn test_osc_52_primary_selection() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]52;p;dGVzdA==\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::ClipboardSet { selection, data } => {
+                assert_eq!(selection, ClipboardSelection::Primary);
+                assert_eq!(data, "test");
+            }
+            _ => panic!("Expected ClipboardSet for primary"),
+        }
+    }
+
+    #[test]
+    fn test_osc_52_both_selections() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]52;pc;dGVzdA==\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::ClipboardSet { selection, data } => {
+                assert_eq!(selection, ClipboardSelection::Both);
+                assert_eq!(data, "test");
+            }
+            _ => panic!("Expected ClipboardSet for both"),
+        }
+    }
+
+    #[test]
+    fn test_osc_52_clear_clipboard() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]52;c;\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::ClipboardSet { selection, data } => {
+                assert_eq!(selection, ClipboardSelection::Clipboard);
+                assert_eq!(data, "");
+            }
+            _ => panic!("Expected ClipboardSet with empty data"),
+        }
+    }
+
+    #[test]
+    fn test_osc_8_hyperlink_with_params() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]8;id=link1;https://example.com\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::HyperlinkStart(link) => {
+                assert_eq!(link.id, Some("link1".to_string()));
+                assert_eq!(link.uri, "https://example.com");
+            }
+            _ => panic!("Expected HyperlinkStart"),
+        }
+    }
+
+    #[test]
+    fn test_osc_9_notification_simple() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]9;Hello World\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::Notification(notif) => {
+                assert_eq!(notif.body, "Hello World");
+            }
+            _ => panic!("Expected Notification"),
+        }
+    }
+
+    #[test]
+    fn test_kitty_graphics_display() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b_Ga=p,i=1\x1b\\";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::KittyImage(img) => {
+                assert_eq!(img.action, KittyImageAction::Display);
+                assert_eq!(img.image_id, Some(1));
+            }
+            _ => panic!("Expected KittyImage with display action"),
+        }
+    }
+
+    #[test]
+    fn test_kitty_graphics_delete() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b_Ga=d,i=5\x1b\\";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::KittyImage(img) => {
+                assert_eq!(img.action, KittyImageAction::Delete);
+                assert_eq!(img.image_id, Some(5));
+            }
+            _ => panic!("Expected KittyImage with delete action"),
+        }
+    }
+
+    #[test]
+    fn test_mouse_mode_1000() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b[?1000h";
+        let output = interceptor.process(input);
+
+        assert_eq!(output, input);
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::MouseModeChanged { mode, enabled } => {
+                assert_eq!(mode, 1000);
+                assert!(enabled);
+            }
+            _ => panic!("Expected MouseModeChanged"),
+        }
+    }
+
+    #[test]
+    fn test_mouse_mode_1006_disable() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b[?1006l";
+        let output = interceptor.process(input);
+
+        assert_eq!(output, input);
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::MouseModeChanged { mode, enabled } => {
+                assert_eq!(mode, 1006);
+                assert!(!enabled);
+            }
+            _ => panic!("Expected MouseModeChanged"),
+        }
+    }
+
+    #[test]
+    fn test_kitty_keyboard_query() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b[?u";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        assert!(matches!(event, TermEvent::KittyKeyboardQuery));
+    }
+
+    #[test]
+    fn test_osc_with_st_terminator() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]2;Test Title\x1b\\";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::WindowTitleChanged(title) => {
+                assert_eq!(title, "Test Title");
+            }
+            _ => panic!("Expected WindowTitleChanged"),
+        }
+    }
+
+    #[test]
+    fn test_osc_7_file_url_with_hostname() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]7;file://myhost/home/user/projects\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::DirectoryChanged(dir) => {
+                assert_eq!(dir, "/home/user/projects");
+            }
+            _ => panic!("Expected DirectoryChanged"),
+        }
+    }
+
+    #[test]
+    fn test_osc_7_file_url_encoded() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]7;file:///home/user/my%20folder\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::DirectoryChanged(dir) => {
+                assert_eq!(dir, "/home/user/my folder");
+            }
+            _ => panic!("Expected DirectoryChanged with decoded path"),
+        }
+    }
+
+    #[test]
+    fn test_osc_10_foreground_query() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]10;?\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::ColorQuery(target) => {
+                assert_eq!(target, ColorTarget::Foreground);
+            }
+            _ => panic!("Expected ColorQuery for foreground"),
+        }
+    }
+
+    #[test]
+    fn test_osc_11_background_query() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]11;?\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::ColorQuery(target) => {
+                assert_eq!(target, ColorTarget::Background);
+            }
+            _ => panic!("Expected ColorQuery for background"),
+        }
+    }
+
+    #[test]
+    fn test_osc_12_cursor_query() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]12;?\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::ColorQuery(target) => {
+                assert_eq!(target, ColorTarget::Cursor);
+            }
+            _ => panic!("Expected ColorQuery for cursor"),
+        }
+    }
+
+    #[test]
+    fn test_osc_4_multiple_colors() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b]4;0;rgb:00/00/00;1;rgb:ff/ff/ff\x07";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let events: Vec<_> = rx.try_iter().collect();
+        assert_eq!(events.len(), 2);
+
+        match &events[0] {
+            TermEvent::ColorChanged {
+                target: ColorTarget::Palette(0),
+                color: Some(c),
+            } => {
+                assert_eq!(*c, ColorSpec { r: 0, g: 0, b: 0 });
+            }
+            _ => panic!("Expected palette 0 color"),
+        }
+        match &events[1] {
+            TermEvent::ColorChanged {
+                target: ColorTarget::Palette(1),
+                color: Some(c),
+            } => {
+                assert_eq!(
+                    *c,
+                    ColorSpec {
+                        r: 255,
+                        g: 255,
+                        b: 255
+                    }
+                );
+            }
+            _ => panic!("Expected palette 1 color"),
+        }
+    }
+
+    #[test]
+    fn test_osc_22_cursor_shapes() {
+        let shapes = [
+            ("block", CursorShape::Block),
+            ("underline", CursorShape::Underline),
+            ("bar", CursorShape::Bar),
+            ("ibeam", CursorShape::Bar),
+            ("", CursorShape::Default),
+        ];
+
+        for (input_shape, expected) in shapes {
+            let (mut interceptor, rx) = make_interceptor_with_sender();
+            let input = format!("\x1b]22;{}\x07", input_shape);
+            interceptor.process(input.as_bytes());
+
+            let event = rx.try_recv().unwrap();
+            match event {
+                TermEvent::CursorShapeChanged(shape) => {
+                    assert_eq!(shape, expected, "Failed for input: {}", input_shape);
+                }
+                _ => panic!("Expected CursorShapeChanged for {}", input_shape),
+            }
+        }
+    }
+
+    #[test]
+    fn test_color_spec_hex_format() {
+        assert_eq!(
+            ColorSpec::from_rgb_str("#000000"),
+            Some(ColorSpec { r: 0, g: 0, b: 0 })
+        );
+        assert_eq!(
+            ColorSpec::from_rgb_str("#ffffff"),
+            Some(ColorSpec {
+                r: 255,
+                g: 255,
+                b: 255
+            })
+        );
+        assert_eq!(
+            ColorSpec::from_rgb_str("#AABBCC"),
+            Some(ColorSpec {
+                r: 170,
+                g: 187,
+                b: 204
+            })
+        );
+    }
+
+    #[test]
+    fn test_color_spec_rgb_4digit() {
+        assert_eq!(
+            ColorSpec::from_rgb_str("rgb:ffff/0000/0000"),
+            Some(ColorSpec { r: 255, g: 0, b: 0 })
+        );
+    }
 }
