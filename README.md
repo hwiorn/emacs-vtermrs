@@ -26,7 +26,7 @@
 
 **emacs-vtermrs** is a Rust rewrite of [emacs-libvterm](https://github.com/akermu/emacs-libvterm)'s C module, featuring:
 
-- **Multiple VT backends**: libvterm, wezterm, ghostty (swappable at runtime)
+- **Multiple VT backends**: libvterm(C), libvtermrs(Rust), wezterm, ghostty, alacritty (swappable at runtime)
 - **SIMD-accelerated processing**: base64-simd, faster-hex for image/file protocols
 - **O(1) ring buffer scrollback**: No more O(n) memmove operations
 - **Modern terminal protocols**: OSC 52 (clipboard), OSC 8 (hyperlinks), iTerm2/Kitty image protocols, shell integration
@@ -157,10 +157,13 @@ C-u M-x vtermrs
 
 | Backend | Performance | Stability | Notes |
 |---------|-------------|-----------|-------|
-| **libvterm** | Baseline | ✅ Production | C library, full VT100 support |
-| **wezterm** | 6.2x resize | ✅ Production | Pure Rust, efficient VT parser |
-| **ghostty** | 9.1x process_input, 4.7x large_output | ✅ Production | Zig 0.15.2, fastest VT parsing |
-| **alacritty** | - | 🚧 Stub | API compatibility issues |
+| **libvterm(C)** | Baseline | ✅ Production | C library, full VT100 support |
+| **libvtermrs(Rust)** | 0.3x process_input | 🚧 Experimental | Pure Rust port of libvterm |
+| **wezterm** | 3.5x process_input | ✅ Production | Pure Rust, efficient VT parser |
+| **ghostty** | 4.9x process_input, 3.8x large_output | ✅ Production | Zig 0.15.2, fastest VT parsing |
+| **alacritty** | 2.2x process_input | ✅ Production | Pure Rust, alacritty_terminal 0.25 |
+
+**Note**: `backend-libvterm` and `backend-libvtermrs` cannot be enabled simultaneously due to FFI symbol conflicts. See [AGENTS.md](AGENTS.md#why-libvtermc-and-libvtermrsrust-cannot-coexist) for details.
 
 ### Backend Selection
 

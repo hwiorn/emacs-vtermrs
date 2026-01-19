@@ -71,12 +71,30 @@ emacs-vtermrs/
 | Backend | Status | Performance | Notes |
 |---------|--------|-------------|-------|
 | **libvterm(C)** | ✅ Production | Baseline | C FFI, full VT100 support |
-| **libvtermrs(Rust)** | 🚧 Experimental | TBD | Pure Rust port of libvterm |
-| **wezterm** | ✅ Production | 4.2x process_input | Pure Rust, tattoy-wezterm-term |
+| **libvtermrs(Rust)** | 🚧 Experimental | 0.3x process_input | Pure Rust port of libvterm |
+| **wezterm** | ✅ Production | 3.5x process_input | Pure Rust, tattoy-wezterm-term |
 | **ghostty** | ✅ Production | 4.3x large_output | Zig-based, requires Zig 0.15.2 |
 | **alacritty** | ✅ Production | 2.2x large_output | Pure Rust, alacritty_terminal 0.25 |
 
 **Note**: `backend-libvterm` and `backend-libvtermrs` cannot be enabled simultaneously due to FFI symbol conflicts.
+
+#### Why libvterm(C) and libvtermrs(Rust) Cannot Coexist
+
+Both backends export the same C FFI symbols (e.g., `vterm_new`, `vterm_free`, `vterm_lookup_encoding`, etc.) with `#[no_mangle]` attribute. When both are linked into the same binary:
+
+1. **Symbol collision**: The linker sees duplicate definitions of the same symbols
+2. **Version script conflict**: Rust's linker generates a version script expecting these symbols, but only one implementation can provide them
+3. **Runtime ambiguity**: Even if linking succeeded, the wrong implementation might be called
+
+**Solution**: Use `--no-default-features` and enable only ONE of `backend-libvterm` or `backend-libvtermrs`:
+
+```bash
+# Use libvterm (C) - production ready
+cargo build --no-default-features --features "backend-libvterm,backend-wezterm"
+
+# Use libvtermrs (Rust) - experimental
+cargo build --no-default-features --features "backend-libvtermrs,backend-wezterm"
+```
 
 ### Terminal Protocols (OSC Interceptor)
 
@@ -197,12 +215,14 @@ cargo build --release --bin backend_bench --features "backend-libvterm,backend-w
 
 ### Backend Performance
 
-| Metric | libvterm | wezterm | ghostty | alacritty |
-|--------|----------|---------|---------|-----------|
-| process_input | 104K ops/s | 299K ops/s | **554K ops/s** | 253K ops/s |
-| large_output | 10.8 MB/s | 18.3 MB/s | **46.6 MB/s** | 24.3 MB/s |
-| resize | 60K ops/s | **309K ops/s** | 43K ops/s | 2.2K ops/s |
-| get_rows_batch | 23K ops/s | **51K ops/s** | 16K ops/s | 33K ops/s |
+| Metric | libvterm(C) | libvtermrs(Rust) | wezterm | ghostty | alacritty |
+|--------|-------------|------------------|---------|---------|-----------|
+| process_input | 113K ops/s | 37K ops/s | **396K ops/s** | 554K ops/s | 253K ops/s |
+| large_output | 12.2 MB/s | 4.4 MB/s | **21.6 MB/s** | 46.6 MB/s | 24.3 MB/s |
+| resize | 64K ops/s | **51M ops/s** | 330K ops/s | 43K ops/s | 2.2K ops/s |
+| get_rows_batch | 25K ops/s | 28K ops/s | **65K ops/s** | 16K ops/s | 33K ops/s |
+
+**Note**: libvtermrs(Rust) is experimental. Performance is currently ~0.3x of libvterm(C) for process_input due to the pure Rust implementation being less optimized than the mature C libvterm.
 
 ### OSC Interceptor Performance
 
