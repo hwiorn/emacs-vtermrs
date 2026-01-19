@@ -1708,6 +1708,38 @@ This tests the elisp logic, not actual redisplay behavior."
     (vterm--redraw term)
     (should term)))
 
+(ert-deftest vterm-test-image-dimension-parser ()
+  "Test image dimension parsing function."
+  (should (fboundp 'vtermrs--parse-image-dimension))
+  (should (equal (vtermrs--parse-image-dimension "100") 100))
+  (should (equal (vtermrs--parse-image-dimension "200px") 200))
+  (should (null (vtermrs--parse-image-dimension "auto")))
+  (should (null (vtermrs--parse-image-dimension nil)))
+  (should (null (vtermrs--parse-image-dimension ""))))
+
+(ert-deftest vterm-test-kitty-images-hash-table ()
+  "Test that Kitty images hash table exists."
+  (vterm-test-with-term 24 80
+    (should (boundp 'vtermrs--kitty-images))
+    (should (hash-table-p vtermrs--kitty-images))))
+
+(ert-deftest vterm-test-inline-image-handler ()
+  "Test inline image handler function."
+  (should (fboundp 'vtermrs--handle-inline-image)))
+
+(ert-deftest vterm-test-kitty-image-handler ()
+  "Test Kitty image handler function."
+  (should (fboundp 'vtermrs--handle-kitty-image)))
+
+(ert-deftest vterm-test-file-transfer-handler ()
+  "Test file transfer handler function."
+  (should (fboundp 'vtermrs--handle-file-transfer)))
+
+(ert-deftest vterm-test-audio-handler ()
+  "Test audio handler function."
+  (should (fboundp 'vtermrs--handle-audio-data))
+  (should (fboundp 'vtermrs--play-audio)))
+
 (ert-deftest vterm-test-osc-with-st-terminator ()
   "Test OSC with ST terminator instead of BEL."
   (vterm-test-with-term 24 80

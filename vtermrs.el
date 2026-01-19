@@ -1132,14 +1132,34 @@ Each function receives NAME and VALUE as arguments.")
   (unless (file-directory-p dir)
     (make-directory dir t)))
 
+(defun vtermrs--parse-image-dimension (dim-str)
+  "Parse image dimension string DIM-STR.
+Returns pixel value or nil. Supports: N (pixels), Npx, N%, Nauto."
+  (when (and dim-str (not (string-empty-p dim-str)))
+    (cond
+     ((string-match "^\\([0-9]+\\)px$" dim-str)
+      (string-to-number (match-string 1 dim-str)))
+     ((string-match "^\\([0-9]+\\)%$" dim-str)
+      (let ((pct (string-to-number (match-string 1 dim-str))))
+        (/ (* (window-body-width nil t) pct) 100)))
+     ((string-match "^\\([0-9]+\\)$" dim-str)
+      (string-to-number dim-str))
+     ((string-equal dim-str "auto") nil)
+     (t nil))))
+
 (defun vtermrs--handle-inline-image (name data-b64 width height preserve-aspect)
   "Handle inline image with NAME, DATA-B64, WIDTH, HEIGHT, PRESERVE-ASPECT."
   (when vtermrs-enable-inline-images
     (condition-case err
         (let* ((data (base64-decode-string data-b64))
+               (parsed-width (vtermrs--parse-image-dimension width))
+               (parsed-height (vtermrs--parse-image-dimension height))
+               (max-w (or parsed-width (window-body-width nil t)))
+               (max-h (or parsed-height (/ (window-body-height nil t) 2)))
                (image (create-image data nil t
-                                    :max-width (window-body-width nil t)
-                                    :max-height (/ (window-body-height nil t) 2))))
+                                    :max-width max-w
+                                    :max-height max-h
+                                    :scale 1.0)))
           (when image
             (let ((inhibit-read-only t))
               (goto-char (point-max))
@@ -1196,22 +1216,69 @@ Each function receives NAME and VALUE as arguments.")
       (start-process "vtermrs-audio" nil vtermrs-audio-player file-path)
     (message "vtermrs: No audio player found")))
 
+(defvar-local vtermrs--kitty-images (make-hash-table :test 'equal)
+  "Hash table of Kitty images by ID.")
+
 (defun vtermrs--handle-kitty-image (action format data-b64 width height id)
   "Handle Kitty graphics protocol image.
 ACTION is the action type, FORMAT is the image format,
 DATA-B64 is base64-encoded data, WIDTH and HEIGHT are dimensions, ID is image id."
   (when vtermrs-enable-inline-images
-    (condition-case err
-        (let* ((data (base64-decode-string data-b64))
-               (image (create-image data nil t
-                                    :max-width (window-body-width nil t)
-                                    :max-height (/ (window-body-height nil t) 2))))
-          (when image
-            (let ((inhibit-read-only t))
-              (goto-char (point-max))
-              (insert-image image (format "[kitty-image:%d]" (or id 0)))
-              (insert "\n"))))
-      (error (message "vtermrs: Failed to display Kitty image: %s" (error-message-string err))))))
+    (pcase action
+      ("Transmit"
+       (when (and data-b64 (not (string-empty-p data-b64)))
+         (let ((data (condition-case nil
+                         (base64-decode-string data-b64)
+                       (error nil))))
+           (when data
+             (puthash (or id 0) data vtermrs--kitty-images)))))
+      ("TransmitAndDisplay"
+       (condition-case err
+           (let* ((data (base64-decode-string data-b64))
+                  (max-w (or width (window-body-width nil t)))
+                  (max-h (or height (/ (window-body-height nil t) 2)))
+                  (image (create-image data nil t
+                                       :max-width max-w
+                                       :max-height max-h)))
+             (when image
+               (puthash (or id 0) data vtermrs--kitty-images)
+               (let ((inhibit-read-only t))
+                 (goto-char (point-max))
+                 (insert-image image (format "[kitty:%d]" (or id 0)))
+                 (insert "\n"))))
+         (error (message "vtermrs: Failed to display Kitty image: %s" (error-message-string err)))))
+      ("Display"
+       (let ((data (gethash (or id 0) vtermrs--kitty-images)))
+         (when data
+           (condition-case err
+               (let* ((max-w (or width (window-body-width nil t)))
+                      (max-h (or height (/ (window-body-height nil t) 2)))
+                      (image (create-image data nil t
+                                           :max-width max-w
+                                           :max-height max-h)))
+                 (when image
+                   (let ((inhibit-read-only t))
+                     (goto-char (point-max))
+                     (insert-image image (format "[kitty:%d]" (or id 0)))
+                     (insert "\n"))))
+             (error (message "vtermrs: Failed to display Kitty image: %s" (error-message-string err)))))))
+      ("Delete"
+       (remhash (or id 0) vtermrs--kitty-images))
+      (_
+       (when (and data-b64 (not (string-empty-p data-b64)))
+         (condition-case err
+             (let* ((data (base64-decode-string data-b64))
+                    (max-w (or width (window-body-width nil t)))
+                    (max-h (or height (/ (window-body-height nil t) 2)))
+                    (image (create-image data nil t
+                                         :max-width max-w
+                                         :max-height max-h)))
+               (when image
+                 (let ((inhibit-read-only t))
+                   (goto-char (point-max))
+                   (insert-image image (format "[kitty:%d]" (or id 0)))
+                   (insert "\n"))))
+           (error (message "vtermrs: Failed to display Kitty image: %s" (error-message-string err)))))))))
 
 ;;; ============================================================
 ;;; Mouse Support
