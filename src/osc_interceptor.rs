@@ -19,15 +19,57 @@ use crate::image_storage::{ChunkedImageBuilder, ImageLimits, ImageSource};
 use base64_simd::STANDARD as BASE64;
 use std::collections::HashMap;
 
-/// Parse a 2-character hex string to u8 using faster-hex
+/// LUT for hex digit to value conversion (0-15 for valid hex, 255 for invalid)
+const HEX_DECODE_LUT: [u8; 256] = {
+    let mut lut = [255u8; 256];
+    lut[b'0' as usize] = 0;
+    lut[b'1' as usize] = 1;
+    lut[b'2' as usize] = 2;
+    lut[b'3' as usize] = 3;
+    lut[b'4' as usize] = 4;
+    lut[b'5' as usize] = 5;
+    lut[b'6' as usize] = 6;
+    lut[b'7' as usize] = 7;
+    lut[b'8' as usize] = 8;
+    lut[b'9' as usize] = 9;
+    lut[b'a' as usize] = 10;
+    lut[b'b' as usize] = 11;
+    lut[b'c' as usize] = 12;
+    lut[b'd' as usize] = 13;
+    lut[b'e' as usize] = 14;
+    lut[b'f' as usize] = 15;
+    lut[b'A' as usize] = 10;
+    lut[b'B' as usize] = 11;
+    lut[b'C' as usize] = 12;
+    lut[b'D' as usize] = 13;
+    lut[b'E' as usize] = 14;
+    lut[b'F' as usize] = 15;
+    lut
+};
+
+/// LUT for value to lowercase hex digit conversion
+const HEX_ENCODE_LUT: [u8; 16] = *b"0123456789abcdef";
+
+/// Parse a 2-character hex string to u8 using LUT (faster than SIMD for small inputs)
 #[inline]
 fn hex_to_u8(s: &str) -> Option<u8> {
-    if s.len() < 2 {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 {
         return None;
     }
-    let mut out = [0u8; 1];
-    faster_hex::hex_decode(s[..2].as_bytes(), &mut out).ok()?;
-    Some(out[0])
+    let hi = HEX_DECODE_LUT[bytes[0] as usize];
+    let lo = HEX_DECODE_LUT[bytes[1] as usize];
+    if hi == 255 || lo == 255 {
+        return None;
+    }
+    Some((hi << 4) | lo)
+}
+
+/// Encode a byte to 2 hex characters using LUT
+#[inline]
+fn u8_to_hex(byte: u8, out: &mut [u8]) {
+    out[0] = HEX_ENCODE_LUT[(byte >> 4) as usize];
+    out[1] = HEX_ENCODE_LUT[(byte & 0x0F) as usize];
 }
 
 // =============================================================================
@@ -370,8 +412,9 @@ impl ColorSpec {
     pub fn to_hex(&self) -> String {
         let mut buf = [0u8; 7];
         buf[0] = b'#';
-        faster_hex::hex_encode(&[self.r, self.g, self.b], &mut buf[1..]).unwrap();
-        // SAFETY: hex_encode produces valid ASCII
+        u8_to_hex(self.r, &mut buf[1..3]);
+        u8_to_hex(self.g, &mut buf[3..5]);
+        u8_to_hex(self.b, &mut buf[5..7]);
         unsafe { String::from_utf8_unchecked(buf.to_vec()) }
     }
 }

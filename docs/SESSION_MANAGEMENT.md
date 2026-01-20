@@ -1,18 +1,38 @@
-# Session Management Design
+# Session Management
 
-## Problem Statement
+## Overview
 
-When Emacs freezes under heavy load, the PTY and all running shell programs are terminated because Emacs owns the PTY. Users lose their work, long-running builds, SSH connections, etc.
+vtermrs supports session management to allow terminal sessions to survive Emacs crashes and be shared across multiple Emacs instances. Three backends are available:
 
-**Goal**: Decouple PTY ownership from Emacs so shell processes survive Emacs crashes.
+1. **vtermrs-session-server** - Native Rust server (recommended)
+2. **tmux** - Popular terminal multiplexer
+3. **Zellij** - Modern terminal workspace
 
----
+## Quick Start
 
-## Architecture: Built-in Session Server (Option B)
+```elisp
+;; Enable session management
+(setq vtermrs-enable-session-management t)
+
+;; Auto-detect backend (vtermrs-session-server > tmux > zellij > none)
+(setq vtermrs-session-backend 'auto)
+
+;; Start with auto-detected backend
+M-x vtermrs-with-session
+
+;; Or use specific backend
+M-x vtermrs-session-server  ; Native server
+M-x vtermrs-tmux            ; tmux
+M-x vtermrs-zellij          ; Zellij
+```
+
+## Architecture
+
+### vtermrs-session-server (Native Backend)
 
 ```
 ┌─────────────────────────────────────────┐
-│  vtermrs-session-server (separate process)      │
+│  vtermrs-session-server (separate process)
 │  ┌─────────────────────────────────────┐│
 │  │ Session 1: PTY ←→ Shell             ││
 │  │ Session 2: PTY ←→ Shell             ││
@@ -31,414 +51,329 @@ When Emacs freezes under heavy load, the PTY and all running shell programs are 
 └─────────────────────────────────────────┘
 ```
 
-### Why Not tmux/abduco?
+**Features:**
+- Native Emacs integration
+- Full vtermrs feature support (OSC, images, scrollback)
+- No external dependencies
+- JSON-based IPC protocol
 
-- Requires external dependency
+**Status:** ✅ Implemented (server binary ready, PTY integration pending)
+
+### tmux Integration
+
+Uses tmux as session backend. Each vtermrs buffer attaches to a tmux session.
+
+**Pros:**
+- Mature, battle-tested
+- Rich ecosystem
+- Widely available
+
+**Cons:**
+- External dependency
 - Potential keybinding conflicts
-- Loses vtermrs features (OSC, images, scrollback)
+- Loses some vtermrs features (images, OSC protocols)
 
-### Why Not Internal Multiplexing (tmux-style windows)?
+**Status:** ✅ Fully implemented
 
-- Emacs already has powerful window/buffer management
-- Redundant complexity
-- Single session = single PTY is simpler and sufficient
+### Zellij Integration
 
----
+Uses Zellij as session backend. Modern alternative to tmux.
 
-## Design Decisions
+**Pros:**
+- Modern UI
+- Better defaults
+- Rust-based
 
-### 1. Session Model: One Session = One PTY
+**Cons:**
+- Less mature than tmux
+- Smaller ecosystem
+- Loses some vtermrs features
 
-```
-vtermrs-server
-├── session-1 (PTY 1) ←→ zsh
-├── session-2 (PTY 2) ←→ zsh  
-├── session-3 (PTY 3) ←→ python
-└── session-4 (PTY 4) ←→ ssh remote
+**Status:** ✅ Fully implemented
 
-Emacs
-├── *vtermrs-1* buffer → attached to session-1
-├── *vtermrs-2* buffer → attached to session-2
-└── *vtermrs-3* buffer → attached to session-3
-```
+## Configuration
 
-Emacs manages windows/layouts. Server just manages PTY sessions.
-
-### 2. Session Lifecycle Policy
-
-| Event | Behavior |
-|-------|----------|
-| Shell exits normally (`exit`) | Destroy session |
-| Shell killed (SIGKILL) | Destroy session |
-| Emacs detaches (freeze/quit) | **Keep session alive** |
-| Long idle (no client) | Configurable (timeout or permanent) |
-
-```rust
-struct SessionConfig {
-    // On shell exit
-    on_shell_exit: OnShellExit,
-    
-    // Idle timeout (None = permanent)
-    idle_timeout: Option<Duration>,
-    
-    // Keep dead session output for review
-    keep_dead_session_log: bool,
-}
-
-enum OnShellExit {
-    DestroySession,           // Immediate cleanup
-    KeepForReview(Duration),  // Keep N seconds for output review
-    KeepUntilDetach,          // Keep until client detaches
-}
-```
-
-**Defaults**:
-- `on_shell_exit: KeepForReview(30s)` - Allow viewing exit message
-- `idle_timeout: None` - Permanent (like tmux)
-
-### 3. Multi-Client Policy
-
-When multiple Emacs instances try to attach to the same session:
-
-| Policy | Description |
-|--------|-------------|
-| **Exclusive** | Second client gets rejected or read-only |
-| **Takeover** | Second client kicks first client |
-| **Shared** | Both can read, one can write |
-
-**Default**: Exclusive with option to takeover.
-
----
-
-## Protocol Design
-
-### Socket Path
-
-```
-/tmp/vtermrs-$USER.sock
-```
-
-### Client → Server Messages
-
-```
-CREATE {
-  shell: "/bin/zsh",
-  args: ["-l"],
-  cwd: "/home/user/project",
-  env: {"TERM": "xterm-256color"},
-  rows: 24,
-  cols: 80
-}
-
-ATTACH {
-  session_id: "a1b2c3",
-  force: false          // true = takeover existing connection
-}
-
-DETACH {
-  session_id: "a1b2c3"
-}
-
-INPUT {
-  session_id: "a1b2c3",
-  data: [bytes]
-}
-
-RESIZE {
-  session_id: "a1b2c3",
-  rows: 30,
-  cols: 120
-}
-
-LIST {}
-
-KILL {
-  session_id: "a1b2c3"
-}
-```
-
-### Server → Client Messages
-
-```
-CREATED {
-  session_id: "a1b2c3"
-}
-
-ATTACHED {
-  session_id: "a1b2c3",
-  rows: 24,
-  cols: 80,
-  screen: [...],        // Full screen state for restore
-  scrollback: [...]     // Recent scrollback (limited)
-}
-
-OUTPUT {
-  session_id: "a1b2c3",
-  data: [bytes]
-}
-
-EVENT {
-  session_id: "a1b2c3",
-  event: TermEvent      // OSC, images, etc.
-}
-
-SESSIONS [
-  {
-    id: "a1b2c3",
-    shell: "/bin/zsh",
-    cwd: "/home/user/project",
-    title: "vim main.rs",        // From OSC 0/2
-    created: "2024-01-15T10:30:00",
-    last_attached: "2024-01-15T14:20:00",
-    attached_clients: 0,
-    alive: true                  // Shell process alive
-  },
-  ...
-]
-
-ERROR {
-  code: "SESSION_NOT_FOUND",
-  message: "Session a1b2c3 does not exist"
-}
-```
-
----
-
-## Emacs Integration
-
-### Server Discovery
+### Backend Selection
 
 ```elisp
-(defun vtermrs-server-running-p ()
-  "Check if vtermrs-session-server is running."
-  (file-exists-p (vtermrs--socket-path)))
-
-(defcustom vtermrs-auto-start-server t
-  "Start vtermrs-session-server automatically if not running.")
+(defcustom vtermrs-session-backend 'auto
+  "Session management backend to use.
+- `auto': Automatically detect (vtermrs-session-server > tmux > zellij > none)
+- `server': Use vtermrs-session-server
+- `tmux': Use tmux
+- `zellij': Use Zellij
+- `none': No session management")
 ```
 
-### Session Selection UI
+### Session Behavior
 
 ```elisp
-;; Option A: Auto-reattach
+(defcustom vtermrs-session-on-shell-exit 'keep-for-review
+  "What to do when shell exits in session mode.
+- `destroy': Immediate cleanup
+- `keep-for-review': Keep session for N seconds
+- `keep-until-detach': Keep until client detaches")
+
+(defcustom vtermrs-session-review-timeout 30
+  "Seconds to keep dead session for review.")
+
 (defcustom vtermrs-auto-reattach 'last
-  "Auto-reattach behavior.
-'last - Reattach to most recently used session
-'ask  - Prompt user to select
-nil   - Always create new session")
-
-;; Option B: Interactive session list
-(defun vtermrs-list-sessions ()
-  "Show available sessions in a buffer."
-  (interactive)
-  ;; tabulated-list-mode with:
-  ;; - RET: attach
-  ;; - d: destroy
-  ;; - n: new session
-  )
-
-;; Option C: completing-read
-(defun vtermrs-attach ()
-  "Attach to an existing session."
-  (interactive)
-  (let* ((sessions (vtermrs--list-sessions))
-         (choice (completing-read "Session: " 
-                   (mapcar #'vtermrs--format-session sessions))))
-    (vtermrs--attach (vtermrs--session-id choice))))
+  "Auto-reattach behavior when vtermrs-session-server is running.
+- `last': Reattach to most recently used session
+- `ask': Prompt user to select session
+- nil: Always create new session")
 ```
 
-### Visual Indicators
+### Process Management
 
 ```elisp
-;; Mode-line indicator
-(defun vtermrs--mode-line-indicator ()
-  (cond
-    ((vtermrs--attached-p) 
-     (propertize " [attached]" 'face 'success))
-    ((vtermrs--session-exists-p)
-     (propertize " [detached]" 'face 'warning))
-    (t "")))
-
-;; Buffer naming
-;; *vtermrs:zsh@project* (attached)
-;; *vtermrs:zsh@project* (detached - session alive)
+(defcustom vtermrs-confirm-kill-processes t
+  "Ask before killing running processes on Emacs exit.
+When non-nil, prompt user if processes are running.
+When nil with session management enabled, sessions are preserved.
+When nil without session management, processes are killed silently.")
 ```
 
----
+### Buffer Naming
 
-## User Workflows
+```elisp
+(defcustom vtermrs-buffer-name-function #'vtermrs--default-buffer-name
+  "Function to generate buffer names for vtermrs terminals.
+The function receives a plist with :shell, :cwd, and :title keys
+and should return a string for the buffer name.")
+```
+
+### Backend-Specific Settings
+
+```elisp
+;; tmux
+(defcustom vtermrs-tmux-session-prefix "emacs"
+  "Prefix for tmux session names created by vtermrs.")
+
+;; Zellij
+(defcustom vtermrs-zellij-session-prefix "emacs"
+  "Prefix for Zellij session names created by vtermrs.")
+
+;; vtermrs-session-server
+(defcustom vtermrs-session-server-path "vtermrs-session-server"
+  "Path to vtermrs-session-server executable.")
+```
+
+## Usage
+
+### Basic Commands
+
+```elisp
+;; Start with auto-detected backend
+M-x vtermrs-with-session
+
+;; Use specific backend
+M-x vtermrs-session-server
+M-x vtermrs-tmux
+M-x vtermrs-zellij
+
+;; List all sessions
+M-x vtermrs-list-sessions
+
+;; Attach to session
+M-x vtermrs-attach-session
+
+;; Kill session
+M-x vtermrs-kill-session
+```
+
+### Session List UI
+
+`M-x vtermrs-list-sessions` opens an interactive buffer:
+
+| Key | Action |
+|-----|--------|
+| `RET` | Attach to session |
+| `d` | Kill session |
+| `n` | Create new session |
+| `g` | Refresh list |
+| `q` | Quit |
+
+### Mode-line Indicators
+
+Real-time status display:
+- `[session:running]` - Session mode, command running
+- `[session:idle]` - Session mode, idle
+- `[running]` - Direct mode, command running
+- (empty) - Direct mode, idle
+
+## Workflows
 
 ### Normal Usage
 
 ```
-1. M-x vtermrs          → Auto-start server, create session, attach
+1. M-x vtermrs-with-session  → Auto-start backend, create session, attach
 2. Work...
-3. C-x k (kill buffer)  → Detach (session stays alive)
-4. M-x vtermrs          → "Existing session found. Reattach?" → Yes
+3. C-x k (kill buffer)        → Detach (session stays alive)
+4. M-x vtermrs-with-session   → Reattach to existing session
 ```
 
-### Emacs Freeze Recovery
+### Emacs Crash Recovery
 
 ```
 1. Running long build in terminal
-2. Emacs freezes → kill -9 emacs
-3. Build continues (server owns PTY)
+2. Emacs crashes → kill -9 emacs
+3. Build continues (backend owns PTY)
 4. Restart Emacs
-5. M-x vtermrs-list-sessions → Session visible
-6. Attach → See build progress
+5. M-x vtermrs-list-sessions  → Session visible
+6. Attach                     → See build progress
 ```
 
 ### Multiple Emacs Instances
 
 ```
 1. Emacs A: Attached to session-1 (read-write)
-2. Emacs B: M-x vtermrs-attach "session-1"
-   → "Session already attached. Read-only or takeover?"
-   → Takeover: Emacs A gets detached, B takes control
+2. Emacs B: M-x vtermrs-attach-session "session-1"
+   → Behavior depends on backend:
+   - tmux/zellij: Shared session (both can read/write)
+   - vtermrs-session-server: Exclusive (second client rejected)
 ```
 
----
+## Building vtermrs-session-server
 
-## Implementation Plan
+```bash
+# Build the server
+cargo build --bin vtermrs-session-server --release --no-default-features --features "backend-libvtermrs,backend-wezterm"
 
-### Phase 1: Core Server/Client (MVP)
+# Install (optional)
+cp target/release/vtermrs-session-server ~/.local/bin/
 
-**Server (`vtermrs-session-server` binary)**:
-- [ ] Unix socket listener
-- [ ] Session struct (PTY, backend, scrollback)
-- [ ] CREATE, ATTACH, DETACH, LIST, KILL commands
-- [ ] INPUT forwarding, OUTPUT streaming
-
-**Client (Emacs module)**:
-- [ ] Socket connection management
-- [ ] Protocol serialization/deserialization
-- [ ] Basic attach/detach
-
-**Elisp**:
-- [ ] `vtermrs-server-start`, `vtermrs-server-stop`
-- [ ] `vtermrs-create`, `vtermrs-attach`, `vtermrs-detach`
-- [ ] `vtermrs-list-sessions`
-
-**Estimated**: 8-10 hours
-
-### Phase 2: Screen Restoration
-
-- [ ] Server captures full screen state
-- [ ] ATTACHED message includes screen + limited scrollback
-- [ ] Client renders restored state on attach
-
-**Estimated**: 4 hours
-
-### Phase 3: Emacs UI Polish
-
-- [ ] `vtermrs-list-sessions` with tabulated-list-mode
-- [ ] Mode-line indicators
-- [ ] Auto-reattach on startup
-- [ ] Session naming/renaming
-
-**Estimated**: 3 hours
-
-### Phase 4: Multi-Client Handling
-
-- [ ] Exclusive/takeover/shared policies
-- [ ] Read-only attach mode
-- [ ] Client disconnect notification
-
-**Estimated**: 2 hours
-
-### Phase 5: Lifecycle Policies
-
-- [ ] Configurable on_shell_exit behavior
-- [ ] Idle timeout with cleanup
-- [ ] Dead session log preservation
-
-**Estimated**: 2 hours
-
----
-
-## Server Components (Rust)
-
-### New Binary: `vtermrs-session-server`
-
-```rust
-// src/bin/vtermrs-session-server.rs
-
-struct Session {
-    id: String,
-    config: SessionConfig,
-    pty: PtyPair,
-    backend: Box<dyn VtBackend>,
-    scrollback: RingScrollback,
-    osc_interceptor: OscInterceptor,
-    screen_state: ScreenState,      // For restoration
-    metadata: SessionMetadata,
-}
-
-struct SessionMetadata {
-    shell: String,
-    cwd: PathBuf,
-    title: String,                  // From OSC 0/2
-    created: DateTime<Utc>,
-    last_attached: Option<DateTime<Utc>>,
-    attached_client: Option<ClientId>,
-}
-
-struct Server {
-    sessions: HashMap<String, Session>,
-    socket: UnixListener,
-    clients: HashMap<ClientId, Client>,
-}
-
-impl Server {
-    fn handle_create(&mut self, req: CreateRequest) -> Result<String>;
-    fn handle_attach(&mut self, client: ClientId, session_id: &str) -> Result<AttachResponse>;
-    fn handle_detach(&mut self, client: ClientId, session_id: &str) -> Result<()>;
-    fn handle_input(&mut self, session_id: &str, data: &[u8]) -> Result<()>;
-    fn handle_resize(&mut self, session_id: &str, rows: u16, cols: u16) -> Result<()>;
-    fn handle_list(&self) -> Vec<SessionInfo>;
-    fn handle_kill(&mut self, session_id: &str) -> Result<()>;
-}
+# Run manually
+./target/release/vtermrs-session-server
 ```
 
-### Module Changes
+## IPC Protocol (vtermrs-session-server)
 
-```rust
-// src/lib.rs - Add client mode
+### Client → Server Messages
 
-enum TerminalMode {
-    Direct(DirectTerminal),     // Current: Emacs owns PTY
-    Client(ClientTerminal),     // New: Connect to server
-}
+```json
+// Create session
+{"type": "Create", "shell": "/bin/zsh", "args": ["-l"], "cwd": "/home/user", "env": {}, "rows": 24, "cols": 80}
 
-struct ClientTerminal {
-    socket: UnixStream,
-    session_id: String,
-}
+// Attach to session
+{"type": "Attach", "session_id": "session-abc123", "force": false}
 
-// Existing defuns work with both modes
-#[defun]
-fn write_input(term: &Terminal, data: &str) -> Result<()> {
-    match &term.mode {
-        TerminalMode::Direct(t) => t.write_input(data),
-        TerminalMode::Client(c) => c.send_input(data),
-    }
-}
+// Detach from session
+{"type": "Detach", "session_id": "session-abc123"}
+
+// Send input
+{"type": "Input", "session_id": "session-abc123", "data": [104, 101, 108, 108, 111]}
+
+// Resize terminal
+{"type": "Resize", "session_id": "session-abc123", "rows": 30, "cols": 120}
+
+// List sessions
+{"type": "List"}
+
+// Kill session
+{"type": "Kill", "session_id": "session-abc123"}
 ```
 
----
+### Server → Client Messages
 
-## Open Questions
+```json
+// Session created
+{"type": "Created", "session_id": "session-abc123"}
 
-1. **Server startup**: Systemd/launchd service vs on-demand start?
-2. **Scrollback sync**: How much scrollback to send on attach? (Memory concern)
-3. **Image handling**: Re-send images on attach or reference by ID?
-4. **Serialization format**: JSON, MessagePack, or custom binary?
+// Session attached
+{"type": "Attached", "session_id": "session-abc123"}
 
----
+// List of sessions
+{"type": "Sessions", "sessions": [...]}
+
+// Success
+{"type": "Ok"}
+
+// Error
+{"type": "Error", "message": "Session not found"}
+```
+
+## Implementation Status
+
+| Feature | vtermrs-session-server | tmux | Zellij |
+|---------|------------------------|------|--------|
+| Session creation | ✅ | ✅ | ✅ |
+| Session listing | ✅ | ✅ | ✅ |
+| Session attach | ⏳ PTY pending | ✅ | ✅ |
+| Session detach | ⏳ PTY pending | ✅ | ✅ |
+| Session kill | ✅ | ✅ | ✅ |
+| Auto-reattach | ⏳ | ✅ | ✅ |
+| Multi-client | ⏳ | ✅ | ✅ |
+| Screen restoration | ⏳ | ✅ | ✅ |
+| OSC protocols | ⏳ | ❌ | ❌ |
+| Image support | ⏳ | ❌ | ❌ |
+
+**Legend:**
+- ✅ Implemented
+- ⏳ Planned/In Progress
+- ❌ Not Supported
+
+## Troubleshooting
+
+### vtermrs-session-server not found
+
+```elisp
+;; Set explicit path
+(setq vtermrs-session-server-path "/path/to/vtermrs-session-server")
+```
+
+### tmux not detected
+
+```bash
+# Check if tmux is in PATH
+which tmux
+
+# Install tmux
+# Ubuntu/Debian: sudo apt install tmux
+# macOS: brew install tmux
+```
+
+### Zellij not detected
+
+```bash
+# Check if zellij is in PATH
+which zellij
+
+# Install Zellij
+# See: https://zellij.dev/documentation/installation
+```
+
+### Session not reattaching
+
+```elisp
+;; Check backend status
+(vtermrs--get-session-backend)  ; Should return 'server, 'tmux, 'zellij, or 'none
+
+;; List available sessions
+M-x vtermrs-list-sessions
+```
+
+## Future Enhancements
+
+### vtermrs-session-server (Planned)
+
+1. **PTY Integration** - Full terminal session management
+2. **Screen Restoration** - Restore screen state on attach
+3. **Multi-client Support** - Exclusive/takeover/shared policies
+4. **Scrollback Sync** - Sync scrollback on attach
+5. **Image Handling** - Preserve images across sessions
+
+### All Backends
+
+1. **Session Naming** - Custom session names
+2. **Session Groups** - Organize sessions by project
+3. **Session Persistence** - Save/restore sessions across reboots
+4. **Session Sharing** - Share sessions between users
 
 ## References
 
+- [tmux](https://github.com/tmux/tmux) - Terminal multiplexer
+- [Zellij](https://zellij.dev/) - Modern terminal workspace
 - [diss](https://github.com/yazgoo/diss) - Rust dtach implementation
 - [dtach](https://github.com/crigler/dtach) - Original detach tool
 - [abduco](https://github.com/martanne/abduco) - Session management
-- [tmux](https://github.com/tmux/tmux) - Terminal multiplexer

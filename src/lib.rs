@@ -333,15 +333,58 @@ fn new<'a>(
     }
 }
 
+/// LUT for hex digit to value conversion
+const HEX_DECODE_LUT: [u8; 256] = {
+    let mut lut = [255u8; 256];
+    lut[b'0' as usize] = 0;
+    lut[b'1' as usize] = 1;
+    lut[b'2' as usize] = 2;
+    lut[b'3' as usize] = 3;
+    lut[b'4' as usize] = 4;
+    lut[b'5' as usize] = 5;
+    lut[b'6' as usize] = 6;
+    lut[b'7' as usize] = 7;
+    lut[b'8' as usize] = 8;
+    lut[b'9' as usize] = 9;
+    lut[b'a' as usize] = 10;
+    lut[b'b' as usize] = 11;
+    lut[b'c' as usize] = 12;
+    lut[b'd' as usize] = 13;
+    lut[b'e' as usize] = 14;
+    lut[b'f' as usize] = 15;
+    lut[b'A' as usize] = 10;
+    lut[b'B' as usize] = 11;
+    lut[b'C' as usize] = 12;
+    lut[b'D' as usize] = 13;
+    lut[b'E' as usize] = 14;
+    lut[b'F' as usize] = 15;
+    lut
+};
+
+#[inline]
+fn hex_to_u8_lut(bytes: &[u8]) -> Option<u8> {
+    if bytes.len() < 2 {
+        return None;
+    }
+    let hi = HEX_DECODE_LUT[bytes[0] as usize];
+    let lo = HEX_DECODE_LUT[bytes[1] as usize];
+    if hi == 255 || lo == 255 {
+        return None;
+    }
+    Some((hi << 4) | lo)
+}
+
 fn get_vtermrs_default_colors(env: &Env) -> ((u8, u8, u8), (u8, u8, u8)) {
     let default_fg = (0xF0, 0xF0, 0xF0);
     let default_bg = (0x2B, 0x2B, 0x2B);
 
     let parse_color = |color_str: &str| -> Option<(u8, u8, u8)> {
         if color_str.starts_with('#') && color_str.len() == 7 {
-            let mut rgb = [0u8; 3];
-            faster_hex::hex_decode(color_str[1..7].as_bytes(), &mut rgb).ok()?;
-            Some((rgb[0], rgb[1], rgb[2]))
+            let bytes = color_str[1..].as_bytes();
+            let r = hex_to_u8_lut(&bytes[0..2])?;
+            let g = hex_to_u8_lut(&bytes[2..4])?;
+            let b = hex_to_u8_lut(&bytes[4..6])?;
+            Some((r, g, b))
         } else {
             None
         }

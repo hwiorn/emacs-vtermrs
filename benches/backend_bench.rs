@@ -716,6 +716,77 @@ fn bench_interceptor_base64_decode_comparison() {
     }
 }
 
+fn bench_interceptor_hex_decode_lut() {
+    const HEX_DECODE_LUT: [u8; 256] = {
+        let mut lut = [255u8; 256];
+        lut[b'0' as usize] = 0;
+        lut[b'1' as usize] = 1;
+        lut[b'2' as usize] = 2;
+        lut[b'3' as usize] = 3;
+        lut[b'4' as usize] = 4;
+        lut[b'5' as usize] = 5;
+        lut[b'6' as usize] = 6;
+        lut[b'7' as usize] = 7;
+        lut[b'8' as usize] = 8;
+        lut[b'9' as usize] = 9;
+        lut[b'a' as usize] = 10;
+        lut[b'b' as usize] = 11;
+        lut[b'c' as usize] = 12;
+        lut[b'd' as usize] = 13;
+        lut[b'e' as usize] = 14;
+        lut[b'f' as usize] = 15;
+        lut[b'A' as usize] = 10;
+        lut[b'B' as usize] = 11;
+        lut[b'C' as usize] = 12;
+        lut[b'D' as usize] = 13;
+        lut[b'E' as usize] = 14;
+        lut[b'F' as usize] = 15;
+        lut
+    };
+
+    #[inline]
+    fn hex_to_u8_lut(bytes: &[u8]) -> Option<u8> {
+        if bytes.len() < 2 {
+            return None;
+        }
+        let hi = HEX_DECODE_LUT[bytes[0] as usize];
+        let lo = HEX_DECODE_LUT[bytes[1] as usize];
+        if hi == 255 || lo == 255 {
+            return None;
+        }
+        Some((hi << 4) | lo)
+    }
+
+    println!("interceptor: hex decode LUT performance:");
+
+    let test_cases: Vec<(&str, &[u8])> = vec![
+        ("Color parsing (#RRGGBB)", b"#ff00aa"),
+        ("RGB color (rgb:RR/GG/BB)", b"ff/00/aa"),
+        ("URL encoding (%XX)", b"%20%3A%2F"),
+    ];
+
+    for (name, hex_data) in test_cases {
+        let iterations = 1_000_000;
+        let start = Instant::now();
+
+        for _ in 0..iterations {
+            for i in (0..hex_data.len()).step_by(2) {
+                if hex_data[i] == b'#' || hex_data[i] == b'%' || hex_data[i] == b'/' {
+                    continue;
+                }
+                let _ = hex_to_u8_lut(&hex_data[i..]);
+            }
+        }
+
+        let elapsed = start.elapsed();
+        println!(
+            "  {}: {:.2}M ops/sec",
+            name,
+            (iterations as f64 / 1_000_000.0) / elapsed.as_secs_f64()
+        );
+    }
+}
+
 fn bench_interceptor_shell_integration() {
     let mut interceptor = OscInterceptor::new();
 
@@ -901,6 +972,10 @@ fn main() {
 
         println!("--- Base64 SIMD Performance ---");
         bench_interceptor_base64_decode_comparison();
+        println!();
+
+        println!("--- Hex Decode LUT Performance ---");
+        bench_interceptor_hex_decode_lut();
         println!();
 
         return;
