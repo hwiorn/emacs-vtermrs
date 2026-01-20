@@ -112,14 +112,14 @@ See [docs/SCROLLBACK_FIX.md](docs/SCROLLBACK_FIX.md) for details on the scrollba
 ### Building
 
 ```bash
-# Default (libvterm + wezterm + ghostty)
+# Default (libvtermrs + wezterm + ghostty)
 cargo build --release
 
-# Specific backends only
-cargo build --release --features "backend-libvterm,backend-wezterm"
+# Without ghostty (no Zig required)
+cargo build --release --no-default-features --features "backend-libvtermrs,backend-wezterm"
 
-# With ghostty (requires Zig)
-ZIG=/path/to/zig cargo build --release --features "backend-ghostty"
+# With ghostty (requires Zig 0.15.2)
+ZIG=/path/to/zig cargo build --release
 ```
 
 ### Emacs Configuration
@@ -131,8 +131,8 @@ ZIG=/path/to/zig cargo build --release --features "backend-ghostty"
 ;; Load the module
 (require 'vtermrs)
 
-;; Optional: Select backend (default: libvterm)
-(setq vtermrs-backend 'wezterm)  ; or 'libvterm, 'ghostty
+;; Optional: Select backend (default: libvtermrs)
+(setq vtermrs-backend 'wezterm)  ; or 'libvtermrs, 'ghostty, 'alacritty
 ```
 
 ## Usage
@@ -157,11 +157,13 @@ C-u M-x vtermrs
 
 | Backend | Performance | Stability | Notes |
 |---------|-------------|-----------|-------|
-| **libvterm(C)** | Baseline | ✅ Production | C library, full VT100 support |
-| **libvtermrs(Rust)** | 0.3x process_input | 🚧 Experimental | Pure Rust port of libvterm |
-| **wezterm** | 3.5x process_input | ✅ Production | Pure Rust, efficient VT parser |
-| **ghostty** | 4.9x process_input, 3.8x large_output | ✅ Production | Zig 0.15.2, fastest VT parsing |
-| **alacritty** | 2.2x process_input | ✅ Production | Pure Rust, alacritty_terminal 0.25 |
+| **libvtermrs(Rust)** | **Fastest process_input** | ✅ Production | Pure Rust port of libvterm, O(1) scroll |
+| **wezterm** | Best prerender_frame | ✅ Production | Pure Rust, efficient VT parser |
+| **ghostty** | Best large_output | ✅ Production | Zig 0.15.2, fastest VT parsing |
+| **alacritty** | Best large_output (no Zig) | ✅ Production | Pure Rust, alacritty_terminal 0.25 |
+| **libvterm(C)** | Baseline | ✅ Production | Original C library, requires C build toolchain |
+
+**Why libvtermrs(Rust) over libvterm(C)?** libvtermrs is the default backend because it eliminates C build dependencies, provides memory safety guarantees through Rust's ownership system, and includes O(1) scroll optimization that outperforms the original C implementation.
 
 **Note**: `backend-libvterm` and `backend-libvtermrs` cannot be enabled simultaneously due to FFI symbol conflicts. See [AGENTS.md](AGENTS.md#why-libvtermc-and-libvtermrsrust-cannot-coexist) for details.
 
@@ -179,11 +181,16 @@ C-u M-x vtermrs
 
 ### VT Backend Performance
 
-| Metric | libvterm | wezterm | ghostty |
-|--------|----------|---------|---------|
-| process_input | 257K ops/s | **1.08M ops/s** | 1.19M ops/s |
-| large_output | 26.7 MB/s | 42.9 MB/s | **115.6 MB/s** |
-| resize | 80K ops/s | **418K ops/s** | - |
+| Metric | libvtermrs (Rust) | wezterm | alacritty |
+|--------|-------------------|---------|-----------|
+| process_input | **447K ops/s** | 398K ops/s | 236K ops/s |
+| large_output | 21.6 MB/s | 19.5 MB/s | **25.6 MB/s** |
+| resize | **42.5M ops/s** | 323K ops/s | 2.7K ops/s |
+| get_rows_batch | 33.8K ops/s | **56.4K ops/s** | 35.6K ops/s |
+| korean_output | **31.4 MB/s** | 20.0 MB/s | 16.3 MB/s |
+| prerender_frame | 6.8K ops/s | **9.7K ops/s** | 8.8K ops/s |
+
+**Note**: libvtermrs(Rust) is now the default backend after O(1) scroll optimization. ghostty backend requires Zig 0.15.2.
 
 ### OSC Interceptor Performance
 
