@@ -112,14 +112,87 @@ impl ImageSource {
         match self {
             Self::Inline(data) => Ok(data.clone()),
             Self::TempFile(path) | Self::LocalFile(path) => fs::read(path),
-            Self::SharedMemory { .. } => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "Shared memory read not implemented",
-            )),
+            Self::SharedMemory { name, offset, size } => {
+                Self::read_shared_memory(name, *offset, *size)
+            }
             Self::Rejected { reason } => {
                 Err(io::Error::new(io::ErrorKind::InvalidData, reason.clone()))
             }
         }
+    }
+
+    /// Read data from POSIX shared memory and unlink it
+    #[cfg(unix)]
+    fn read_shared_memory(name: &str, offset: u64, size: u64) -> io::Result<Vec<u8>> {
+        use std::os::unix::io::FromRawFd;
+
+        let c_name = std::ffi::CString::new(name)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+
+        let fd = unsafe { libc::shm_open(c_name.as_ptr(), libc::O_RDONLY, 0) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let result = (|| {
+            let stat = unsafe {
+                let mut stat: libc::stat = std::mem::zeroed();
+                if libc::fstat(fd, &mut stat) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                stat
+            };
+
+            let shm_size = stat.st_size as u64;
+            let read_size = if size > 0 {
+                size.min(shm_size.saturating_sub(offset))
+            } else {
+                shm_size.saturating_sub(offset)
+            };
+
+            if read_size == 0 {
+                return Ok(Vec::new());
+            }
+
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    read_size as usize,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    fd,
+                    offset as libc::off_t,
+                )
+            };
+
+            if ptr == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+
+            let data = unsafe { std::slice::from_raw_parts(ptr as *const u8, read_size as usize) }
+                .to_vec();
+
+            unsafe {
+                libc::munmap(ptr, read_size as usize);
+            }
+
+            Ok(data)
+        })();
+
+        unsafe {
+            libc::close(fd);
+            libc::shm_unlink(c_name.as_ptr());
+        }
+
+        result
+    }
+
+    #[cfg(not(unix))]
+    fn read_shared_memory(_name: &str, _offset: u64, _size: u64) -> io::Result<Vec<u8>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Shared memory not supported on this platform",
+        ))
     }
 
     /// Check if this is a valid image source

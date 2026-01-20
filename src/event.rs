@@ -15,7 +15,7 @@ pub use crate::osc_interceptor::{
     ContextMetadata, ContextType, CursorShape, DesktopNotification, FileTransfer, Hyperlink,
     ImageDimension, InlineImage, KittyCompression, KittyImage, KittyImageAction, KittyImageFormat,
     KittyKeyboardFlags, KittyTransmission, MouseButton, MouseEvent, MouseEventType, MouseMode,
-    NotificationUrgency, ProgressState, ShellIntegrationMark,
+    NotificationUrgency, ProgressState, ShellIntegrationMark, SixelImage,
 };
 
 #[derive(Debug, Clone)]
@@ -107,6 +107,8 @@ pub enum TermEvent {
     PointerShapeChanged(String),
     PointerShapePush(String),
     PointerShapePop,
+    // Sixel graphics
+    SixelImage(SixelImage),
 }
 
 pub struct EventChannel {

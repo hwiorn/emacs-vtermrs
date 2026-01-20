@@ -132,6 +132,13 @@ pub struct AudioData {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct SixelImage {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct KittyImage {
     pub action: KittyImageAction,
     pub image_id: Option<u32>,
@@ -147,6 +154,23 @@ pub struct KittyImage {
     pub data: Vec<u8>,
     pub more_data: bool,
     pub source: Option<ImageSource>,
+    pub shm_size: Option<u64>,
+    pub shm_offset: Option<u64>,
+    pub frame_number: Option<u32>,
+    pub base_frame: Option<u32>,
+    pub frame_gap: Option<i32>,
+    pub background_color: Option<u32>,
+    pub compose_mode: Option<u8>,
+    pub anim_state: Option<u8>,
+    pub loop_count: Option<u32>,
+    pub src_frame: Option<u32>,
+    pub dst_frame: Option<u32>,
+    pub compose_width: Option<u32>,
+    pub compose_height: Option<u32>,
+    pub src_x: Option<u32>,
+    pub src_y: Option<u32>,
+    pub dst_x: Option<u32>,
+    pub dst_y: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -2202,24 +2226,48 @@ impl OscInterceptor {
             data: Vec::new(),
             more_data: false,
             source: None,
+            shm_size: None,
+            shm_offset: None,
+            frame_number: None,
+            base_frame: None,
+            frame_gap: None,
+            background_color: None,
+            compose_mode: None,
+            anim_state: None,
+            loop_count: None,
+            src_frame: None,
+            dst_frame: None,
+            compose_width: None,
+            compose_height: None,
+            src_x: None,
+            src_y: None,
+            dst_x: None,
+            dst_y: None,
         };
 
         for param in params_str.split(',') {
             if let Some((key, value)) = param.split_once('=') {
+                if key == "a" {
+                    image.action = match value {
+                        "t" => KittyImageAction::Transmit,
+                        "T" => KittyImageAction::TransmitAndDisplay,
+                        "q" => KittyImageAction::Query,
+                        "p" => KittyImageAction::Display,
+                        "d" => KittyImageAction::Delete,
+                        "f" => KittyImageAction::TransmitAnimation,
+                        "a" => KittyImageAction::AnimationControl,
+                        "c" => KittyImageAction::Compose,
+                        _ => KittyImageAction::Transmit,
+                    };
+                    break;
+                }
+            }
+        }
+
+        for param in params_str.split(',') {
+            if let Some((key, value)) = param.split_once('=') {
                 match key {
-                    "a" => {
-                        image.action = match value {
-                            "t" => KittyImageAction::Transmit,
-                            "T" => KittyImageAction::TransmitAndDisplay,
-                            "q" => KittyImageAction::Query,
-                            "p" => KittyImageAction::Display,
-                            "d" => KittyImageAction::Delete,
-                            "f" => KittyImageAction::TransmitAnimation,
-                            "a" => KittyImageAction::AnimationControl,
-                            "c" => KittyImageAction::Compose,
-                            _ => KittyImageAction::Transmit,
-                        }
-                    }
+                    "a" => {}
                     "i" => image.image_id = value.parse().ok(),
                     "I" => image.image_number = value.parse().ok(),
                     "p" => image.placement_id = value.parse().ok(),
@@ -2246,11 +2294,65 @@ impl OscInterceptor {
                             _ => KittyCompression::None,
                         }
                     }
-                    "s" => image.width = value.parse().ok(),
-                    "v" => image.height = value.parse().ok(),
-                    "x" => image.x_offset = value.parse().ok(),
-                    "y" => image.y_offset = value.parse().ok(),
+                    "s" => {
+                        if image.action == KittyImageAction::AnimationControl {
+                            image.anim_state = value.parse().ok();
+                        } else {
+                            image.width = value.parse().ok();
+                        }
+                    }
+                    "v" => {
+                        if image.action == KittyImageAction::AnimationControl {
+                            image.loop_count = value.parse().ok();
+                        } else {
+                            image.height = value.parse().ok();
+                        }
+                    }
+                    "x" => {
+                        if image.action == KittyImageAction::Compose {
+                            image.src_x = value.parse().ok();
+                        } else {
+                            image.x_offset = value.parse().ok();
+                        }
+                    }
+                    "y" => {
+                        if image.action == KittyImageAction::Compose {
+                            image.src_y = value.parse().ok();
+                        } else {
+                            image.y_offset = value.parse().ok();
+                        }
+                    }
                     "m" => image.more_data = value == "1",
+                    "S" => image.shm_size = value.parse().ok(),
+                    "O" => image.shm_offset = value.parse().ok(),
+                    "r" => {
+                        if image.action == KittyImageAction::Compose {
+                            image.src_frame = value.parse().ok();
+                        } else {
+                            image.frame_number = value.parse().ok();
+                        }
+                    }
+                    "c" => {
+                        if image.action == KittyImageAction::Compose
+                            || image.action == KittyImageAction::AnimationControl
+                        {
+                            image.dst_frame = value.parse().ok();
+                        } else {
+                            image.base_frame = value.parse().ok();
+                        }
+                    }
+                    "z" => image.frame_gap = value.parse().ok(),
+                    "Y" => image.background_color = value.parse().ok(),
+                    "X" => {
+                        if image.action == KittyImageAction::Compose {
+                            image.dst_x = value.parse().ok();
+                        } else {
+                            image.compose_mode = value.parse().ok();
+                        }
+                    }
+                    "w" => image.compose_width = value.parse().ok(),
+                    "h" => image.compose_height = value.parse().ok(),
+                    "C" => image.compose_mode = value.parse().ok(),
                     _ => {}
                 }
             }
@@ -2275,21 +2377,90 @@ impl OscInterceptor {
             return true;
         }
 
-        let source = if let Some(mut builder) = self.kitty_image_chunks.remove(&id) {
-            if let Some(data) = decoded_data {
-                let _ = builder.add_chunk(&data);
+        let source = match image.transmission {
+            KittyTransmission::SharedMemory => {
+                if let Some(name_bytes) = decoded_data {
+                    if let Ok(name) = String::from_utf8(name_bytes) {
+                        let shm_source = ImageSource::SharedMemory {
+                            name,
+                            offset: image.shm_offset.unwrap_or(0),
+                            size: image.shm_size.unwrap_or(0),
+                        };
+                        match shm_source.read_data() {
+                            Ok(data) => {
+                                if data.len() > self.image_limits.inline_threshold {
+                                    let mut builder =
+                                        ChunkedImageBuilder::new(id, self.image_limits.clone());
+                                    let _ = builder.add_chunk(&data);
+                                    builder.finalize()
+                                } else {
+                                    ImageSource::Inline(data)
+                                }
+                            }
+                            Err(e) => ImageSource::Rejected {
+                                reason: format!("Failed to read shared memory: {}", e),
+                            },
+                        }
+                    } else {
+                        ImageSource::Rejected {
+                            reason: "Invalid shared memory name encoding".to_string(),
+                        }
+                    }
+                } else {
+                    ImageSource::Rejected {
+                        reason: "Missing shared memory name".to_string(),
+                    }
+                }
             }
-            builder.finalize()
-        } else if let Some(data) = decoded_data {
-            if data.len() > self.image_limits.inline_threshold {
-                let mut builder = ChunkedImageBuilder::new(id, self.image_limits.clone());
-                let _ = builder.add_chunk(&data);
-                builder.finalize()
-            } else {
-                ImageSource::Inline(data)
+            KittyTransmission::File | KittyTransmission::TempFile => {
+                if let Some(path_bytes) = decoded_data {
+                    if let Ok(path_str) = String::from_utf8(path_bytes) {
+                        let file_source =
+                            ImageSource::LocalFile(std::path::PathBuf::from(path_str));
+                        match file_source.read_data() {
+                            Ok(data) => {
+                                if data.len() > self.image_limits.inline_threshold {
+                                    let mut builder =
+                                        ChunkedImageBuilder::new(id, self.image_limits.clone());
+                                    let _ = builder.add_chunk(&data);
+                                    builder.finalize()
+                                } else {
+                                    ImageSource::Inline(data)
+                                }
+                            }
+                            Err(e) => ImageSource::Rejected {
+                                reason: format!("Failed to read file: {}", e),
+                            },
+                        }
+                    } else {
+                        ImageSource::Rejected {
+                            reason: "Invalid file path encoding".to_string(),
+                        }
+                    }
+                } else {
+                    ImageSource::Rejected {
+                        reason: "Missing file path".to_string(),
+                    }
+                }
             }
-        } else {
-            ImageSource::Inline(Vec::new())
+            KittyTransmission::Direct => {
+                if let Some(mut builder) = self.kitty_image_chunks.remove(&id) {
+                    if let Some(data) = decoded_data {
+                        let _ = builder.add_chunk(&data);
+                    }
+                    builder.finalize()
+                } else if let Some(data) = decoded_data {
+                    if data.len() > self.image_limits.inline_threshold {
+                        let mut builder = ChunkedImageBuilder::new(id, self.image_limits.clone());
+                        let _ = builder.add_chunk(&data);
+                        builder.finalize()
+                    } else {
+                        ImageSource::Inline(data)
+                    }
+                } else {
+                    ImageSource::Inline(Vec::new())
+                }
+            }
         };
 
         if let ImageSource::Inline(ref data) = source {
@@ -2362,7 +2533,225 @@ impl OscInterceptor {
     }
 
     fn handle_dcs_complete(&mut self) {
-        self.pass_through_dcs();
+        if self.is_sixel_sequence() {
+            self.handle_sixel();
+        } else {
+            self.pass_through_dcs();
+        }
+    }
+
+    fn is_sixel_sequence(&self) -> bool {
+        if self.dcs_payload.is_empty() {
+            return false;
+        }
+        let mut i = 0;
+        while i < self.dcs_payload.len() {
+            let b = self.dcs_payload[i];
+            if b == b'q' {
+                return true;
+            }
+            if b.is_ascii_digit() || b == b';' {
+                i += 1;
+            } else {
+                return false;
+            }
+        }
+        false
+    }
+
+    fn handle_sixel(&mut self) {
+        let payload = &self.dcs_payload;
+        let q_pos = payload.iter().position(|&b| b == b'q');
+        if q_pos.is_none() {
+            self.pass_through_dcs();
+            return;
+        }
+
+        let sixel_data = &payload[q_pos.unwrap() + 1..];
+        if sixel_data.is_empty() {
+            self.pass_through_dcs();
+            return;
+        }
+
+        match self.parse_sixel(sixel_data) {
+            Some(image) => {
+                if let Some(ref sender) = self.event_sender {
+                    sender.send(TermEvent::SixelImage(image));
+                }
+            }
+            None => {
+                self.pass_through_dcs();
+            }
+        }
+    }
+
+    fn parse_sixel(&self, data: &[u8]) -> Option<SixelImage> {
+        let mut width: u32 = 0;
+        let mut height: u32 = 0;
+        let mut pixels: Vec<u8> = Vec::new();
+        let mut palette: [(u8, u8, u8); 256] = [(0, 0, 0); 256];
+        let mut current_color: usize = 0;
+        let mut x: u32 = 0;
+        let mut y: u32 = 0;
+
+        for i in 0..16 {
+            let gray = (i * 255 / 15) as u8;
+            palette[i] = (gray, gray, gray);
+        }
+
+        let mut i = 0;
+        while i < data.len() {
+            let b = data[i];
+            match b {
+                b'"' => {
+                    i += 1;
+                    let mut params = [0u32; 4];
+                    let mut param_idx = 0;
+                    while i < data.len() && param_idx < 4 {
+                        if data[i].is_ascii_digit() {
+                            params[param_idx] = params[param_idx] * 10 + (data[i] - b'0') as u32;
+                            i += 1;
+                        } else if data[i] == b';' {
+                            param_idx += 1;
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if param_idx >= 2 {
+                        width = params[2];
+                        height = params[3];
+                        pixels.resize((width * height * 4) as usize, 0);
+                    }
+                }
+                b'#' => {
+                    i += 1;
+                    let mut color_num = 0u32;
+                    while i < data.len() && data[i].is_ascii_digit() {
+                        color_num = color_num * 10 + (data[i] - b'0') as u32;
+                        i += 1;
+                    }
+                    if i < data.len() && data[i] == b';' {
+                        i += 1;
+                        let mut params = [0u32; 5];
+                        let mut param_idx = 0;
+                        while i < data.len() && param_idx < 5 {
+                            if data[i].is_ascii_digit() {
+                                params[param_idx] =
+                                    params[param_idx] * 10 + (data[i] - b'0') as u32;
+                                i += 1;
+                            } else if data[i] == b';' {
+                                param_idx += 1;
+                                i += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if params[0] == 2 && color_num < 256 {
+                            let r = (params[1] * 255 / 100).min(255) as u8;
+                            let g = (params[2] * 255 / 100).min(255) as u8;
+                            let b = (params[3] * 255 / 100).min(255) as u8;
+                            palette[color_num as usize] = (r, g, b);
+                        }
+                    } else {
+                        current_color = (color_num as usize).min(255);
+                    }
+                }
+                b'!' => {
+                    i += 1;
+                    let mut repeat = 0u32;
+                    while i < data.len() && data[i].is_ascii_digit() {
+                        repeat = repeat * 10 + (data[i] - b'0') as u32;
+                        i += 1;
+                    }
+                    if i < data.len() && data[i] >= 0x3F && data[i] <= 0x7E {
+                        let sixel = data[i] - 0x3F;
+                        i += 1;
+                        for _ in 0..repeat {
+                            self.draw_sixel_column(
+                                &mut pixels,
+                                width,
+                                height,
+                                x,
+                                y,
+                                sixel,
+                                &palette,
+                                current_color,
+                            );
+                            x += 1;
+                        }
+                    }
+                }
+                b'$' => {
+                    x = 0;
+                    i += 1;
+                }
+                b'-' => {
+                    x = 0;
+                    y += 6;
+                    i += 1;
+                }
+                0x3F..=0x7E => {
+                    let sixel = b - 0x3F;
+                    self.draw_sixel_column(
+                        &mut pixels,
+                        width,
+                        height,
+                        x,
+                        y,
+                        sixel,
+                        &palette,
+                        current_color,
+                    );
+                    x += 1;
+                    i += 1;
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+
+        if width == 0 || height == 0 || pixels.is_empty() {
+            return None;
+        }
+
+        Some(SixelImage {
+            width,
+            height,
+            data: pixels,
+        })
+    }
+
+    fn draw_sixel_column(
+        &self,
+        pixels: &mut [u8],
+        width: u32,
+        height: u32,
+        x: u32,
+        y: u32,
+        sixel: u8,
+        palette: &[(u8, u8, u8); 256],
+        color: usize,
+    ) {
+        if x >= width {
+            return;
+        }
+        let (r, g, b) = palette[color];
+        for bit in 0..6 {
+            if (sixel >> bit) & 1 != 0 {
+                let py = y + bit as u32;
+                if py < height {
+                    let idx = ((py * width + x) * 4) as usize;
+                    if idx + 3 < pixels.len() {
+                        pixels[idx] = r;
+                        pixels[idx + 1] = g;
+                        pixels[idx + 2] = b;
+                        pixels[idx + 3] = 255;
+                    }
+                }
+            }
+        }
     }
 
     fn pass_through_dcs(&mut self) {
@@ -4412,5 +4801,31 @@ mod tests {
             }
             _ => panic!("Expected TermProp event"),
         }
+    }
+
+    #[test]
+    fn test_sixel_basic() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1bP0;0;0q\"1;1;2;2#0;2;100;0;0??-??$\x1b\\";
+        let output = interceptor.process(input);
+
+        assert!(output.is_empty());
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::SixelImage(img) => {
+                assert_eq!(img.width, 2);
+                assert_eq!(img.height, 2);
+                assert!(!img.data.is_empty());
+            }
+            _ => panic!("Expected SixelImage event"),
+        }
+    }
+
+    #[test]
+    fn test_sixel_detection() {
+        let mut interceptor = OscInterceptor::new();
+        let input = b"\x1bPq\x1b\\";
+        let output = interceptor.process(input);
+        assert!(!output.is_empty());
     }
 }

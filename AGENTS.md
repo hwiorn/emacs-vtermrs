@@ -106,7 +106,8 @@ cargo build --no-default-features --features "backend-libvtermrs,backend-wezterm
 | OSC 52 | ✅ | Clipboard |
 | OSC 133 | ✅ | Shell integration |
 | OSC 1337 | ✅ | iTerm2 images/files |
-| Kitty Graphics | ✅ | APC G sequences, chunked transfer, Elisp rendering |
+| Kitty Graphics | ✅ | APC G sequences, chunked transfer, shared memory (t=s), animation (a=f), composition (a=c) |
+| Sixel Graphics | ✅ | DCS Pq sequences, palette support |
 | Kitty Keyboard | ✅ | CSI > u, < u, ? u |
 | Mouse Modes | ✅ | DEC 1000/1002/1003/1006 |
 
@@ -144,11 +145,7 @@ cargo build --no-default-features --features "backend-libvtermrs,backend-wezterm
 | Feature | Effort | Description |
 |---------|--------|-------------|
 | Windows support | 8hr+ | PTY alternatives needed |
-| Kitty shared memory images | 4hr | `t=s` transmission mode |
-| Kitty animation frames | 4hr | `a=f` action for animated images |
-| Kitty image composition | 4hr | `a=c` action for composing images |
 | Kitty remote control | 8hr+ | Window/layout management protocol |
-| Sixel graphics | 4hr | Legacy image protocol |
 | Session management | 8hr+ | Detach/attach with `diss` crate |
 
 ---
