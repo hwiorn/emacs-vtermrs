@@ -44,6 +44,9 @@ base64-simd = "0.8"
 faster-hex = "0.10"
 unicode-normalization = "0.1"
 unicode-width = "0.2"
+uuid = { version = "1.6", features = ["v4"] }
+chrono = "0.4"
+ctrlc = "3.4"
 
 # Backend Options (Optional features)
 vtparse = { version = "0.6", optional = true }
@@ -87,3 +90,7 @@ strip = false
 [[bin]]
 name = "backend_bench"
 path = "benches/backend_bench.rs"
+
+[[bin]]
+name = "vtermrs-session-server"
+path = "src/bin/vtermrs-session-server.rs"

@@ -151,6 +151,82 @@ Currently only libvterm is fully supported."
                  (const :tag "wezterm (experimental)" wezterm))
   :group 'vtermrs)
 
+(defcustom vtermrs-enable-session-management nil
+  "Enable session management via vtermrs-session-server.
+When non-nil, terminals are managed by a separate server process
+that survives Emacs crashes. Requires vtermrs-session-server to be running."
+  :type 'boolean
+  :group 'vtermrs)
+
+(defcustom vtermrs-session-on-shell-exit 'keep-for-review
+  "What to do when shell exits in session mode.
+- `destroy': Immediate cleanup
+- `keep-for-review': Keep session for N seconds (see `vtermrs-session-review-timeout')
+- `keep-until-detach': Keep until client detaches"
+  :type '(choice (const :tag "Destroy immediately" destroy)
+                 (const :tag "Keep for review" keep-for-review)
+                 (const :tag "Keep until detach" keep-until-detach))
+  :group 'vtermrs)
+
+(defcustom vtermrs-session-review-timeout 30
+  "Seconds to keep dead session for review when `vtermrs-session-on-shell-exit' is `keep-for-review'."
+  :type 'integer
+  :group 'vtermrs)
+
+(defcustom vtermrs-buffer-name-function #'vtermrs--default-buffer-name
+  "Function to generate buffer names for vtermrs terminals.
+The function receives a plist with :shell, :cwd, and :title keys
+and should return a string for the buffer name."
+  :type 'function
+  :group 'vtermrs)
+
+(defcustom vtermrs-confirm-kill-processes t
+  "Ask before killing running processes on Emacs exit.
+When non-nil, prompt user if processes are running.
+When nil with session management enabled, sessions are preserved.
+When nil without session management, processes are killed silently."
+  :type 'boolean
+  :group 'vtermrs)
+
+(defcustom vtermrs-auto-reattach 'last
+  "Auto-reattach behavior when vtermrs-session-server is running.
+- `last': Reattach to most recently used session
+- `ask': Prompt user to select session
+- nil: Always create new session"
+  :type '(choice (const :tag "Reattach to last session" last)
+                 (const :tag "Ask user" ask)
+                 (const :tag "Always create new" nil))
+  :group 'vtermrs)
+
+(defcustom vtermrs-session-backend 'auto
+  "Session management backend to use.
+- `auto': Automatically detect (vtermrs-session-server > tmux > zellij > none)
+- `server': Use vtermrs-session-server
+- `tmux': Use tmux
+- `zellij': Use Zellij
+- `none': No session management"
+  :type '(choice (const :tag "Auto-detect" auto)
+                 (const :tag "vtermrs-session-server" server)
+                 (const :tag "tmux" tmux)
+                 (const :tag "Zellij" zellij)
+                 (const :tag "None" none))
+  :group 'vtermrs)
+
+(defcustom vtermrs-tmux-session-prefix "emacs"
+  "Prefix for tmux session names created by vtermrs."
+  :type 'string
+  :group 'vtermrs)
+
+(defcustom vtermrs-zellij-session-prefix "emacs"
+  "Prefix for Zellij session names created by vtermrs."
+  :type 'string
+  :group 'vtermrs)
+
+(defcustom vtermrs-session-server-path "vtermrs-session-server"
+  "Path to vtermrs-session-server executable."
+  :type 'string
+  :group 'vtermrs)
+
 (defvar vtermrs-exit-functions nil
   "Hook run when vtermrs process exits.")
 
@@ -225,6 +301,27 @@ Currently only libvterm is fully supported."
 
 (defvar vtermrs--buffer-counter 0
   "Counter for unique buffer names.")
+
+;;; ============================================================
+;;; Session Management State
+;;; ============================================================
+
+(defvar-local vtermrs--session-id nil
+  "Session ID when connected to vtermrs-session-server.
+Nil when in direct mode (Emacs owns PTY).")
+
+(defvar-local vtermrs--session-mode 'direct
+  "Session mode: `direct' (Emacs owns PTY) or `client' (server owns PTY).")
+
+(defvar vtermrs--sessions-list nil
+  "Cached list of available sessions from vtermrs-session-server.")
+
+(defvar-local vtermrs--last-activity-time nil
+  "Time of last process activity (for detecting running commands).")
+
+;;; ============================================================
+;;; Virtual Scrollback State
+;;; ============================================================
 
 ;; Virtual scrollback window state
 (defvar-local vtermrs--sb-window-start 0)
@@ -515,6 +612,7 @@ Returns non-nil if successful."
       (with-current-buffer buf
         (when vtermrs--term
           (let ((inhibit-read-only t))
+            (vtermrs--update-activity-time)
             (vtermrs--write-input vtermrs--term input)
             (vtermrs--update vtermrs--term)
             (vtermrs--schedule-render)))))))
@@ -750,8 +848,464 @@ These keys will not be sent to the terminal."
   (let ((display-table (or buffer-display-table (make-display-table))))
     (set-display-table-slot display-table 'truncation 32)
     (setq buffer-display-table display-table))
+  ;; Session management: mode-line indicator
+  (setq mode-line-process '(:eval (vtermrs--mode-line-indicator)))
+  ;; Virtual scrollback
   (vtermrs--setup-virtual-scrollback)
+  ;; Cleanup hooks
+  (add-hook 'kill-buffer-query-functions #'vtermrs--query-kill-buffer nil t)
   (add-hook 'kill-buffer-hook #'vtermrs--cleanup nil t))
+
+;;; ============================================================
+;;; Session Management Functions
+;;; ============================================================
+
+(defun vtermrs--process-running-p ()
+  "Check if the shell process is actively running a command.
+Returns nil if just idle at prompt."
+  (when (and vtermrs--process (process-live-p vtermrs--process))
+    ;; Use shell integration markers if available
+    (or vtermrs--command-start-marker
+        ;; Fallback: assume running if recent activity
+        (and vtermrs--last-activity-time
+             (< (- (float-time) vtermrs--last-activity-time) 2.0)))))
+
+(defun vtermrs--update-activity-time ()
+  "Update last activity timestamp."
+  (setq vtermrs--last-activity-time (float-time)))
+
+(defun vtermrs--query-kill-buffer ()
+  "Query user before killing buffer with running process.
+Returns t to proceed with kill, nil to abort."
+  (if (not (vtermrs--process-running-p))
+      t  ; No running process, safe to kill
+    (if vtermrs-enable-session-management
+        ;; Session management: offer to detach
+        (yes-or-no-p
+         (format "Process running in %s. Detach session (keeps running)? "
+                 (buffer-name)))
+      ;; No session management: warn about killing
+      (yes-or-no-p
+       (format "Process running in %s. Kill anyway? "
+               (buffer-name))))))
+
+(defun vtermrs--query-kill-emacs ()
+  "Query before exiting Emacs if vtermrs processes are running.
+Returns t to proceed, nil to abort exit."
+  (let ((running-buffers
+         (cl-remove-if-not
+          (lambda (buf)
+            (with-current-buffer buf
+              (and (derived-mode-p 'vtermrs-mode)
+                   (vtermrs--process-running-p))))
+          (buffer-list))))
+    
+    (if (null running-buffers)
+        t  ; No running processes
+      
+      (if vtermrs-enable-session-management
+          ;; Session management: inform about detach
+          (yes-or-no-p
+           (format "%d vtermrs session(s) running. Detach and exit? "
+                   (length running-buffers)))
+        
+        ;; No session management: warn about kill
+        (if vtermrs-confirm-kill-processes
+            (yes-or-no-p
+             (format "%d vtermrs process(es) running. Kill and exit? "
+                     (length running-buffers)))
+          t)))))  ; No confirmation needed
+
+(defun vtermrs--mode-line-indicator ()
+  "Return mode-line indicator for session status."
+  (cond
+   ((and vtermrs-enable-session-management vtermrs--session-id)
+    (if (vtermrs--process-running-p)
+        (propertize " [session:running]" 'face 'success)
+      (propertize " [session:idle]" 'face 'warning)))
+   
+   ((vtermrs--process-running-p)
+    (propertize " [running]" 'face 'success))
+   
+   (t "")))
+
+(defun vtermrs--default-buffer-name (session-info)
+  "Generate default buffer name from SESSION-INFO.
+SESSION-INFO is a plist with :shell, :cwd, :title."
+  (let* ((title (plist-get session-info :title))
+         (cwd (plist-get session-info :cwd))
+         (shell (plist-get session-info :shell))
+         (base-name (cond
+                     (title (format "*vtermrs:%s*" title))
+                     (cwd (format "*vtermrs:%s*" (file-name-nondirectory 
+                                                   (directory-file-name cwd))))
+                     (t (format "*vtermrs:%s*" (file-name-nondirectory shell))))))
+    (generate-new-buffer-name base-name)))
+
+(defun vtermrs--update-buffer-name ()
+  "Update buffer name based on current session state."
+  (when vtermrs--term
+    (let* ((title (ignore-errors (vtermrs--get-title vtermrs--term)))
+           (new-name (funcall vtermrs-buffer-name-function
+                              (list :title title
+                                    :cwd default-directory
+                                    :shell vtermrs-shell))))
+      (when (and new-name (not (string= (buffer-name) new-name)))
+        (rename-buffer new-name t)))))
+
+;;; ============================================================
+;;; Session Backend Detection
+;;; ============================================================
+
+(defun vtermrs--detect-session-backend ()
+  "Detect available session management backend.
+Returns one of: `server', `tmux', `zellij', or `none'."
+  (cond
+   ((and (eq vtermrs-session-backend 'server)
+         (vtermrs--session-server-running-p))
+    'server)
+   ((and (eq vtermrs-session-backend 'tmux)
+         (executable-find "tmux"))
+    'tmux)
+   ((and (eq vtermrs-session-backend 'zellij)
+         (executable-find "zellij"))
+    'zellij)
+   ((eq vtermrs-session-backend 'auto)
+    (cond
+     ((vtermrs--session-server-running-p) 'server)
+     ((executable-find "tmux") 'tmux)
+     ((executable-find "zellij") 'zellij)
+     (t 'none)))
+   (t 'none)))
+
+(defun vtermrs--get-session-backend ()
+  "Get current session backend.
+Returns the backend symbol or nil if session management is disabled."
+  (when vtermrs-enable-session-management
+    (vtermrs--detect-session-backend)))
+
+;;; ============================================================
+;;; tmux Integration
+;;; ============================================================
+
+(defun vtermrs--tmux-running-p ()
+  "Check if tmux is available."
+  (executable-find "tmux"))
+
+(defun vtermrs--tmux-list-sessions ()
+  "List tmux sessions.
+Returns a list of plists with session information."
+  (when (vtermrs--tmux-running-p)
+    (let* ((output (shell-command-to-string "tmux list-sessions -F '#{session_name}|#{session_windows}|#{session_attached}|#{session_created}' 2>/dev/null"))
+           (lines (split-string output "\n" t)))
+      (mapcar
+       (lambda (line)
+         (let ((parts (split-string line "|")))
+           (list :id (nth 0 parts)
+                 :shell "tmux"
+                 :cwd ""
+                 :title (nth 0 parts)
+                 :alive t
+                 :attached-clients (string-to-number (or (nth 2 parts) "0"))
+                 :created (nth 3 parts))))
+       lines))))
+
+(defun vtermrs--tmux-session-name ()
+  "Generate unique tmux session name."
+  (format "%s-%d" vtermrs-tmux-session-prefix (emacs-pid)))
+
+(defun vtermrs--tmux-create-session (session-name)
+  "Create a new tmux session with SESSION-NAME."
+  (let ((cmd (format "tmux new-session -d -s %s" (shell-quote-argument session-name))))
+    (= 0 (shell-command cmd))))
+
+(defun vtermrs--tmux-attach-session (session-name)
+  "Attach to tmux session SESSION-NAME in current vtermrs buffer."
+  (when vtermrs--process
+    (let ((cmd (format "tmux attach-session -t %s\n" (shell-quote-argument session-name))))
+      (vtermrs-send-string cmd))))
+
+(defun vtermrs--tmux-kill-session (session-name)
+  "Kill tmux session SESSION-NAME."
+  (let ((cmd (format "tmux kill-session -t %s" (shell-quote-argument session-name))))
+    (shell-command cmd)))
+
+(defun vtermrs--tmux-has-session-p (session-name)
+  "Check if tmux session SESSION-NAME exists."
+  (= 0 (shell-command (format "tmux has-session -t %s 2>/dev/null" 
+                              (shell-quote-argument session-name)))))
+
+;;; ============================================================
+;;; Zellij Integration
+;;; ============================================================
+
+(defun vtermrs--zellij-running-p ()
+  "Check if Zellij is available."
+  (executable-find "zellij"))
+
+(defun vtermrs--zellij-list-sessions ()
+  "List Zellij sessions.
+Returns a list of plists with session information."
+  (when (vtermrs--zellij-running-p)
+    (let* ((output (shell-command-to-string "zellij list-sessions 2>/dev/null"))
+           (lines (split-string output "\n" t)))
+      (mapcar
+       (lambda (line)
+         (when (string-match "^\\([^ ]+\\)" line)
+           (let ((name (match-string 1 line)))
+             (list :id name
+                   :shell "zellij"
+                   :cwd ""
+                   :title name
+                   :alive t
+                   :attached-clients 0))))
+       (cl-remove-if-not #'identity lines)))))
+
+(defun vtermrs--zellij-session-name ()
+  "Generate unique Zellij session name."
+  (format "%s-%d" vtermrs-zellij-session-prefix (emacs-pid)))
+
+(defun vtermrs--zellij-create-session (session-name)
+  "Create a new Zellij session with SESSION-NAME."
+  (let ((cmd (format "zellij --session %s" (shell-quote-argument session-name))))
+    (= 0 (shell-command cmd))))
+
+(defun vtermrs--zellij-attach-session (session-name)
+  "Attach to Zellij session SESSION-NAME in current vtermrs buffer."
+  (when vtermrs--process
+    (let ((cmd (format "zellij attach %s\n" (shell-quote-argument session-name))))
+      (vtermrs-send-string cmd))))
+
+(defun vtermrs--zellij-kill-session (session-name)
+  "Kill Zellij session SESSION-NAME."
+  (let ((cmd (format "zellij delete-session %s" (shell-quote-argument session-name))))
+    (shell-command cmd)))
+
+;;; ============================================================
+;;; vtermrs-session-server Communication (Placeholder)
+;;; ============================================================
+
+(defun vtermrs--session-server-running-p ()
+  "Check if vtermrs-session-server is running.
+Checks if Unix socket exists and is accessible."
+  (let ((socket-path (vtermrs--socket-path)))
+    (and (file-exists-p socket-path)
+         (file-readable-p socket-path))))
+
+(defun vtermrs--session-server-list-sessions ()
+  "List available sessions from vtermrs-session-server.
+This is a placeholder - actual implementation will use Unix socket IPC."
+  ;; TODO: Implement actual server communication
+  vtermrs--sessions-list)
+
+(defun vtermrs--session-server-kill-session (session-id)
+  "Kill session SESSION-ID on vtermrs-session-server.
+This is a placeholder - actual implementation will use Unix socket IPC."
+  ;; TODO: Implement actual server communication
+  (message "vtermrs: Session server communication not yet implemented (kill session %s)" session-id))
+
+(defun vtermrs--attach-to-session (session-id)
+  "Attach to existing session SESSION-ID.
+This is a placeholder - actual implementation will use Unix socket IPC."
+  ;; TODO: Implement actual server communication
+  (message "vtermrs: Session server communication not yet implemented (attach to %s)" session-id))
+
+(defun vtermrs--detach-session (session-id)
+  "Detach from session SESSION-ID without killing it.
+This is a placeholder - actual implementation will use Unix socket IPC."
+  ;; TODO: Implement actual server communication
+  (message "vtermrs: Detaching from session %s (session server mode not yet implemented)" session-id))
+
+(defun vtermrs--socket-path ()
+  "Get Unix socket path for vtermrs-session-server."
+  (expand-file-name (format "vtermrs-%s.sock" (user-login-name))
+                    temporary-file-directory))
+
+;;; ============================================================
+;;; Unified Session Management API
+;;; ============================================================
+
+(defun vtermrs-list-all-sessions ()
+  "List all sessions from current backend.
+Returns a list of plists with session information."
+  (let ((backend (vtermrs--get-session-backend)))
+    (pcase backend
+      ('server (vtermrs--session-server-list-sessions))
+      ('tmux (vtermrs--tmux-list-sessions))
+      ('zellij (vtermrs--zellij-list-sessions))
+      (_ nil))))
+
+(defun vtermrs-create-session (&optional session-name)
+  "Create a new session with optional SESSION-NAME.
+Uses the configured session backend."
+  (interactive)
+  (let ((backend (vtermrs--get-session-backend)))
+    (pcase backend
+      ('server
+       (message "vtermrs-session-server session creation not yet implemented"))
+      ('tmux
+       (let ((name (or session-name (vtermrs--tmux-session-name))))
+         (if (vtermrs--tmux-create-session name)
+             (progn
+               (message "Created tmux session: %s" name)
+               name)
+           (error "Failed to create tmux session"))))
+      ('zellij
+       (let ((name (or session-name (vtermrs--zellij-session-name))))
+         (if (vtermrs--zellij-create-session name)
+             (progn
+               (message "Created Zellij session: %s" name)
+               name)
+           (error "Failed to create Zellij session"))))
+      (_ 
+       (error "No session backend available")))))
+
+(defun vtermrs-attach-session (session-id)
+  "Attach to session SESSION-ID.
+Uses the configured session backend."
+  (interactive
+   (list (completing-read "Session: "
+                          (mapcar (lambda (s) (plist-get s :id))
+                                  (vtermrs-list-all-sessions)))))
+  (let ((backend (vtermrs--get-session-backend)))
+    (pcase backend
+      ('server (vtermrs--attach-to-session session-id))
+      ('tmux (vtermrs--tmux-attach-session session-id))
+      ('zellij (vtermrs--zellij-attach-session session-id))
+      (_ (error "No session backend available")))))
+
+(defun vtermrs-kill-session (session-id)
+  "Kill session SESSION-ID.
+Uses the configured session backend."
+  (interactive
+   (list (completing-read "Kill session: "
+                          (mapcar (lambda (s) (plist-get s :id))
+                                  (vtermrs-list-all-sessions)))))
+  (when (yes-or-no-p (format "Kill session %s? " session-id))
+    (let ((backend (vtermrs--get-session-backend)))
+      (pcase backend
+        ('server (vtermrs--session-server-kill-session session-id))
+        ('tmux (vtermrs--tmux-kill-session session-id))
+        ('zellij (vtermrs--zellij-kill-session session-id))
+        (_ (error "No session backend available")))
+      (message "Killed session: %s" session-id))))
+
+;;; ============================================================
+;;; High-level Session Commands
+;;; ============================================================
+
+(defun vtermrs-with-session (&optional session-name)
+  "Start vtermrs with session management.
+If SESSION-NAME is provided, attach to or create that session.
+Otherwise, auto-detect and attach to existing session or create new one."
+  (interactive)
+  (let ((backend (vtermrs--get-session-backend)))
+    (if (eq backend 'none)
+        (progn
+          (message "No session backend available, starting regular vtermrs")
+          (vtermrs))
+      (let* ((sessions (vtermrs-list-all-sessions))
+             (session-id (or session-name
+                            (and sessions
+                                 (eq vtermrs-auto-reattach 'last)
+                                 (plist-get (car sessions) :id))
+                            (and sessions
+                                 (eq vtermrs-auto-reattach 'ask)
+                                 (completing-read "Session (empty for new): "
+                                                 (mapcar (lambda (s) (plist-get s :id))
+                                                        sessions)
+                                                 nil nil nil nil ""))
+                            (vtermrs-create-session))))
+        (vtermrs)
+        (vtermrs-attach-session session-id)))))
+
+(defun vtermrs-tmux ()
+  "Start vtermrs with tmux session management."
+  (interactive)
+  (let ((vtermrs-session-backend 'tmux)
+        (vtermrs-enable-session-management t))
+    (vtermrs-with-session)))
+
+(defun vtermrs-zellij ()
+  "Start vtermrs with Zellij session management."
+  (interactive)
+  (let ((vtermrs-session-backend 'zellij)
+        (vtermrs-enable-session-management t))
+    (vtermrs-with-session)))
+
+(defun vtermrs-session-server ()
+  "Start vtermrs with vtermrs-session-server session management."
+  (interactive)
+  (let ((vtermrs-session-backend 'server)
+        (vtermrs-enable-session-management t))
+    (vtermrs-with-session)))
+
+;;; ============================================================
+;;; Session List UI
+;;; ============================================================
+
+(defun vtermrs-list-sessions ()
+  "Show available sessions in a buffer."
+  (interactive)
+  (if (not vtermrs-enable-session-management)
+      (user-error "Session management not enabled. Set `vtermrs-enable-session-management' to t")
+    
+    (let ((sessions (vtermrs--session-server-list-sessions)))
+      (if (null sessions)
+          (message "No sessions available")
+        
+        (with-current-buffer (get-buffer-create "*vtermrs-sessions*")
+          (vtermrs-session-list-mode)
+          (setq tabulated-list-entries
+                (mapcar #'vtermrs--session-to-entry sessions))
+          (tabulated-list-print t)
+          (switch-to-buffer (current-buffer)))))))
+
+(defun vtermrs--session-to-entry (session)
+  "Convert SESSION plist to tabulated-list entry."
+  (list (plist-get session :id)
+        (vector
+         (plist-get session :id)
+         (or (plist-get session :shell) "")
+         (or (plist-get session :cwd) "")
+         (or (plist-get session :title) "")
+         (if (plist-get session :alive) "alive" "dead")
+         (number-to-string (or (plist-get session :attached-clients) 0)))))
+
+(defun vtermrs-session-attach ()
+  "Attach to session at point."
+  (interactive)
+  (let ((session-id (tabulated-list-get-id)))
+    (when session-id
+      (vtermrs--attach-to-session session-id))))
+
+(defun vtermrs-session-kill ()
+  "Kill session at point."
+  (interactive)
+  (let ((session-id (tabulated-list-get-id)))
+    (when (and session-id
+               (yes-or-no-p (format "Kill session %s? " session-id)))
+      (vtermrs--server-kill-session session-id)
+      (vtermrs-list-sessions))))
+
+(define-derived-mode vtermrs-session-list-mode tabulated-list-mode "VTermRS Sessions"
+  "Major mode for listing vtermrs sessions."
+  (setq tabulated-list-format
+        [("ID" 10 t)
+         ("Shell" 15 t)
+         ("Directory" 30 t)
+         ("Title" 30 t)
+         ("Status" 10 t)
+         ("Clients" 8 t)])
+  (setq tabulated-list-padding 2)
+  (setq tabulated-list-sort-key (cons "ID" nil))
+  (tabulated-list-init-header)
+  
+  ;; Keybindings
+  (define-key vtermrs-session-list-mode-map (kbd "RET") #'vtermrs-session-attach)
+  (define-key vtermrs-session-list-mode-map (kbd "d") #'vtermrs-session-kill)
+  (define-key vtermrs-session-list-mode-map (kbd "n") #'vtermrs)
+  (define-key vtermrs-session-list-mode-map (kbd "g") #'vtermrs-list-sessions))
 
 ;;; ============================================================
 ;;; Terminal Creation
@@ -762,10 +1316,20 @@ These keys will not be sent to the terminal."
   (vtermrs--cancel-render-timer)
   (vtermrs--teardown-virtual-scrollback)
   (vtermrs--cleanup-temp-images)
-  (when (and vtermrs--pipe-process (process-live-p vtermrs--pipe-process))
-    (delete-process vtermrs--pipe-process))
-  (when (and vtermrs--process (process-live-p vtermrs--process))
-    (delete-process vtermrs--process)))
+  
+  (cond
+   ;; Session management mode: detach instead of kill
+   ((and vtermrs-enable-session-management vtermrs--session-id)
+    (vtermrs--detach-session vtermrs--session-id)
+    (when (and vtermrs--pipe-process (process-live-p vtermrs--pipe-process))
+      (delete-process vtermrs--pipe-process)))
+   
+   ;; Direct mode: kill processes
+   (t
+    (when (and vtermrs--pipe-process (process-live-p vtermrs--pipe-process))
+      (delete-process vtermrs--pipe-process))
+    (when (and vtermrs--process (process-live-p vtermrs--process))
+      (delete-process vtermrs--process)))))
 
 (defun vtermrs--cleanup-temp-images ()
   "Clean up temporary image files stored in vtermrs--kitty-images."
@@ -1032,7 +1596,7 @@ Sends the clipboard content back to the terminal."
 (defun vtermrs--handle-title-changed (title)
   "Handle title change to TITLE."
   (when title
-    (rename-buffer (format "*vtermrs: %s*" title) t)))
+    (vtermrs--update-buffer-name)))
 
 (defun vtermrs--handle-badge-changed (badge)
   "Handle badge change to BADGE."
@@ -1154,6 +1718,7 @@ MARK is one of: prompt-start, prompt-end, command-start, command-finished.")
     ('command-start
      (setq vtermrs--command-start-marker (point-marker)))
     ('command-finished
+     (setq vtermrs--command-start-marker nil)  ; Clear marker when command finishes
      (setq vtermrs--last-command-exit-code exit-code)
      (when (and exit-code (not (zerop exit-code)))
        (message "vtermrs: Command exited with code %d" exit-code))))
@@ -1462,6 +2027,13 @@ If STORE-P is non-nil, store the image data in the hash table."
   (if (vtermrs-mouse-enabled-p)
       (vtermrs--mouse-event-to-terminal event)
     (scroll-up 3)))
+
+;;; ============================================================
+;;; Global Hooks
+;;; ============================================================
+
+;; Register global exit hook for session management
+(add-hook 'kill-emacs-query-functions #'vtermrs--query-kill-emacs)
 
 (provide 'vtermrs)
 ;;; vtermrs.el ends here

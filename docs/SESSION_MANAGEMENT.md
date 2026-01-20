@@ -12,7 +12,7 @@ When Emacs freezes under heavy load, the PTY and all running shell programs are 
 
 ```
 ┌─────────────────────────────────────────┐
-│  vtermrs-server (separate process)      │
+│  vtermrs-session-server (separate process)      │
 │  ┌─────────────────────────────────────┐│
 │  │ Session 1: PTY ←→ Shell             ││
 │  │ Session 2: PTY ←→ Shell             ││
@@ -210,11 +210,11 @@ ERROR {
 
 ```elisp
 (defun vtermrs-server-running-p ()
-  "Check if vtermrs-server is running."
+  "Check if vtermrs-session-server is running."
   (file-exists-p (vtermrs--socket-path)))
 
 (defcustom vtermrs-auto-start-server t
-  "Start vtermrs-server automatically if not running.")
+  "Start vtermrs-session-server automatically if not running.")
 ```
 
 ### Session Selection UI
@@ -303,7 +303,7 @@ nil   - Always create new session")
 
 ### Phase 1: Core Server/Client (MVP)
 
-**Server (`vtermrs-server` binary)**:
+**Server (`vtermrs-session-server` binary)**:
 - [ ] Unix socket listener
 - [ ] Session struct (PTY, backend, scrollback)
 - [ ] CREATE, ATTACH, DETACH, LIST, KILL commands
@@ -358,10 +358,10 @@ nil   - Always create new session")
 
 ## Server Components (Rust)
 
-### New Binary: `vtermrs-server`
+### New Binary: `vtermrs-session-server`
 
 ```rust
-// src/bin/vtermrs-server.rs
+// src/bin/vtermrs-session-server.rs
 
 struct Session {
     id: String,
