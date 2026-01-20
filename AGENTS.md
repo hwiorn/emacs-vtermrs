@@ -142,7 +142,7 @@ cargo build --no-default-features --features "backend-libvtermrs,backend-wezterm
 
 | Feature | Effort | Description |
 |---------|--------|-------------|
-| Emacs 27 support | 2hr | Timer polling fallback for `open_channel` |
+| Emacs 28+ async channel | 2hr | Use `open_channel` for instant event notification (currently uses timer polling) |
 
 ### Low Priority
 
