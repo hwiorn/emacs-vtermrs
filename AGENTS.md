@@ -165,6 +165,7 @@ cargo build --no-default-features --features "backend-libvtermrs,backend-wezterm
 - ✅ Linux aarch64 (musl)
 - ✅ macOS x86_64
 - ✅ macOS aarch64 (Apple Silicon)
+- 🚧 Windows x86_64 (MSVC/GNU) - Build infrastructure ready, runtime support incomplete
 
 ## Remaining Features
 
@@ -172,7 +173,7 @@ cargo build --no-default-features --features "backend-libvtermrs,backend-wezterm
 
 | Feature | Effort | Status | Description |
 |---------|--------|--------|-------------|
-| Windows support | 8-16hr | ⏳ | PTY alternatives (ConPTY), Named pipes, PostMessage |
+| Windows runtime support | 8-16hr | 🚧 | PTY alternatives (ConPTY), Named pipes, PostMessage. Build infrastructure complete. |
 | Session naming/grouping | 2-4hr | ⏳ | Advanced session management features |
 | Screen state restoration | 4-6hr | ⏳ | Restore screen/scrollback on session attach |
 

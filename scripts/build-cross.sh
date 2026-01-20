@@ -10,6 +10,8 @@ TARGETS=(
     "aarch64-unknown-linux-musl"
     "x86_64-apple-darwin"
     "aarch64-apple-darwin"
+    "x86_64-pc-windows-gnu"
+    "x86_64-pc-windows-msvc"
 )
 
 FEATURES="backend-libvtermrs,backend-wezterm"
@@ -110,6 +112,32 @@ install_cross_tools() {
                 fi
             fi
             ;;
+        *-pc-windows-gnu)
+            if ! command -v x86_64-w64-mingw32-gcc &> /dev/null; then
+                echo "==> Installing MinGW-w64 cross-compilation tools"
+                if [[ "$OSTYPE" == "linux-gnu"* ]]; then
+                    if command -v apt-get &> /dev/null; then
+                        sudo apt-get update
+                        sudo apt-get install -y mingw-w64
+                    elif command -v dnf &> /dev/null; then
+                        sudo dnf install -y mingw64-gcc mingw64-gcc-c++
+                    fi
+                elif [[ "$OSTYPE" == "darwin"* ]]; then
+                    if command -v brew &> /dev/null; then
+                        brew install mingw-w64
+                    fi
+                fi
+            fi
+            ;;
+        *-pc-windows-msvc)
+            echo "==> Windows MSVC target requires Windows host or cross/xwin setup"
+            echo "    Attempting build with cargo-xwin if available..."
+            if ! command -v cargo-xwin &> /dev/null; then
+                echo "    cargo-xwin not found. Install with: cargo install cargo-xwin"
+                echo "    Skipping MSVC build."
+                return 1
+            fi
+            ;;
     esac
 }
 
@@ -143,7 +171,17 @@ build_target() {
         return 0
     fi
     
-    cargo "${cargo_args[@]}"
+    if [[ "$target" == *"-pc-windows-msvc" ]]; then
+        if command -v cargo-xwin &> /dev/null; then
+            echo "==> Building with cargo-xwin for MSVC target"
+            cargo xwin "${cargo_args[@]}"
+        else
+            echo "WARNING: cargo-xwin not available, skipping MSVC build"
+            return 0
+        fi
+    else
+        cargo "${cargo_args[@]}"
+    fi
     
     local binary_dir="target/$target/$mode"
     local output_dir="dist/$target"
@@ -159,9 +197,19 @@ build_target() {
         echo "==> Copied: $output_dir/libemacs_vtermrs.dylib"
     fi
     
+    if [[ -f "$binary_dir/emacs_vtermrs.dll" ]]; then
+        cp "$binary_dir/emacs_vtermrs.dll" "$output_dir/"
+        echo "==> Copied: $output_dir/emacs_vtermrs.dll"
+    fi
+    
     if [[ -f "$binary_dir/vtermrs-session-server" ]]; then
         cp "$binary_dir/vtermrs-session-server" "$output_dir/"
         echo "==> Copied: $output_dir/vtermrs-session-server"
+    fi
+    
+    if [[ -f "$binary_dir/vtermrs-session-server.exe" ]]; then
+        cp "$binary_dir/vtermrs-session-server.exe" "$output_dir/"
+        echo "==> Copied: $output_dir/vtermrs-session-server.exe"
     fi
     
     echo "==> Build complete: $target"
