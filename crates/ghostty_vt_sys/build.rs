@@ -48,14 +48,20 @@ to install Zig 0.14.1 into .context/zig/zig"
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     let prefix = out_dir.join("zig-out");
 
-    let status = Command::new(&zig)
-        .current_dir(manifest_dir.join("zig"))
+    let target = std::env::var("TARGET").unwrap();
+    let mut cmd = Command::new(&zig);
+    cmd.current_dir(manifest_dir.join("zig"))
         .arg("build")
         .arg("-Doptimize=ReleaseFast")
         .arg("--prefix")
-        .arg(&prefix)
-        .status()
-        .expect("failed to invoke zig");
+        .arg(&prefix);
+
+    if target.contains("musl") {
+        cmd.arg("-Dtarget")
+            .arg(format!("{}-musl", target.split('-').next().unwrap()));
+    }
+
+    let status = cmd.status().expect("failed to invoke zig");
     if !status.success() {
         panic!("zig build failed");
     }

@@ -1082,8 +1082,36 @@ Returns a list of plists with session information."
     (shell-command cmd)))
 
 ;;; ============================================================
-;;; vtermrs-session-server Communication (Placeholder)
+;;; vtermrs-session-server Communication
 ;;; ============================================================
+
+(defun vtermrs--socket-path ()
+  "Get Unix socket path for vtermrs-session-server."
+  (expand-file-name (format "vtermrs-%s.sock" (user-login-name))
+                    temporary-file-directory))
+
+(defun vtermrs--session-server-send-message (message)
+  "Send MESSAGE to vtermrs-session-server and return response.
+MESSAGE should be an alist that will be converted to JSON."
+  (let ((socket-path (vtermrs--socket-path)))
+    (unless (file-exists-p socket-path)
+      (error "vtermrs-session-server not running (socket not found: %s)" socket-path))
+    
+    (with-temp-buffer
+      (let ((proc (make-network-process
+                   :name "vtermrs-session-client"
+                   :buffer (current-buffer)
+                   :family 'local
+                   :service socket-path
+                   :coding 'utf-8-unix)))
+        (unwind-protect
+            (progn
+              (process-send-string proc (concat (json-encode message) "\n"))
+              (accept-process-output proc 5)
+              (goto-char (point-min))
+              (when (> (buffer-size) 0)
+                (json-read)))
+          (delete-process proc))))))
 
 (defun vtermrs--session-server-running-p ()
   "Check if vtermrs-session-server is running.
@@ -1093,33 +1121,78 @@ Checks if Unix socket exists and is accessible."
          (file-readable-p socket-path))))
 
 (defun vtermrs--session-server-list-sessions ()
-  "List available sessions from vtermrs-session-server.
-This is a placeholder - actual implementation will use Unix socket IPC."
-  ;; TODO: Implement actual server communication
-  vtermrs--sessions-list)
+  "List available sessions from vtermrs-session-server."
+  (condition-case err
+      (let* ((response (vtermrs--session-server-send-message '((type . "List"))))
+             (sessions (cdr (assoc 'sessions response))))
+        (mapcar (lambda (session)
+                  (list :id (cdr (assoc 'id session))
+                        :shell (cdr (assoc 'shell session))
+                        :cwd (cdr (assoc 'cwd session))
+                        :title (cdr (assoc 'title session))
+                        :alive (eq (cdr (assoc 'alive session)) t)))
+                sessions))
+    (error
+     (message "vtermrs: Failed to list sessions: %s" (error-message-string err))
+     nil)))
 
 (defun vtermrs--session-server-kill-session (session-id)
-  "Kill session SESSION-ID on vtermrs-session-server.
-This is a placeholder - actual implementation will use Unix socket IPC."
-  ;; TODO: Implement actual server communication
-  (message "vtermrs: Session server communication not yet implemented (kill session %s)" session-id))
+  "Kill session SESSION-ID on vtermrs-session-server."
+  (condition-case err
+      (let ((response (vtermrs--session-server-send-message
+                       `((type . "Kill")
+                         (session_id . ,session-id)))))
+        (if (equal (cdr (assoc 'type response)) "Ok")
+            t
+          (error "Server returned error: %s" (cdr (assoc 'message response)))))
+    (error
+     (message "vtermrs: Failed to kill session: %s" (error-message-string err))
+     nil)))
+
+(defun vtermrs--session-server-create-session (shell args cwd env rows cols)
+  "Create a new session on vtermrs-session-server."
+  (condition-case err
+      (let ((response (vtermrs--session-server-send-message
+                       `((type . "Create")
+                         (shell . ,shell)
+                         (args . ,(vconcat args))
+                         (cwd . ,cwd)
+                         (env . ,env)
+                         (rows . ,rows)
+                         (cols . ,cols)))))
+        (if (equal (cdr (assoc 'type response)) "Created")
+            (cdr (assoc 'session_id response))
+          (error "Server returned error: %s" (cdr (assoc 'message response)))))
+    (error
+     (message "vtermrs: Failed to create session: %s" (error-message-string err))
+     nil)))
 
 (defun vtermrs--attach-to-session (session-id)
-  "Attach to existing session SESSION-ID.
-This is a placeholder - actual implementation will use Unix socket IPC."
-  ;; TODO: Implement actual server communication
-  (message "vtermrs: Session server communication not yet implemented (attach to %s)" session-id))
+  "Attach to existing session SESSION-ID."
+  (condition-case err
+      (let ((response (vtermrs--session-server-send-message
+                       `((type . "Attach")
+                         (session_id . ,session-id)
+                         (force . :json-false)))))
+        (if (equal (cdr (assoc 'type response)) "Attached")
+            response
+          (error "Server returned error: %s" (cdr (assoc 'message response)))))
+    (error
+     (message "vtermrs: Failed to attach to session: %s" (error-message-string err))
+     nil)))
 
 (defun vtermrs--detach-session (session-id)
-  "Detach from session SESSION-ID without killing it.
-This is a placeholder - actual implementation will use Unix socket IPC."
-  ;; TODO: Implement actual server communication
-  (message "vtermrs: Detaching from session %s (session server mode not yet implemented)" session-id))
-
-(defun vtermrs--socket-path ()
-  "Get Unix socket path for vtermrs-session-server."
-  (expand-file-name (format "vtermrs-%s.sock" (user-login-name))
-                    temporary-file-directory))
+  "Detach from session SESSION-ID without killing it."
+  (condition-case err
+      (let ((response (vtermrs--session-server-send-message
+                       `((type . "Detach")
+                         (session_id . ,session-id)))))
+        (if (equal (cdr (assoc 'type response)) "Ok")
+            t
+          (error "Server returned error: %s" (cdr (assoc 'message response)))))
+    (error
+     (message "vtermrs: Failed to detach from session: %s" (error-message-string err))
+     nil)))
 
 ;;; ============================================================
 ;;; Unified Session Management API

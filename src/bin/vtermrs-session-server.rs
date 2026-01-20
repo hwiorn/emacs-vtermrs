@@ -5,9 +5,10 @@
 //! multiple Emacs instances.
 
 use anyhow::{Context, Result};
+use portable_pty::{CommandBuilder, PtySize, PtySystem};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -97,12 +98,45 @@ struct Session {
     created: chrono::DateTime<chrono::Utc>,
     last_attached: Option<chrono::DateTime<chrono::Utc>>,
     attached_clients: Vec<String>,
-    // TODO: Add PTY and backend here
+    pty_pair: Arc<Mutex<portable_pty::PtyPair>>,
+    child: Arc<Mutex<Option<Box<dyn portable_pty::Child + Send + Sync>>>>,
+    rows: u16,
+    cols: u16,
 }
 
 impl Session {
-    fn new(id: String, shell: String, cwd: String) -> Self {
-        Self {
+    fn new(
+        id: String,
+        shell: String,
+        args: Vec<String>,
+        cwd: String,
+        env: HashMap<String, String>,
+        rows: u16,
+        cols: u16,
+    ) -> Result<Self> {
+        let pty_system = portable_pty::native_pty_system();
+        let pty_pair = pty_system
+            .openpty(PtySize {
+                rows: rows,
+                cols: cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .context("Failed to create PTY")?;
+
+        let mut cmd = CommandBuilder::new(&shell);
+        cmd.args(args);
+        cmd.cwd(&cwd);
+        for (key, value) in env {
+            cmd.env(key, value);
+        }
+
+        let child = pty_pair
+            .slave
+            .spawn_command(cmd)
+            .context("Failed to spawn shell")?;
+
+        Ok(Self {
             id,
             shell,
             cwd,
@@ -110,6 +144,61 @@ impl Session {
             created: chrono::Utc::now(),
             last_attached: None,
             attached_clients: Vec::new(),
+            pty_pair: Arc::new(Mutex::new(pty_pair)),
+            child: Arc::new(Mutex::new(Some(child))),
+            rows,
+            cols,
+        })
+    }
+
+    fn is_alive(&self) -> bool {
+        if let Ok(mut child_lock) = self.child.lock() {
+            if let Some(child) = child_lock.as_mut() {
+                match child.try_wait() {
+                    Ok(Some(_)) => false,
+                    Ok(None) => true,
+                    Err(_) => false,
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    }
+
+    fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
+        self.rows = rows;
+        self.cols = cols;
+        if let Ok(pty_pair) = self.pty_pair.lock() {
+            pty_pair
+                .master
+                .resize(PtySize {
+                    rows,
+                    cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .context("Failed to resize PTY")?;
+        }
+        Ok(())
+    }
+
+    fn write_input(&self, data: &[u8]) -> Result<()> {
+        use std::io::Write;
+        if let Ok(mut pty_pair) = self.pty_pair.lock() {
+            let mut writer = pty_pair.master.take_writer()?;
+            writer.write_all(data).context("Failed to write to PTY")?;
+        }
+        Ok(())
+    }
+
+    fn read_output(&self, buf: &mut [u8]) -> Result<usize> {
+        if let Ok(mut pty_pair) = self.pty_pair.lock() {
+            let mut reader = pty_pair.master.try_clone_reader()?;
+            reader.read(buf).context("Failed to read from PTY")
+        } else {
+            Ok(0)
         }
     }
 
@@ -122,7 +211,7 @@ impl Session {
             created: self.created.to_rfc3339(),
             last_attached: self.last_attached.map(|t| t.to_rfc3339()),
             attached_clients: self.attached_clients.len(),
-            alive: true, // TODO: Check actual process state
+            alive: self.is_alive(),
         }
     }
 }
@@ -183,9 +272,16 @@ impl Server {
 
     fn handle_message(&self, msg: ClientMessage, client_id: &str) -> Result<ServerMessage> {
         match msg {
-            ClientMessage::Create { shell, cwd, .. } => {
+            ClientMessage::Create {
+                shell,
+                args,
+                cwd,
+                env,
+                rows,
+                cols,
+            } => {
                 let session_id = format!("session-{}", uuid::Uuid::new_v4());
-                let session = Session::new(session_id.clone(), shell, cwd);
+                let session = Session::new(session_id.clone(), shell, args, cwd, env, rows, cols)?;
 
                 let mut sessions = self.sessions.lock().unwrap();
                 sessions.insert(session_id.clone(), session);
@@ -209,8 +305,8 @@ impl Server {
                     eprintln!("[vtermrs-server] Attached to session: {}", session_id);
                     Ok(ServerMessage::Attached {
                         session_id,
-                        rows: 24, // TODO: Get from actual PTY
-                        cols: 80,
+                        rows: session.rows,
+                        cols: session.cols,
                     })
                 } else {
                     Ok(ServerMessage::Error {
@@ -254,25 +350,36 @@ impl Server {
                 }
             }
             ClientMessage::Input { session_id, data } => {
-                // TODO: Forward input to PTY
-                eprintln!(
-                    "[vtermrs-server] Input for session {}: {} bytes",
-                    session_id,
-                    data.len()
-                );
-                Ok(ServerMessage::Ok)
+                let sessions = self.sessions.lock().unwrap();
+                if let Some(session) = sessions.get(&session_id) {
+                    session.write_input(&data)?;
+                    Ok(ServerMessage::Ok)
+                } else {
+                    Ok(ServerMessage::Error {
+                        code: "SESSION_NOT_FOUND".to_string(),
+                        message: format!("Session {} does not exist", session_id),
+                    })
+                }
             }
             ClientMessage::Resize {
                 session_id,
                 rows,
                 cols,
             } => {
-                // TODO: Resize PTY
-                eprintln!(
-                    "[vtermrs-server] Resize session {}: {}x{}",
-                    session_id, rows, cols
-                );
-                Ok(ServerMessage::Ok)
+                let mut sessions = self.sessions.lock().unwrap();
+                if let Some(session) = sessions.get_mut(&session_id) {
+                    session.resize(rows, cols)?;
+                    eprintln!(
+                        "[vtermrs-server] Resized session {}: {}x{}",
+                        session_id, rows, cols
+                    );
+                    Ok(ServerMessage::Ok)
+                } else {
+                    Ok(ServerMessage::Error {
+                        code: "SESSION_NOT_FOUND".to_string(),
+                        message: format!("Session {} does not exist", session_id),
+                    })
+                }
             }
         }
     }

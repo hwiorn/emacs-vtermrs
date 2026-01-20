@@ -10,3 +10,10 @@ b-fast = ["build", "-Z", "codegen-backend=cranelift"]
 r-fast = ["run", "-Z", "codegen-backend=cranelift"]
 # Usage: cargo +nightly c-fast
 c-fast = ["check", "-Z", "codegen-backend=cranelift"]
+
+# Target configurations for musl (static linking, no glibc dependency)
+[target.x86_64-unknown-linux-musl]
+linker = "x86_64-linux-musl-gcc"
+
+[target.aarch64-unknown-linux-musl]
+linker = "aarch64-linux-musl-gcc"

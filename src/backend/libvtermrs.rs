@@ -9,8 +9,9 @@ use anyhow::Result;
 use libvterm_rs::{
     vterm_input_write, vterm_obtain_screen, vterm_obtain_state, vterm_screen_enable_altscreen,
     vterm_screen_flush_damage, vterm_screen_get_cell, vterm_screen_is_eol, vterm_screen_reset,
-    vterm_screen_set_callbacks, vterm_set_size, vterm_set_utf8, VTerm, VTermColor, VTermPos,
-    VTermRect, VTermScreen, VTermScreenCallbacks, VTermScreenCell, VTermState,
+    vterm_screen_set_callbacks, vterm_set_size, vterm_set_utf8, vterm_state_set_default_colors,
+    VTerm, VTermColor, VTermPos, VTermRect, VTermScreen, VTermScreenCallbacks, VTermScreenCell,
+    VTermState,
 };
 
 use crate::event::{EventSender, TermEvent};
@@ -72,9 +73,12 @@ impl LibvtermrsBackend {
         self.ctx().state.write().is_invalidated = false;
     }
 
-    pub fn set_default_colors(&mut self, _fg: (u8, u8, u8), _bg: (u8, u8, u8)) {
-        // TODO: Implement default color setting for libvtermrs
-        // libvterm-rs doesn't have a direct API for this yet
+    pub fn set_default_colors(&mut self, fg: (u8, u8, u8), bg: (u8, u8, u8)) {
+        unsafe {
+            let fg_color = VTermColor::rgb(fg.0, fg.1, fg.2);
+            let bg_color = VTermColor::rgb(bg.0, bg.1, bg.2);
+            vterm_state_set_default_colors(self.state, &fg_color, &bg_color);
+        }
     }
 
     fn convert_color(c: &VTermColor) -> Color {
