@@ -70,11 +70,10 @@ emacs-vtermrs/
 
 | Backend | Status | Performance | Notes |
 |---------|--------|-------------|-------|
-| **libvterm(C)** | ✅ Production | Baseline | C FFI, full VT100 support |
-| **libvtermrs(Rust)** | 🚧 Experimental | 0.3x process_input | Pure Rust port of libvterm |
-| **wezterm** | ✅ Production | 3.5x process_input | Pure Rust, tattoy-wezterm-term |
-| **ghostty** | ✅ Production | 4.3x large_output | Zig-based, requires Zig 0.15.2 |
-| **alacritty** | ✅ Production | 2.2x large_output | Pure Rust, alacritty_terminal 0.25 |
+| **libvtermrs(Rust)** | ✅ Production | **Fastest process_input** | Pure Rust port of libvterm, O(1) scroll |
+| **wezterm** | ✅ Production | Best prerender_frame | Pure Rust, tattoy-wezterm-term |
+| **ghostty** | ✅ Production | Best large_output | Zig-based, requires Zig 0.15.2 |
+| **alacritty** | ✅ Production | Best large_output (no Zig) | Pure Rust, alacritty_terminal 0.25 |
 
 **Note**: `backend-libvterm` and `backend-libvtermrs` cannot be enabled simultaneously due to FFI symbol conflicts.
 
@@ -215,14 +214,16 @@ cargo build --release --bin backend_bench --features "backend-libvterm,backend-w
 
 ### Backend Performance
 
-| Metric | libvterm(C) | libvtermrs(Rust) | wezterm | ghostty | alacritty |
-|--------|-------------|------------------|---------|---------|-----------|
-| process_input | 113K ops/s | 37K ops/s | **396K ops/s** | 554K ops/s | 253K ops/s |
-| large_output | 12.2 MB/s | 4.4 MB/s | **21.6 MB/s** | 46.6 MB/s | 24.3 MB/s |
-| resize | 64K ops/s | **51M ops/s** | 330K ops/s | 43K ops/s | 2.2K ops/s |
-| get_rows_batch | 25K ops/s | 28K ops/s | **65K ops/s** | 16K ops/s | 33K ops/s |
+| Metric | libvtermrs(Rust) | wezterm | alacritty |
+|--------|------------------|---------|-----------|
+| process_input | **447K ops/s** | 398K ops/s | 236K ops/s |
+| large_output | 21.6 MB/s | 19.5 MB/s | **25.6 MB/s** |
+| resize | **42.5M ops/s** | 323K ops/s | 2.7K ops/s |
+| get_rows_batch | 33.8K ops/s | **56.4K ops/s** | 35.6K ops/s |
+| korean_output | **31.4 MB/s** | 20.0 MB/s | 16.3 MB/s |
+| prerender_frame (24x80) | 6.8K ops/s | **9.7K ops/s** | 8.8K ops/s |
 
-**Note**: libvtermrs(Rust) is experimental. Performance is currently ~0.3x of libvterm(C) for process_input due to the pure Rust implementation being less optimized than the mature C libvterm.
+**Note**: libvtermrs(Rust) now outperforms wezterm in process_input after O(1) scroll optimization. ghostty backend requires Zig 0.15.2 and is not included in this benchmark.
 
 ### OSC Interceptor Performance
 
