@@ -8,6 +8,10 @@
 
 (require 'vtermrs)
 
+;; Set backend from environment variable if specified
+(when-let ((backend-env (getenv "VTERMRS_BACKEND")))
+  (setq vtermrs-backend (intern backend-env)))
+
 ;; Aliases for test compatibility (tests use vterm--* names)
 (defalias 'vterm--new 'vtermrs--new)
 (defalias 'vterm--write-input 'vtermrs--write-input)

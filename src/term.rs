@@ -196,6 +196,24 @@ impl BackendExt for WeztermBackend {
     }
 }
 
+#[cfg(feature = "backend-libvtermrs")]
+use crate::backend::libvtermrs::LibvtermrsBackend;
+
+#[cfg(feature = "backend-libvtermrs")]
+impl BackendExt for LibvtermrsBackend {
+    fn set_event_sender(&mut self, tx: crate::event::EventSender) {
+        LibvtermrsBackend::set_event_sender(self, tx);
+    }
+
+    fn is_invalidated(&self) -> bool {
+        LibvtermrsBackend::is_invalidated(self)
+    }
+
+    fn clear_invalidated(&mut self) {
+        LibvtermrsBackend::clear_invalidated(self);
+    }
+}
+
 fn normalize_input_to_nfc(data: &[u8]) -> Vec<u8> {
     let Ok(text) = std::str::from_utf8(data) else {
         return data.to_vec();

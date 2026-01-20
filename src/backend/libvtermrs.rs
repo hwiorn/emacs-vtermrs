@@ -60,6 +60,23 @@ impl LibvtermrsBackend {
         unsafe { &*self.ctx }
     }
 
+    pub fn set_event_sender(&mut self, tx: EventSender) {
+        *self.ctx().event_tx.write() = Some(tx);
+    }
+
+    pub fn is_invalidated(&self) -> bool {
+        self.ctx().state.read().is_invalidated
+    }
+
+    pub fn clear_invalidated(&mut self) {
+        self.ctx().state.write().is_invalidated = false;
+    }
+
+    pub fn set_default_colors(&mut self, _fg: (u8, u8, u8), _bg: (u8, u8, u8)) {
+        // TODO: Implement default color setting for libvtermrs
+        // libvterm-rs doesn't have a direct API for this yet
+    }
+
     fn convert_color(c: &VTermColor) -> Color {
         if c.is_default_fg() || c.is_default_bg() {
             return Color::Default;
@@ -470,6 +487,16 @@ impl Drop for LibvtermrsBackend {
             }
         }
     }
+}
+
+#[cfg(not(feature = "backend-libvtermrs"))]
+impl LibvtermrsBackend {
+    pub fn set_event_sender(&mut self, _tx: EventSender) {}
+    pub fn is_invalidated(&self) -> bool {
+        false
+    }
+    pub fn clear_invalidated(&mut self) {}
+    pub fn set_default_colors(&mut self, _fg: (u8, u8, u8), _bg: (u8, u8, u8)) {}
 }
 
 #[cfg(not(feature = "backend-libvtermrs"))]

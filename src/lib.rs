@@ -30,6 +30,9 @@ use crate::backend::ghostty::GhosttyBackend;
 #[cfg(feature = "backend-wezterm")]
 use crate::backend::wezterm::WeztermBackend;
 
+#[cfg(feature = "backend-libvtermrs")]
+use crate::backend::libvtermrs::LibvtermrsBackend;
+
 emacs::plugin_is_GPL_compatible!();
 
 type LibvtermTermHandle = Arc<RwLock<Term<LibvtermBackend>>>;
@@ -40,12 +43,17 @@ type GhosttyTermHandle = Arc<RwLock<Term<GhosttyBackend>>>;
 #[cfg(feature = "backend-wezterm")]
 type WeztermTermHandle = Arc<RwLock<Term<WeztermBackend>>>;
 
+#[cfg(feature = "backend-libvtermrs")]
+type LibvtermrsTermHandle = Arc<RwLock<Term<LibvtermrsBackend>>>;
+
 enum TermHandleEnum {
     Libvterm(LibvtermTermHandle),
     #[cfg(feature = "backend-ghostty")]
     Ghostty(GhosttyTermHandle),
     #[cfg(feature = "backend-wezterm")]
     Wezterm(WeztermTermHandle),
+    #[cfg(feature = "backend-libvtermrs")]
+    Libvtermrs(LibvtermrsTermHandle),
 }
 
 unsafe extern "C" fn term_finalizer(ptr: *mut c_void) {
@@ -120,6 +128,12 @@ fn init(env: &Env) -> Result<()> {
                         let mut backend = term.backend.write();
                         process_key_generic(&mut *backend, &key_str, modifiers);
                     }
+                    #[cfg(feature = "backend-libvtermrs")]
+                    TermHandleEnum::Libvtermrs(handle) => {
+                        let term = handle.read();
+                        let mut backend = term.backend.write();
+                        process_key_generic(&mut *backend, &key_str, modifiers);
+                    }
                 }
             }
         }
@@ -165,6 +179,17 @@ fn init(env: &Env) -> Result<()> {
                     output.extend_from_slice(&buf[..n]);
                 }
             }
+            #[cfg(feature = "backend-libvtermrs")]
+            TermHandleEnum::Libvtermrs(handle) => {
+                let term = handle.read();
+                loop {
+                    let n = term.read_output(&mut buf);
+                    if n == 0 {
+                        break;
+                    }
+                    output.extend_from_slice(&buf[..n]);
+                }
+            }
         }
 
         if !output.is_empty() {
@@ -190,6 +215,12 @@ fn init(env: &Env) -> Result<()> {
             }
             #[cfg(feature = "backend-wezterm")]
             TermHandleEnum::Wezterm(handle) => {
+                let term = handle.read();
+                let backend = term.backend.read();
+                backend.is_invalidated()
+            }
+            #[cfg(feature = "backend-libvtermrs")]
+            TermHandleEnum::Libvtermrs(handle) => {
                 let term = handle.read();
                 let backend = term.backend.read();
                 backend.is_invalidated()
@@ -271,6 +302,19 @@ fn new<'a>(
             let backend = LibvtermBackend::new(rows, cols)?;
             let term = Term::new(backend, rows, cols)?;
             TermHandleEnum::Libvterm(Arc::new(RwLock::new(term)))
+        }
+        #[cfg(feature = "backend-libvtermrs")]
+        "libvtermrs" => {
+            let mut backend = LibvtermrsBackend::new(rows, cols)?;
+            backend.set_default_colors(fg_color, bg_color);
+            let term = Term::new(backend, rows, cols)?;
+            TermHandleEnum::Libvtermrs(Arc::new(RwLock::new(term)))
+        }
+        #[cfg(not(feature = "backend-libvtermrs"))]
+        "libvtermrs" => {
+            return Err(anyhow::anyhow!(
+                "vtermrs: libvtermrs backend not compiled (enable feature backend-libvtermrs)"
+            ))
         }
         _ => {
             let backend = LibvtermBackend::new(rows, cols)?;
@@ -394,6 +438,12 @@ macro_rules! with_term {
                 let mut $backend = $term.backend.write();
                 $body
             }
+                    #[cfg(feature = "backend-libvtermrs")]
+            TermHandleEnum::Libvtermrs(handle) => {
+                let $term = handle.read();
+                let mut $backend = $term.backend.write();
+                $body
+            }
         }
     }};
 }
@@ -416,6 +466,12 @@ macro_rules! with_term_read {
             }
             #[cfg(feature = "backend-wezterm")]
             TermHandleEnum::Wezterm(handle) => {
+                let $term = handle.read();
+                let $backend = $term.backend.read();
+                $body
+            }
+                    #[cfg(feature = "backend-libvtermrs")]
+            TermHandleEnum::Libvtermrs(handle) => {
                 let $term = handle.read();
                 let $backend = $term.backend.read();
                 $body
@@ -488,6 +544,12 @@ fn send_string<'a>(env: &'a Env, term_handle: Value<'a>, input: String) -> Resul
             let mut backend = term.backend.write();
             backend.keyboard_string(&input);
         }
+        #[cfg(feature = "backend-libvtermrs")]
+        TermHandleEnum::Libvtermrs(handle) => {
+            let term = handle.read();
+            let mut backend = term.backend.write();
+            backend.keyboard_string(&input);
+        }
     }
 
     let mut buf = [0u8; 4096];
@@ -526,6 +588,17 @@ fn send_string<'a>(env: &'a Env, term_handle: Value<'a>, input: String) -> Resul
                 output.extend_from_slice(&buf[..n]);
             }
         }
+        #[cfg(feature = "backend-libvtermrs")]
+        TermHandleEnum::Libvtermrs(handle) => {
+            let term = handle.read();
+            loop {
+                let n = term.read_output(&mut buf);
+                if n == 0 {
+                    break;
+                }
+                output.extend_from_slice(&buf[..n]);
+            }
+        }
     }
 
     if output.is_empty() {
@@ -555,6 +628,11 @@ fn write_input<'a>(env: &'a Env, term_handle: Value<'a>, input: String) -> Resul
         }
         #[cfg(feature = "backend-wezterm")]
         TermHandleEnum::Wezterm(handle) => {
+            let term = handle.read();
+            term.write_input(input.as_bytes())?;
+        }
+        #[cfg(feature = "backend-libvtermrs")]
+        TermHandleEnum::Libvtermrs(handle) => {
             let term = handle.read();
             term.write_input(input.as_bytes())?;
         }
@@ -656,6 +734,12 @@ fn get_scrollback_slice<'a>(
             let guard = term.scrollback.read();
             guard.get_oldest_range(start_usize, count_usize)
         }
+        #[cfg(feature = "backend-libvtermrs")]
+        TermHandleEnum::Libvtermrs(handle) => {
+            let term = handle.read();
+            let guard = term.scrollback.read();
+            guard.get_oldest_range(start_usize, count_usize)
+        }
     };
 
     let mut result_vec: Vec<Value<'a>> = Vec::with_capacity(slice.len());
@@ -732,6 +816,8 @@ fn get_scrollback_len<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<
         TermHandleEnum::Ghostty(handle) => handle.read().scrollback_len(),
         #[cfg(feature = "backend-wezterm")]
         TermHandleEnum::Wezterm(handle) => handle.read().scrollback_len(),
+        #[cfg(feature = "backend-libvtermrs")]
+        TermHandleEnum::Libvtermrs(handle) => handle.read().scrollback_len(),
     };
     (len as i64).into_lisp(env)
 }
@@ -753,6 +839,11 @@ fn redraw<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
         }
         #[cfg(feature = "backend-wezterm")]
         TermHandleEnum::Wezterm(handle) => {
+            let term = handle.read();
+            do_redraw_impl(env, &term, false)
+        }
+        #[cfg(feature = "backend-libvtermrs")]
+        TermHandleEnum::Libvtermrs(handle) => {
             let term = handle.read();
             do_redraw_impl(env, &term, false)
         }
@@ -779,6 +870,11 @@ fn redraw_force<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
             let term = handle.read();
             do_redraw_impl(env, &term, true)
         }
+        #[cfg(feature = "backend-libvtermrs")]
+        TermHandleEnum::Libvtermrs(handle) => {
+            let term = handle.read();
+            do_redraw_impl(env, &term, true)
+        }
     }
 }
 
@@ -795,6 +891,8 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
         TermHandleEnum::Ghostty(handle) => handle.read().drain_events(),
         #[cfg(feature = "backend-wezterm")]
         TermHandleEnum::Wezterm(handle) => handle.read().drain_events(),
+        #[cfg(feature = "backend-libvtermrs")]
+        TermHandleEnum::Libvtermrs(handle) => handle.read().drain_events(),
     };
 
     if events.is_empty() {
@@ -1387,6 +1485,23 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                     backend.clear_damage();
                 }
             }
+            #[cfg(feature = "backend-libvtermrs")]
+            TermHandleEnum::Libvtermrs(handle) => {
+                let term = handle.read();
+                let mut backend = term.backend.write();
+                let damage = backend.get_damage();
+                if damage.is_full_redraw {
+                    let scrollback = term.scrollback.read();
+                    let mut renderer = term.renderer.lock();
+                    renderer.render_and_flush_with_scrollback(
+                        env,
+                        &*backend,
+                        &scrollback,
+                        &damage,
+                    )?;
+                    backend.clear_damage();
+                }
+            }
         }
     }
 
@@ -1416,6 +1531,12 @@ fn set_size<'a>(env: &'a Env, term_handle: Value<'a>, rows: i64, cols: i64) -> R
         }
         #[cfg(feature = "backend-wezterm")]
         TermHandleEnum::Wezterm(handle) => {
+            let mut term = handle.write();
+            term.resize(rows as u16, cols as u16)?;
+            term.renderer.lock().handle_resize(rows);
+        }
+        #[cfg(feature = "backend-libvtermrs")]
+        TermHandleEnum::Libvtermrs(handle) => {
             let mut term = handle.write();
             term.resize(rows as u16, cols as u16)?;
             term.renderer.lock().handle_resize(rows);
@@ -1469,6 +1590,12 @@ fn debug_row_cells<'a>(env: &'a Env, term_handle: Value<'a>, row: i64) -> Result
             let backend = term.backend.read();
             backend.get_screen_rows_batch(row as u16, row as u16 + 1)
         }
+        #[cfg(feature = "backend-libvtermrs")]
+        TermHandleEnum::Libvtermrs(handle) => {
+            let term = handle.read();
+            let backend = term.backend.read();
+            backend.get_screen_rows_batch(row as u16, row as u16 + 1)
+        }
     };
 
     if cells.is_empty() {
@@ -1514,6 +1641,13 @@ fn get_prerendered_frame<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Val
         }
         #[cfg(feature = "backend-wezterm")]
         TermHandleEnum::Wezterm(handle) => {
+            let term = handle.read();
+            let backend = term.backend.read();
+            let renderer = term.renderer.lock();
+            renderer.prerender_frame(&*backend)
+        }
+        #[cfg(feature = "backend-libvtermrs")]
+        TermHandleEnum::Libvtermrs(handle) => {
             let term = handle.read();
             let backend = term.backend.read();
             let renderer = term.renderer.lock();
@@ -1629,6 +1763,11 @@ fn redraw_diff<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
             let term = handle.read();
             do_redraw_diff_impl(env, &term)
         }
+        #[cfg(feature = "backend-libvtermrs")]
+        TermHandleEnum::Libvtermrs(handle) => {
+            let term = handle.read();
+            do_redraw_diff_impl(env, &term)
+        }
     }
 }
 
@@ -1715,6 +1854,11 @@ fn redraw_char_diff<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a
             let term = handle.read();
             do_redraw_char_diff_impl(env, &term)
         }
+        #[cfg(feature = "backend-libvtermrs")]
+        TermHandleEnum::Libvtermrs(handle) => {
+            let term = handle.read();
+            do_redraw_char_diff_impl(env, &term)
+        }
     }
 }
 
@@ -1790,6 +1934,11 @@ fn set_channel<'a>(
         }
         #[cfg(feature = "backend-wezterm")]
         TermHandleEnum::Wezterm(handle) => {
+            let term = handle.read();
+            term.event_channel.set_channel_fd(fd);
+        }
+        #[cfg(feature = "backend-libvtermrs")]
+        TermHandleEnum::Libvtermrs(handle) => {
             let term = handle.read();
             term.event_channel.set_channel_fd(fd);
         }
@@ -1930,6 +2079,11 @@ fn encode_mouse_event<'a>(
             let term = handle.read();
             term.encode_mouse_event(&event)
         }
+        #[cfg(feature = "backend-libvtermrs")]
+        TermHandleEnum::Libvtermrs(handle) => {
+            let term = handle.read();
+            term.encode_mouse_event(&event)
+        }
     };
 
     if encoded.is_empty() {
@@ -1958,6 +2112,11 @@ fn get_mouse_mode<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>>
         }
         #[cfg(feature = "backend-wezterm")]
         TermHandleEnum::Wezterm(handle) => {
+            let term = handle.read();
+            term.mouse_mode()
+        }
+        #[cfg(feature = "backend-libvtermrs")]
+        TermHandleEnum::Libvtermrs(handle) => {
             let term = handle.read();
             term.mouse_mode()
         }
@@ -2015,6 +2174,11 @@ fn set_mouse_mode<'a>(
             let term = handle.read();
             term.set_mouse_mode(mode as u16, enabled);
         }
+        #[cfg(feature = "backend-libvtermrs")]
+        TermHandleEnum::Libvtermrs(handle) => {
+            let term = handle.read();
+            term.set_mouse_mode(mode as u16, enabled);
+        }
     }
 
     env.intern("t")
@@ -2054,6 +2218,12 @@ fn encode_clipboard_response<'a>(
         }
         #[cfg(feature = "backend-wezterm")]
         TermHandleEnum::Wezterm(handle) => {
+            let term = handle.read();
+            let interceptor = term.interceptor.lock();
+            interceptor.encode_clipboard_response(&sel, &data)
+        }
+        #[cfg(feature = "backend-libvtermrs")]
+        TermHandleEnum::Libvtermrs(handle) => {
             let term = handle.read();
             let interceptor = term.interceptor.lock();
             interceptor.encode_clipboard_response(&sel, &data)
