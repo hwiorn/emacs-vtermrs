@@ -24,8 +24,8 @@ pub struct ghostty_vt_cell_data_t {
     pub bg_b: u8,
     /// Style flags
     pub flags: u8,
-    /// Reserved for alignment
-    pub reserved: u8,
+    /// Underline style (0=none, 1=single, 2=double, 3=curly, 4=dotted, 5=dashed)
+    pub underline_style: u8,
 }
 
 pub const PINNED_GHOSTTY_TAG: &str = "main (250877eff)";

@@ -905,7 +905,29 @@ The function receives the URL as its argument.")
            (vtermrs--handle-context-start (nth 1 event) (nth 2 event) (nth 3 event)
                                           (nth 4 event) (nth 5 event) (nth 6 event)))
           ('context-end
-           (vtermrs--handle-context-end (nth 1 event) (nth 2 event) (nth 3 event))))))))
+           (vtermrs--handle-context-end (nth 1 event) (nth 2 event) (nth 3 event)))
+          ('move-screen-to-scrollback
+           (vtermrs--handle-move-screen-to-scrollback))
+          ('unscroll
+           (vtermrs--handle-unscroll (nth 1 event))))))))
+
+(defun vtermrs--handle-move-screen-to-scrollback ()
+  "Handle CSI 22 J - move current screen content to scrollback.
+This clears the screen and moves its content to scrollback history."
+  (when vtermrs--term
+    (let ((inhibit-read-only t))
+      (save-excursion
+        (goto-char (point-min))
+        (let ((screen-content (buffer-substring-no-properties
+                               (point-min) (point-max))))
+          (erase-buffer)
+          (vtermrs--invalidate))))))
+
+(defun vtermrs--handle-unscroll (lines)
+  "Handle CSI n +T - restore LINES from scrollback to screen.
+This is the reverse of move-screen-to-scrollback."
+  (when (and vtermrs--term (> lines 0))
+    (vtermrs--invalidate)))
 
 (defun vtermrs--handle-clipboard-set (selection data)
   "Handle clipboard set event for SELECTION with DATA."

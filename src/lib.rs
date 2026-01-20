@@ -1429,6 +1429,15 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
             TermEvent::WindowSizeQuery => {
                 result_events.push(env.call("list", [env.intern("window-size-query")?])?);
             }
+            TermEvent::MoveScreenToScrollback => {
+                result_events.push(env.call("list", [env.intern("move-screen-to-scrollback")?])?);
+            }
+            TermEvent::Unscroll(lines) => {
+                result_events.push(env.call(
+                    "list",
+                    [env.intern("unscroll")?, (*lines as i64).into_lisp(env)?],
+                )?);
+            }
             _ => {}
         }
     }

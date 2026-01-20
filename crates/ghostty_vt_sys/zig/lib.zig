@@ -357,7 +357,7 @@ const CellStyle = extern struct {
     bg_g: u8,
     bg_b: u8,
     flags: u8,
-    reserved: u8,
+    underline_style: u8,
 };
 
 fn resolveStyle(
@@ -399,7 +399,7 @@ fn resolveStyle(
         .bg_g = bg.g,
         .bg_b = bg.b,
         .flags = flags,
-        .reserved = 0,
+        .underline_style = @intFromEnum(s.flags.underline),
     };
 }
 
@@ -439,7 +439,7 @@ const StyleRun = extern struct {
     bg_g: u8,
     bg_b: u8,
     flags: u8,
-    reserved: u8,
+    underline_style: u8,
 };
 
 export fn ghostty_vt_terminal_dump_viewport_row_style_runs(
@@ -476,7 +476,8 @@ export fn ghostty_vt_terminal_dump_viewport_row_style_runs(
             current_style.bg_r == new_style.bg_r and
             current_style.bg_g == new_style.bg_g and
             current_style.bg_b == new_style.bg_b and
-            current_style.flags == new_style.flags;
+            current_style.flags == new_style.flags and
+            current_style.underline_style == new_style.underline_style;
 
         if (!same) {
             const rec = StyleRun{
@@ -489,7 +490,7 @@ export fn ghostty_vt_terminal_dump_viewport_row_style_runs(
                 .bg_g = current_style.bg_g,
                 .bg_b = current_style.bg_b,
                 .flags = current_style.flags,
-                .reserved = 0,
+                .underline_style = current_style.underline_style,
             };
             out.appendSlice(std.mem.asBytes(&rec)) catch return .{ .ptr = null, .len = 0 };
 
@@ -508,7 +509,7 @@ export fn ghostty_vt_terminal_dump_viewport_row_style_runs(
         .bg_g = current_style.bg_g,
         .bg_b = current_style.bg_b,
         .flags = current_style.flags,
-        .reserved = 0,
+        .underline_style = current_style.underline_style,
     };
     out.appendSlice(std.mem.asBytes(&last)) catch return .{ .ptr = null, .len = 0 };
 
@@ -808,7 +809,7 @@ const CellData = extern struct {
     bg_g: u8,
     bg_b: u8,
     flags: u8,
-    reserved: u8,
+    underline_style: u8,
 };
 
 export fn ghostty_vt_terminal_get_cell_at(
@@ -827,7 +828,7 @@ export fn ghostty_vt_terminal_get_cell_at(
         .bg_g = 0,
         .bg_b = 0,
         .flags = 0,
-        .reserved = 0,
+        .underline_style = 0,
     };
 
     if (terminal_ptr == null) return empty;
@@ -863,7 +864,7 @@ export fn ghostty_vt_terminal_get_cell_at(
         .bg_g = style_rec.bg_g,
         .bg_b = style_rec.bg_b,
         .flags = style_rec.flags,
-        .reserved = 0,
+        .underline_style = style_rec.underline_style,
     };
 }
 
@@ -946,7 +947,7 @@ export fn ghostty_vt_terminal_get_cells_batch(
                     .bg_g = bg.g,
                     .bg_b = bg.b,
                     .flags = flags,
-                    .reserved = 0,
+                    .underline_style = @intFromEnum(s.flags.underline),
                 };
                 idx += 1;
             }
@@ -963,7 +964,7 @@ export fn ghostty_vt_terminal_get_cells_batch(
                     .bg_g = default_bg.g,
                     .bg_b = default_bg.b,
                     .flags = 0,
-                    .reserved = 0,
+                    .underline_style = 0,
                 };
             }
         } else {
@@ -981,7 +982,7 @@ export fn ghostty_vt_terminal_get_cells_batch(
                     .bg_g = default_bg.g,
                     .bg_b = default_bg.b,
                     .flags = 0,
-                    .reserved = 0,
+                    .underline_style = 0,
                 };
             }
         }

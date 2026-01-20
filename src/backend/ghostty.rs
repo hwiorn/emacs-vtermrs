@@ -191,6 +191,14 @@ impl GhosttyBackend {
 
                 let mut chars = ['\0'; 6];
                 chars[0] = cell_data.char;
+                let underline_style = match cell_data.underline_style {
+                    1 => UnderlineStyle::Single,
+                    2 => UnderlineStyle::Double,
+                    3 => UnderlineStyle::Curly,
+                    4 => UnderlineStyle::Dotted,
+                    5 => UnderlineStyle::Dashed,
+                    _ => UnderlineStyle::None,
+                };
                 Cell {
                     chars,
                     char_count: 1,
@@ -198,7 +206,7 @@ impl GhosttyBackend {
                     fg,
                     bg,
                     attrs,
-                    underline_style: UnderlineStyle::None,
+                    underline_style,
                     underline_color: None,
                 }
             })
@@ -324,6 +332,14 @@ impl VtBackend for GhosttyBackend {
 
         let mut chars = ['\0'; 6];
         chars[0] = cell_data.char;
+        let underline_style = match cell_data.underline_style {
+            1 => UnderlineStyle::Single,
+            2 => UnderlineStyle::Double,
+            3 => UnderlineStyle::Curly,
+            4 => UnderlineStyle::Dotted,
+            5 => UnderlineStyle::Dashed,
+            _ => UnderlineStyle::None,
+        };
         Cell {
             chars,
             char_count: 1,
@@ -331,7 +347,7 @@ impl VtBackend for GhosttyBackend {
             fg,
             bg,
             attrs,
-            underline_style: UnderlineStyle::None,
+            underline_style,
             underline_color: None,
         }
     }
@@ -631,6 +647,15 @@ impl VtBackend for GhosttyBackend {
                     let mut chars = ['\0'; 6];
                     chars[0] = cell_data.char;
 
+                    let underline_style = match cell_data.underline_style {
+                        1 => UnderlineStyle::Single,
+                        2 => UnderlineStyle::Double,
+                        3 => UnderlineStyle::Curly,
+                        4 => UnderlineStyle::Dotted,
+                        5 => UnderlineStyle::Dashed,
+                        _ => UnderlineStyle::None,
+                    };
+
                     result.push(Cell {
                         chars,
                         char_count: if cell_data.char == '\0' { 0 } else { 1 },
@@ -638,7 +663,7 @@ impl VtBackend for GhosttyBackend {
                         fg,
                         bg,
                         attrs,
-                        underline_style: UnderlineStyle::None,
+                        underline_style,
                         underline_color: None,
                     });
                 }

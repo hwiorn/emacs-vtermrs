@@ -1994,6 +1994,40 @@ mod unicode_tests {
                 }
 
                 #[test]
+                fn test_sgr_underline_styles_values() {
+                    use crate::backend::UnderlineStyle;
+
+                    if should_skip("test_sgr_underline_styles_values") {
+                        return;
+                    }
+
+                    let mut backend = create_backend();
+                    let test_cases = [
+                        (SGR_UNDERLINE_SINGLE, UnderlineStyle::Single, "single"),
+                        (SGR_UNDERLINE_DOUBLE, UnderlineStyle::Double, "double"),
+                        (SGR_UNDERLINE_CURLY, UnderlineStyle::Curly, "curly"),
+                        (SGR_UNDERLINE_DOTTED, UnderlineStyle::Dotted, "dotted"),
+                        (SGR_UNDERLINE_DASHED, UnderlineStyle::Dashed, "dashed"),
+                    ];
+                    for (input, expected_style, style_name) in test_cases {
+                        backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                        backend.process_input(input.as_bytes()).unwrap();
+                        let cells = backend.get_screen_line(0);
+                        let text = extract_row_text(&cells);
+                        assert!(text.contains("text"), "Text should be rendered for {}", style_name);
+
+                        let underlined_cell = cells.iter().find(|c| c.char_count > 0 && c.chars[0] == 't');
+                        if let Some(cell) = underlined_cell {
+                            assert_eq!(
+                                cell.underline_style, expected_style,
+                                "{}: Expected {:?} underline style for '{}', got {:?}",
+                                stringify!($backend_name), expected_style, style_name, cell.underline_style
+                            );
+                        }
+                    }
+                }
+
+                #[test]
                 fn test_sgr_underline_color() {
                     let mut backend = create_backend();
                     let inputs = [SGR_UNDERLINE_COLOR_RGB, SGR_UNDERLINE_COLOR_256];
@@ -4012,7 +4046,8 @@ mod unicode_tests {
         [
             "test_utf8_split_2byte",
             "test_utf8_split_4byte",
-            "test_cursor_beyond_screen"
+            "test_cursor_beyond_screen",
+            "test_sgr_underline_styles_values"
         ]
     );
 

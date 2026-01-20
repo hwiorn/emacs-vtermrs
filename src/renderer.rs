@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use crate::backend::{Cell, CellAttrs, Color, CursorPos, DamageRegion, VtBackend};
+use crate::backend::{Cell, CellAttrs, Color, CursorPos, DamageRegion, UnderlineStyle, VtBackend};
 use crate::scrollback::RingScrollback;
 use anyhow::Result;
 use emacs::{Env, IntoLisp, Value};
@@ -1231,6 +1231,16 @@ impl BatchRenderer {
     }
 
     pub fn build_face_string_static(fg: &Color, bg: &Color, attrs: &CellAttrs) -> String {
+        Self::build_face_string_with_underline(fg, bg, attrs, &UnderlineStyle::None, &None)
+    }
+
+    pub fn build_face_string_with_underline(
+        fg: &Color,
+        bg: &Color,
+        attrs: &CellAttrs,
+        underline_style: &UnderlineStyle,
+        underline_color: &Option<Color>,
+    ) -> String {
         let mut parts = Vec::new();
 
         if let Some(fg_str) = Self::color_to_string_static(fg) {
@@ -1245,9 +1255,48 @@ impl BatchRenderer {
         if attrs.contains(CellAttrs::ITALIC) {
             parts.push(":slant italic".to_string());
         }
-        if attrs.contains(CellAttrs::UNDERLINE) {
-            parts.push(":underline t".to_string());
+
+        // Underline with style and color support
+        if underline_style.is_underlined() || attrs.contains(CellAttrs::UNDERLINE) {
+            let style = if underline_style.is_underlined() {
+                *underline_style
+            } else {
+                UnderlineStyle::Single
+            };
+
+            let style_str = match style {
+                UnderlineStyle::None => "",
+                UnderlineStyle::Single => "line",
+                UnderlineStyle::Double => "double-line",
+                UnderlineStyle::Curly => "wave",
+                UnderlineStyle::Dotted => "dotted",
+                UnderlineStyle::Dashed => "dashed",
+            };
+
+            match (style_str, underline_color) {
+                ("", _) => {}
+                ("line", None) => parts.push(":underline t".to_string()),
+                (s, None) => parts.push(format!(":underline (:style {})", s)),
+                ("line", Some(color)) => {
+                    if let Some(color_str) = Self::color_to_string_static(color) {
+                        parts.push(format!(":underline (:color \"{}\")", color_str));
+                    } else {
+                        parts.push(":underline t".to_string());
+                    }
+                }
+                (s, Some(color)) => {
+                    if let Some(color_str) = Self::color_to_string_static(color) {
+                        parts.push(format!(
+                            ":underline (:color \"{}\" :style {})",
+                            color_str, s
+                        ));
+                    } else {
+                        parts.push(format!(":underline (:style {})", s));
+                    }
+                }
+            }
         }
+
         if attrs.contains(CellAttrs::STRIKE) {
             parts.push(":strike-through t".to_string());
         }
@@ -1311,6 +1360,8 @@ impl BatchRenderer {
         let mut last_fg = Color::Default;
         let mut last_bg = Color::Default;
         let mut last_attrs = CellAttrs::empty();
+        let mut last_underline_style = UnderlineStyle::None;
+        let mut last_underline_color: Option<Color> = None;
         let mut first_cell = true;
 
         while col < cells.len() {
@@ -1323,9 +1374,20 @@ impl BatchRenderer {
                 continue;
             }
 
-            if !first_cell && (cell.fg != last_fg || cell.bg != last_bg || cell.attrs != last_attrs)
+            if !first_cell
+                && (cell.fg != last_fg
+                    || cell.bg != last_bg
+                    || cell.attrs != last_attrs
+                    || cell.underline_style != last_underline_style
+                    || cell.underline_color != last_underline_color)
             {
-                let face_str = Self::build_face_string_static(&last_fg, &last_bg, &last_attrs);
+                let face_str = Self::build_face_string_with_underline(
+                    &last_fg,
+                    &last_bg,
+                    &last_attrs,
+                    &last_underline_style,
+                    &last_underline_color,
+                );
                 if !face_str.is_empty() && content.len() > span_start {
                     spans.push((span_start, content.len(), face_str));
                 }
@@ -1335,6 +1397,8 @@ impl BatchRenderer {
             last_fg = cell.fg.clone();
             last_bg = cell.bg.clone();
             last_attrs = cell.attrs;
+            last_underline_style = cell.underline_style;
+            last_underline_color = cell.underline_color.clone();
             first_cell = false;
 
             if cell.char_count == 0 {
@@ -1355,7 +1419,13 @@ impl BatchRenderer {
             col += step;
         }
 
-        let face_str = Self::build_face_string_static(&last_fg, &last_bg, &last_attrs);
+        let face_str = Self::build_face_string_with_underline(
+            &last_fg,
+            &last_bg,
+            &last_attrs,
+            &last_underline_style,
+            &last_underline_color,
+        );
         if !face_str.is_empty() && content.len() > span_start {
             spans.push((span_start, content.len(), face_str));
         }
@@ -1383,6 +1453,8 @@ impl BatchRenderer {
         let mut last_fg = Color::Default;
         let mut last_bg = Color::Default;
         let mut last_attrs = CellAttrs::empty();
+        let mut last_underline_style = UnderlineStyle::None;
+        let mut last_underline_color: Option<Color> = None;
         let mut first_cell = true;
 
         while col < cells.len() {
@@ -1397,9 +1469,20 @@ impl BatchRenderer {
                 continue;
             }
 
-            if !first_cell && (cell.fg != last_fg || cell.bg != last_bg || cell.attrs != last_attrs)
+            if !first_cell
+                && (cell.fg != last_fg
+                    || cell.bg != last_bg
+                    || cell.attrs != last_attrs
+                    || cell.underline_style != last_underline_style
+                    || cell.underline_color != last_underline_color)
             {
-                let face_str = Self::build_face_string_static(&last_fg, &last_bg, &last_attrs);
+                let face_str = Self::build_face_string_with_underline(
+                    &last_fg,
+                    &last_bg,
+                    &last_attrs,
+                    &last_underline_style,
+                    &last_underline_color,
+                );
                 if !face_str.is_empty() && content.len() > span_start {
                     spans.push((span_start, content.len(), face_str));
                 }
@@ -1409,6 +1492,8 @@ impl BatchRenderer {
             last_fg = cell.fg.clone();
             last_bg = cell.bg.clone();
             last_attrs = cell.attrs;
+            last_underline_style = cell.underline_style;
+            last_underline_color = cell.underline_color.clone();
             first_cell = false;
 
             if cell.char_count == 0 {
@@ -1429,7 +1514,13 @@ impl BatchRenderer {
             col += step;
         }
 
-        let face_str = Self::build_face_string_static(&last_fg, &last_bg, &last_attrs);
+        let face_str = Self::build_face_string_with_underline(
+            &last_fg,
+            &last_bg,
+            &last_attrs,
+            &last_underline_style,
+            &last_underline_color,
+        );
         if !face_str.is_empty() && content.len() > span_start {
             spans.push((span_start, content.len(), face_str));
         }
@@ -2457,6 +2548,182 @@ mod empty_cell_tests {
         assert_eq!(
             row_hash.content, "    TEXT",
             "Leading spaces should be preserved"
+        );
+    }
+
+    #[test]
+    fn test_build_face_string_underline_single() {
+        let face = BatchRenderer::build_face_string_with_underline(
+            &Color::Default,
+            &Color::Default,
+            &CellAttrs::empty(),
+            &UnderlineStyle::Single,
+            &None,
+        );
+        assert_eq!(face, ":underline t");
+    }
+
+    #[test]
+    fn test_build_face_string_underline_double() {
+        let face = BatchRenderer::build_face_string_with_underline(
+            &Color::Default,
+            &Color::Default,
+            &CellAttrs::empty(),
+            &UnderlineStyle::Double,
+            &None,
+        );
+        assert_eq!(face, ":underline (:style double-line)");
+    }
+
+    #[test]
+    fn test_build_face_string_underline_curly() {
+        let face = BatchRenderer::build_face_string_with_underline(
+            &Color::Default,
+            &Color::Default,
+            &CellAttrs::empty(),
+            &UnderlineStyle::Curly,
+            &None,
+        );
+        assert_eq!(face, ":underline (:style wave)");
+    }
+
+    #[test]
+    fn test_build_face_string_underline_dotted() {
+        let face = BatchRenderer::build_face_string_with_underline(
+            &Color::Default,
+            &Color::Default,
+            &CellAttrs::empty(),
+            &UnderlineStyle::Dotted,
+            &None,
+        );
+        assert_eq!(face, ":underline (:style dotted)");
+    }
+
+    #[test]
+    fn test_build_face_string_underline_dashed() {
+        let face = BatchRenderer::build_face_string_with_underline(
+            &Color::Default,
+            &Color::Default,
+            &CellAttrs::empty(),
+            &UnderlineStyle::Dashed,
+            &None,
+        );
+        assert_eq!(face, ":underline (:style dashed)");
+    }
+
+    #[test]
+    fn test_build_face_string_underline_with_color() {
+        let face = BatchRenderer::build_face_string_with_underline(
+            &Color::Default,
+            &Color::Default,
+            &CellAttrs::empty(),
+            &UnderlineStyle::Single,
+            &Some(Color::Rgb(255, 0, 0)),
+        );
+        assert_eq!(face, ":underline (:color \"#FF0000\")");
+    }
+
+    #[test]
+    fn test_build_face_string_underline_curly_with_color() {
+        let face = BatchRenderer::build_face_string_with_underline(
+            &Color::Default,
+            &Color::Default,
+            &CellAttrs::empty(),
+            &UnderlineStyle::Curly,
+            &Some(Color::Rgb(255, 128, 0)),
+        );
+        assert_eq!(face, ":underline (:color \"#FF8000\" :style wave)");
+    }
+
+    #[test]
+    fn test_build_face_string_underline_attr_fallback() {
+        // When underline_style is None but UNDERLINE attr is set, should use Single
+        let face = BatchRenderer::build_face_string_with_underline(
+            &Color::Default,
+            &Color::Default,
+            &CellAttrs::UNDERLINE,
+            &UnderlineStyle::None,
+            &None,
+        );
+        assert_eq!(face, ":underline t");
+    }
+
+    #[test]
+    fn test_build_face_string_combined_attrs_with_underline() {
+        let face = BatchRenderer::build_face_string_with_underline(
+            &Color::Rgb(255, 255, 255),
+            &Color::Rgb(0, 0, 0),
+            &CellAttrs::BOLD,
+            &UnderlineStyle::Curly,
+            &Some(Color::Rgb(255, 0, 0)),
+        );
+        assert!(face.contains(":foreground \"#FFFFFF\""));
+        assert!(face.contains(":background \"#000000\""));
+        assert!(face.contains(":weight bold"));
+        assert!(face.contains(":underline (:color \"#FF0000\" :style wave)"));
+    }
+
+    #[test]
+    fn test_render_cells_to_hash_with_underline_style() {
+        let mut cells = Vec::new();
+
+        for c in "normal".chars() {
+            cells.push(Cell {
+                chars: {
+                    let mut arr = ['\0'; 6];
+                    arr[0] = c;
+                    arr
+                },
+                char_count: 1,
+                width: 1,
+                fg: Color::Default,
+                bg: Color::Default,
+                attrs: CellAttrs::empty(),
+                underline_style: UnderlineStyle::None,
+                underline_color: None,
+            });
+        }
+
+        for c in "error".chars() {
+            cells.push(Cell {
+                chars: {
+                    let mut arr = ['\0'; 6];
+                    arr[0] = c;
+                    arr
+                },
+                char_count: 1,
+                width: 1,
+                fg: Color::Default,
+                bg: Color::Default,
+                attrs: CellAttrs::empty(),
+                underline_style: UnderlineStyle::Curly,
+                underline_color: Some(Color::Rgb(255, 0, 0)),
+            });
+        }
+
+        let row_hash = BatchRenderer::render_cells_to_hash_static(&cells);
+        assert_eq!(row_hash.content, "normalerror");
+        assert!(!row_hash.spans.is_empty());
+        let error_span = row_hash
+            .spans
+            .iter()
+            .find(|(start, end, _)| *start == 6 && *end == 11);
+        assert!(error_span.is_some(), "Should have span for 'error' text");
+        let (_, _, face) = error_span.unwrap();
+        assert!(
+            face.contains(":underline"),
+            "Face should contain underline: {}",
+            face
+        );
+        assert!(
+            face.contains("wave"),
+            "Face should contain wave style: {}",
+            face
+        );
+        assert!(
+            face.contains("#FF0000"),
+            "Face should contain red color: {}",
+            face
         );
     }
 }

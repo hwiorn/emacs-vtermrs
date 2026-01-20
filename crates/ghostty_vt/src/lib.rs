@@ -48,6 +48,7 @@ pub struct CellData {
     pub fg: Rgb,
     pub bg: Rgb,
     pub flags: u8,
+    pub underline_style: u8,
 }
 
 impl Default for CellData {
@@ -62,6 +63,7 @@ impl Default for CellData {
             },
             bg: Rgb { r: 0, g: 0, b: 0 },
             flags: 0,
+            underline_style: 0,
         }
     }
 }
@@ -446,6 +448,7 @@ impl Terminal {
                 b: raw.bg_b,
             },
             flags: raw.flags,
+            underline_style: raw.underline_style,
         }
     }
 
@@ -501,6 +504,7 @@ impl Terminal {
                         b: raw.bg_b,
                     },
                     flags: raw.flags,
+                    underline_style: raw.underline_style,
                 }
             })
             .collect();

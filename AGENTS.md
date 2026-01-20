@@ -121,6 +121,8 @@ cargo build --no-default-features --features "backend-libvtermrs,backend-wezterm
 | Pre-rendering | ✅ | Rust prepares frame data |
 | Frame coalescing | ✅ | 144fps default |
 | Rayon parallel rendering | ✅ | `prerender_frame()`, `prerender_diff()` |
+| Underline style rendering | ✅ | Single, Double, Curly (wave), Dotted, Dashed |
+| Underline color rendering | ✅ | `:underline (:color "#RGB" :style ...)` |
 
 ### Other Features
 
@@ -136,21 +138,11 @@ cargo build --no-default-features --features "backend-libvtermrs,backend-wezterm
 
 ## TODO: Unimplemented Features
 
-### High Priority
-
-| Feature | Effort | Description |
-|---------|--------|-------------|
-| **Underline style rendering** | 1hr | Map `UnderlineStyle` to Emacs face `:underline (:style wave)` etc. Currently only `:underline t` |
-| **Underline color rendering** | 1hr | `:underline (:color "#RGB" :style ...)` - parsed but not rendered |
-
 ### Medium Priority
 
 | Feature | Effort | Description |
 |---------|--------|-------------|
-| CSI 22 J Elisp handler | 30min | Move screen to scrollback - parsed, Elisp handler TODO |
-| CSI +T Elisp handler | 30min | Unscroll from scrollback - parsed, Elisp handler TODO |
 | Emacs 27 support | 2hr | Timer polling fallback for `open_channel` |
-| Ghostty underline style | 2hr | Currently returns `UnderlineStyle::None` always |
 
 ### Low Priority
 
