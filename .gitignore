@@ -27,3 +27,13 @@ zig-out/
 # Local vendor builds (not used - libvterm from Homebrew)
 vendor/libvterm/
 vendor/wezterm/
+
+# Perf profiling output
+perf-output/
+perf.data
+perf.data.old
+*.perf.data
+*_report.txt
+*_stat.txt
+flamegraph*.svg
+*.svg
