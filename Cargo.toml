@@ -55,7 +55,6 @@ libvterm-rs = { path = "../libvterm-rs", optional = true }
 
 # Wezterm backend dependencies (tattoy forks)
 wezterm-term = { package = "tattoy-wezterm-term", version = "0.1.0-fork.5", optional = true }
-#termwiz = { package = "tattoy-termwiz", version = "0.24.0-fork.2", optional = true }
 
 [features]
 default = ["backend-libvtermrs", "backend-ghostty", "backend-wezterm"]
@@ -91,5 +90,5 @@ name = "backend_bench"
 path = "benches/backend_bench.rs"
 
 [[bin]]
-name = "vtermrs-session-server"
-path = "src/bin/vtermrs-session-server.rs"
+name = "vtermrs"
+path = "src/bin/vtermrs.rs"

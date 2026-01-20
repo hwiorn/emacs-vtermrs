@@ -4,7 +4,7 @@
 
 vtermrs supports session management to allow terminal sessions to survive Emacs crashes and be shared across multiple Emacs instances. Three backends are available:
 
-1. **vtermrs-session-server** - Native Rust server (recommended)
+1. **vtermrs server** - Native Rust server (recommended)
 2. **tmux** - Popular terminal multiplexer
 3. **Zellij** - Modern terminal workspace
 
@@ -14,25 +14,25 @@ vtermrs supports session management to allow terminal sessions to survive Emacs 
 ;; Enable session management
 (setq vtermrs-enable-session-management t)
 
-;; Auto-detect backend (vtermrs-session-server > tmux > zellij > none)
+;; Auto-detect backend (vtermrs server > tmux > zellij > none)
 (setq vtermrs-session-backend 'auto)
 
 ;; Start with auto-detected backend
 M-x vtermrs-with-session
 
 ;; Or use specific backend
-M-x vtermrs-session-server  ; Native server
+M-x vtermrs server  ; Native server
 M-x vtermrs-tmux            ; tmux
 M-x vtermrs-zellij          ; Zellij
 ```
 
 ## Architecture
 
-### vtermrs-session-server (Native Backend)
+### vtermrs server (Native Backend)
 
 ```
 ┌─────────────────────────────────────────┐
-│  vtermrs-session-server (separate process)
+│  vtermrs server (separate process)
 │  ┌─────────────────────────────────────┐│
 │  │ Session 1: PTY ←→ Shell             ││
 │  │ Session 2: PTY ←→ Shell             ││
@@ -98,8 +98,8 @@ Uses Zellij as session backend. Modern alternative to tmux.
 ```elisp
 (defcustom vtermrs-session-backend 'auto
   "Session management backend to use.
-- `auto': Automatically detect (vtermrs-session-server > tmux > zellij > none)
-- `server': Use vtermrs-session-server
+- `auto': Automatically detect (vtermrs server > tmux > zellij > none)
+- `server': Use vtermrs server
 - `tmux': Use tmux
 - `zellij': Use Zellij
 - `none': No session management")
@@ -118,7 +118,7 @@ Uses Zellij as session backend. Modern alternative to tmux.
   "Seconds to keep dead session for review.")
 
 (defcustom vtermrs-auto-reattach 'last
-  "Auto-reattach behavior when vtermrs-session-server is running.
+  "Auto-reattach behavior when vtermrs server is running.
 - `last': Reattach to most recently used session
 - `ask': Prompt user to select session
 - nil: Always create new session")
@@ -154,9 +154,9 @@ and should return a string for the buffer name.")
 (defcustom vtermrs-zellij-session-prefix "emacs"
   "Prefix for Zellij session names created by vtermrs.")
 
-;; vtermrs-session-server
-(defcustom vtermrs-session-server-path "vtermrs-session-server"
-  "Path to vtermrs-session-server executable.")
+;; vtermrs server
+(defcustom vtermrs server-path "vtermrs server"
+  "Path to vtermrs server executable.")
 ```
 
 ## Usage
@@ -168,7 +168,7 @@ and should return a string for the buffer name.")
 M-x vtermrs-with-session
 
 ;; Use specific backend
-M-x vtermrs-session-server
+M-x vtermrs server
 M-x vtermrs-tmux
 M-x vtermrs-zellij
 
@@ -231,23 +231,23 @@ Real-time status display:
 2. Emacs B: M-x vtermrs-attach-session "session-1"
    → Behavior depends on backend:
    - tmux/zellij: Shared session (both can read/write)
-   - vtermrs-session-server: Exclusive (second client rejected)
+   - vtermrs server: Exclusive (second client rejected)
 ```
 
-## Building vtermrs-session-server
+## Building vtermrs server
 
 ```bash
 # Build the server
-cargo build --bin vtermrs-session-server --release --no-default-features --features "backend-libvtermrs,backend-wezterm"
+cargo build --bin vtermrs server --release --no-default-features --features "backend-libvtermrs,backend-wezterm"
 
 # Install (optional)
-cp target/release/vtermrs-session-server ~/.local/bin/
+cp target/release/vtermrs server ~/.local/bin/
 
 # Run manually
-./target/release/vtermrs-session-server
+./target/release/vtermrs server
 ```
 
-## IPC Protocol (vtermrs-session-server)
+## IPC Protocol (vtermrs server)
 
 ### Client → Server Messages
 
@@ -295,7 +295,7 @@ cp target/release/vtermrs-session-server ~/.local/bin/
 
 ## Implementation Status
 
-| Feature | vtermrs-session-server | tmux | Zellij |
+| Feature | vtermrs server | tmux | Zellij |
 |---------|------------------------|------|--------|
 | Session creation | ✅ | ✅ | ✅ |
 | Session listing | ✅ | ✅ | ✅ |
@@ -315,11 +315,11 @@ cp target/release/vtermrs-session-server ~/.local/bin/
 
 ## Troubleshooting
 
-### vtermrs-session-server not found
+### vtermrs server not found
 
 ```elisp
 ;; Set explicit path
-(setq vtermrs-session-server-path "/path/to/vtermrs-session-server")
+(setq vtermrs server-path "/path/to/vtermrs server")
 ```
 
 ### tmux not detected
@@ -355,7 +355,7 @@ M-x vtermrs-list-sessions
 
 ## Future Enhancements
 
-### vtermrs-session-server (Planned)
+### vtermrs server (Planned)
 
 1. **PTY Integration** - Full terminal session management
 2. **Screen Restoration** - Restore screen state on attach

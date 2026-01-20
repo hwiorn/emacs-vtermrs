@@ -93,6 +93,9 @@ Returns the path to the module or nil if not found."
 (declare-function vtermrs--get-mouse-mode "vtermrs-module")
 (declare-function vtermrs--set-mouse-mode "vtermrs-module")
 (declare-function vtermrs--encode-clipboard-response "vtermrs-module")
+(declare-function vtermrs--available-backends "vtermrs-module")
+(declare-function vtermrs--current-os "vtermrs-module")
+(declare-function vtermrs--default-backend "vtermrs-module")
 
 ;;; ============================================================
 ;;; Customization
@@ -142,19 +145,55 @@ This reduces CPU usage and improves responsiveness."
   :type 'string
   :group 'vtermrs)
 
-(defcustom vtermrs-backend 'libvterm
+(defcustom vtermrs-backend nil
   "Backend to use for terminal emulation.
-Currently only libvterm is fully supported."
-  :type '(choice (const :tag "libvterm (default)" libvterm)
-                 (const :tag "termwiz (experimental)" termwiz)
-                 (const :tag "ghostty (experimental)" ghostty)
-                 (const :tag "wezterm (experimental)" wezterm))
+When nil, automatically selects the best available backend for the OS:
+- Unix (Linux/macOS): libvtermrs (if available), otherwise wezterm
+- Windows: wezterm (if available), otherwise alacritty
+
+Available backends depend on compile-time features:
+- libvtermrs: Pure Rust port of libvterm (Unix/Windows)
+- wezterm: Pure Rust, good performance (Unix/Windows)
+- ghostty: Zig-based, fastest (Unix only)
+- alacritty: Pure Rust, good compatibility (Unix/Windows)
+- libvterm: Original C library (Unix only)"
+  :type '(choice (const :tag "Auto-detect (recommended)" nil)
+                 (const :tag "libvtermrs (Rust)" libvtermrs)
+                 (const :tag "wezterm (Rust)" wezterm)
+                 (const :tag "ghostty (Zig, Unix only)" ghostty)
+                 (const :tag "alacritty (Rust)" alacritty)
+                 (const :tag "libvterm (C, Unix only)" libvterm))
   :group 'vtermrs)
 
+(defun vtermrs-available-backends ()
+  "Return list of available backends compiled into the module."
+  (vtermrs--available-backends))
+
+(defun vtermrs-current-os ()
+  "Return the current operating system as a symbol.
+Possible values: linux, macos, windows, unix, unknown."
+  (vtermrs--current-os))
+
+(defun vtermrs-default-backend ()
+  "Return the default backend for the current OS."
+  (vtermrs--default-backend))
+
+(defun vtermrs--effective-backend ()
+  "Return the effective backend to use.
+If `vtermrs-backend' is nil, returns the default backend for the OS.
+Otherwise validates that the requested backend is available."
+  (let ((requested (or vtermrs-backend (vtermrs-default-backend)))
+        (available (vtermrs-available-backends)))
+    (if (memq requested available)
+        requested
+      (let ((fallback (car available)))
+        (message "vtermrs: Backend '%s' not available, using '%s'" requested fallback)
+        fallback))))
+
 (defcustom vtermrs-enable-session-management nil
-  "Enable session management via vtermrs-session-server.
+  "Enable session management via vtermrs server.
 When non-nil, terminals are managed by a separate server process
-that survives Emacs crashes. Requires vtermrs-session-server to be running."
+that survives Emacs crashes. Requires vtermrs server to be running."
   :type 'boolean
   :group 'vtermrs)
 
@@ -189,7 +228,7 @@ When nil without session management, processes are killed silently."
   :group 'vtermrs)
 
 (defcustom vtermrs-auto-reattach 'last
-  "Auto-reattach behavior when vtermrs-session-server is running.
+  "Auto-reattach behavior when vtermrs server is running.
 - `last': Reattach to most recently used session
 - `ask': Prompt user to select session
 - nil: Always create new session"
@@ -199,14 +238,16 @@ When nil without session management, processes are killed silently."
   :group 'vtermrs)
 
 (defcustom vtermrs-session-backend 'auto
-  "Session management backend to use.
-- `auto': Automatically detect (vtermrs-session-server > tmux > zellij > none)
-- `server': Use vtermrs-session-server
+  "Auto-reattach behavior when vtermrs server is running.
+
+Possible values:
+- `auto': Automatically detect (vtermrs server > tmux > zellij > none)
+- `server': Use vtermrs server
 - `tmux': Use tmux
 - `zellij': Use Zellij
-- `none': No session management"
+- `none': Disable session management"
   :type '(choice (const :tag "Auto-detect" auto)
-                 (const :tag "vtermrs-session-server" server)
+                 (const :tag "vtermrs server" server)
                  (const :tag "tmux" tmux)
                  (const :tag "Zellij" zellij)
                  (const :tag "None" none))
@@ -222,8 +263,8 @@ When nil without session management, processes are killed silently."
   :type 'string
   :group 'vtermrs)
 
-(defcustom vtermrs-session-server-path "vtermrs-session-server"
-  "Path to vtermrs-session-server executable."
+(defcustom vtermrs-session-server-path "vtermrs"
+  "Path to vtermrs server executable."
   :type 'string
   :group 'vtermrs)
 
@@ -307,14 +348,11 @@ When nil without session management, processes are killed silently."
 ;;; ============================================================
 
 (defvar-local vtermrs--session-id nil
-  "Session ID when connected to vtermrs-session-server.
-Nil when in direct mode (Emacs owns PTY).")
+  "Session ID when connected to vtermrs server.
+Format: \"vtermrs-<uuid>\".")
 
-(defvar-local vtermrs--session-mode 'direct
-  "Session mode: `direct' (Emacs owns PTY) or `client' (server owns PTY).")
-
-(defvar vtermrs--sessions-list nil
-  "Cached list of available sessions from vtermrs-session-server.")
+(defvar vtermrs--session-list nil
+  "Cached list of available sessions from vtermrs server.")
 
 (defvar-local vtermrs--last-activity-time nil
   "Time of last process activity (for detecting running commands).")
@@ -1082,20 +1120,19 @@ Returns a list of plists with session information."
     (shell-command cmd)))
 
 ;;; ============================================================
-;;; vtermrs-session-server Communication
-;;; ============================================================
+;;; vtermrs Server Communication
 
-(defun vtermrs--socket-path ()
-  "Get Unix socket path for vtermrs-session-server."
-  (expand-file-name (format "vtermrs-%s.sock" (user-login-name))
-                    temporary-file-directory))
+(defun vtermrs--session-socket-path ()
+  "Get Unix socket path for vtermrs server."
+  (expand-file-name "vtermrs.sock" (or (getenv "XDG_RUNTIME_DIR") "/tmp")))
 
-(defun vtermrs--session-server-send-message (message)
-  "Send MESSAGE to vtermrs-session-server and return response.
-MESSAGE should be an alist that will be converted to JSON."
-  (let ((socket-path (vtermrs--socket-path)))
+(defun vtermrs--session-send (message)
+  "Send MESSAGE to vtermrs server and return response.
+MESSAGE should be a JSON-encodable alist.
+Returns parsed JSON response or nil on error."
+  (let ((socket-path (vtermrs--session-socket-path)))
     (unless (file-exists-p socket-path)
-      (error "vtermrs-session-server not running (socket not found: %s)" socket-path))
+      (error "vtermrs server not running (socket not found: %s)" socket-path))
     
     (with-temp-buffer
       (let ((proc (make-network-process
@@ -1114,14 +1151,12 @@ MESSAGE should be an alist that will be converted to JSON."
           (delete-process proc))))))
 
 (defun vtermrs--session-server-running-p ()
-  "Check if vtermrs-session-server is running.
-Checks if Unix socket exists and is accessible."
-  (let ((socket-path (vtermrs--socket-path)))
-    (and (file-exists-p socket-path)
-         (file-readable-p socket-path))))
+  "Check if vtermrs server is running.
+Returns t if the Unix socket exists."
+  (file-exists-p (vtermrs--session-socket-path)))
 
-(defun vtermrs--session-server-list-sessions ()
-  "List available sessions from vtermrs-session-server."
+(defun vtermrs--session-list-sessions ()
+  "List available sessions from vtermrs server."
   (condition-case err
       (let* ((response (vtermrs--session-server-send-message '((type . "List"))))
              (sessions (cdr (assoc 'sessions response))))
@@ -1137,7 +1172,7 @@ Checks if Unix socket exists and is accessible."
      nil)))
 
 (defun vtermrs--session-server-kill-session (session-id)
-  "Kill session SESSION-ID on vtermrs-session-server."
+  "Kill session SESSION-ID on vtermrs server."
   (condition-case err
       (let ((response (vtermrs--session-server-send-message
                        `((type . "Kill")
@@ -1150,7 +1185,7 @@ Checks if Unix socket exists and is accessible."
      nil)))
 
 (defun vtermrs--session-server-create-session (shell args cwd env rows cols)
-  "Create a new session on vtermrs-session-server."
+  "Create a new session on vtermrs server."
   (condition-case err
       (let ((response (vtermrs--session-server-send-message
                        `((type . "Create")
@@ -1215,7 +1250,7 @@ Uses the configured session backend."
   (let ((backend (vtermrs--get-session-backend)))
     (pcase backend
       ('server
-       (message "vtermrs-session-server session creation not yet implemented"))
+       (message "vtermrs server session creation not yet implemented"))
       ('tmux
        (let ((name (or session-name (vtermrs--tmux-session-name))))
          (if (vtermrs--tmux-create-session name)
@@ -1307,7 +1342,7 @@ Otherwise, auto-detect and attach to existing session or create new one."
     (vtermrs-with-session)))
 
 (defun vtermrs-session-server ()
-  "Start vtermrs with vtermrs-session-server session management."
+  "Start vtermrs with vtermrs server session management."
   (interactive)
   (let ((vtermrs-session-backend 'server)
         (vtermrs-enable-session-management t))

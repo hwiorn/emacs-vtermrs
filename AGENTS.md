@@ -59,7 +59,8 @@ emacs-vtermrs/
 ├── vtermrs.el                 # Main Emacs package
 ├── vtermrs-compat.el          # vterm.el compatibility layer
 ├── benches/backend_bench.rs   # Performance benchmarks
-└── test/vterm-test.el         # ERT tests (117 cases)
+├── test/vterm-test.el         # ERT tests (117 cases)
+└── src/bin/vtermrs.rs         # Session server binary
 ```
 
 ---
@@ -135,7 +136,7 @@ cargo build --no-default-features --features "backend-libvtermrs,backend-wezterm
 | SIMD base64 | ✅ | base64-simd, 8-9 GB/sec |
 | LUT hex parsing | ✅ | LUT-based, 33333M ops/sec for color parsing |
 | Async event channel | ✅ | Emacs 27+ (timer polling), Emacs 28+ (`open_channel`) |
-| Session management | 🟡 | tmux/Zellij ✅, vtermrs-session-server (PTY pending) |
+| Session management | ✅ | tmux/Zellij ✅, vtermrs server ✅ |
 
 ---
 
@@ -144,7 +145,7 @@ cargo build --no-default-features --features "backend-libvtermrs,backend-wezterm
 ### Recently Implemented
 
 **Session Management:**
-- ✅ vtermrs-session-server PTY integration (portable-pty)
+- ✅ vtermrs server PTY integration (portable-pty)
 - ✅ Unix socket IPC in vtermrs.el (JSON protocol)
 - ✅ Session create/attach/detach/list/kill operations
 - ✅ Process state tracking (alive/dead detection)
@@ -166,6 +167,23 @@ cargo build --no-default-features --features "backend-libvtermrs,backend-wezterm
 - ✅ macOS x86_64
 - ✅ macOS aarch64 (Apple Silicon)
 - 🚧 Windows x86_64 (MSVC/GNU) - Build infrastructure ready, runtime support incomplete
+- 🚧 Windows aarch64 (MSVC) - Build infrastructure ready, runtime support incomplete
+
+**Platform/Backend Compatibility Matrix:**
+
+| Backend | Linux | macOS | Windows | Notes |
+|---------|-------|-------|---------|-------|
+| **libvtermrs** | ✅ | ✅ | ⚠️ | C FFI (libvterm-rs), not verified on Windows |
+| **wezterm** | ✅ | ✅ | ✅ | Pure Rust, recommended for Windows |
+| **alacritty** | ✅ | ✅ | ✅ | Pure Rust, alacritty_terminal 0.25 |
+| **ghostty** | ✅ | ✅ | ❌ | Requires Zig 0.15.2, Unix only |
+| **libvterm** | ✅ | ✅ | ❌ | C library, Unix only |
+
+**Default Backend Selection:**
+- Unix (Linux/macOS): `libvtermrs` → `wezterm` → `ghostty` → `alacritty`
+- Windows: `wezterm` → `alacritty` (pure Rust only)
+
+The backend is auto-selected via `vtermrs--effective-backend` which queries available backends at runtime.
 
 ## Remaining Features
 
@@ -190,15 +208,42 @@ cargo build --no-default-features --features "backend-libvtermrs,backend-wezterm
 ### Building
 
 ```bash
-# Default (libvterm + wezterm + ghostty)
-cargo build --release
+# Default (libvtermrs + wezterm + alacritty, no Zig needed)
+cargo build --release --no-default-features --features "backend-libvtermrs,backend-wezterm,backend-alacritty"
 
-# Without ghostty (no Zig needed)
-cargo build --release --features "backend-libvterm,backend-wezterm"
-
-# With ghostty
+# With ghostty (requires Zig 0.15.2)
 ZIG=/path/to/zig cargo build --release --features "backend-ghostty"
+
+# Windows-compatible build (pure Rust backends only)
+cargo build --release --no-default-features --features "backend-wezterm,backend-alacritty"
+
+# Build session server binary
+cargo build --release --bin vtermrs --no-default-features --features "backend-libvtermrs,backend-wezterm"
+
+# Cross-compilation for all platforms
+./scripts/build-cross.sh
 ```
+
+### Session Server
+
+The `vtermrs` binary is a standalone session server that manages terminal sessions independently of Emacs:
+
+```bash
+# Run the session server
+./target/release/vtermrs
+
+# In Emacs, enable session management
+(setq vtermrs-enable-session-management t)
+(setq vtermrs-session-backend 'server)
+```
+
+**Features:**
+- Sessions survive Emacs crashes
+- PTY management via `portable-pty`
+- Unix socket IPC (JSON protocol)
+- Session create/attach/detach/list/kill operations
+
+See [docs/SESSION_MANAGEMENT.md](docs/SESSION_MANAGEMENT.md) for details.
 
 ### Testing
 
@@ -237,14 +282,14 @@ cargo build --release --bin backend_bench --features "backend-libvterm,backend-w
 
 | Metric | libvtermrs(Rust) | wezterm | alacritty |
 |--------|------------------|---------|-----------|
-| process_input | **447K ops/s** | 398K ops/s | 236K ops/s |
-| large_output | 21.6 MB/s | 19.5 MB/s | **25.6 MB/s** |
-| resize | **42.5M ops/s** | 323K ops/s | 2.7K ops/s |
-| get_rows_batch | 33.8K ops/s | **56.4K ops/s** | 35.6K ops/s |
-| korean_output | **31.4 MB/s** | 20.0 MB/s | 16.3 MB/s |
-| prerender_frame (24x80) | 6.8K ops/s | **9.7K ops/s** | 8.8K ops/s |
+| process_input | **518K ops/s** | 380K ops/s | 238K ops/s |
+| large_output | 18.7 MB/s | 17.7 MB/s | **23.3 MB/s** |
+| resize | **53.6M ops/s** | 304K ops/s | 2.3K ops/s |
+| get_rows_batch | 25.4K ops/s | **56.3K ops/s** | 36.2K ops/s |
+| korean_output | **31.5 MB/s** | 18.6 MB/s | 13.6 MB/s |
+| prerender_frame (24x80) | 7.1K ops/s | **9.7K ops/s** | 7.9K ops/s |
 
-**Note**: libvtermrs(Rust) now outperforms wezterm in process_input after O(1) scroll optimization. ghostty backend requires Zig 0.15.2 and is not included in this benchmark.
+**Note**: libvtermrs(Rust) outperforms wezterm in process_input after O(1) scroll optimization. ghostty backend requires Zig 0.15.2 and is not included in this benchmark.
 
 ### OSC Interceptor Performance
 

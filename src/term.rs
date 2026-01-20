@@ -214,6 +214,24 @@ impl BackendExt for LibvtermrsBackend {
     }
 }
 
+#[cfg(feature = "backend-alacritty")]
+use crate::backend::alacritty::AlacrittyBackend;
+
+#[cfg(feature = "backend-alacritty")]
+impl BackendExt for AlacrittyBackend {
+    fn set_event_sender(&mut self, tx: crate::event::EventSender) {
+        AlacrittyBackend::set_event_sender(self, tx);
+    }
+
+    fn is_invalidated(&self) -> bool {
+        AlacrittyBackend::is_invalidated(self)
+    }
+
+    fn clear_invalidated(&mut self) {
+        AlacrittyBackend::clear_invalidated(self);
+    }
+}
+
 fn normalize_input_to_nfc(data: &[u8]) -> Vec<u8> {
     let Ok(text) = std::str::from_utf8(data) else {
         return data.to_vec();

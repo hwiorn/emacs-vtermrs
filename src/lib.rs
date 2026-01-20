@@ -3,6 +3,7 @@ use emacs::raw::emacs_value;
 use emacs::{defun, Env, IntoLisp, Result, Value};
 use parking_lot::RwLock;
 use std::ffi::c_void;
+#[cfg(unix)]
 use std::os::unix::io::RawFd;
 use std::sync::Arc;
 
@@ -33,6 +34,9 @@ use crate::backend::wezterm::WeztermBackend;
 #[cfg(feature = "backend-libvtermrs")]
 use crate::backend::libvtermrs::LibvtermrsBackend;
 
+#[cfg(feature = "backend-alacritty")]
+use crate::backend::alacritty::AlacrittyBackend;
+
 emacs::plugin_is_GPL_compatible!();
 
 type LibvtermTermHandle = Arc<RwLock<Term<LibvtermBackend>>>;
@@ -46,6 +50,9 @@ type WeztermTermHandle = Arc<RwLock<Term<WeztermBackend>>>;
 #[cfg(feature = "backend-libvtermrs")]
 type LibvtermrsTermHandle = Arc<RwLock<Term<LibvtermrsBackend>>>;
 
+#[cfg(feature = "backend-alacritty")]
+type AlacrittyTermHandle = Arc<RwLock<Term<AlacrittyBackend>>>;
+
 enum TermHandleEnum {
     Libvterm(LibvtermTermHandle),
     #[cfg(feature = "backend-ghostty")]
@@ -54,6 +61,8 @@ enum TermHandleEnum {
     Wezterm(WeztermTermHandle),
     #[cfg(feature = "backend-libvtermrs")]
     Libvtermrs(LibvtermrsTermHandle),
+    #[cfg(feature = "backend-alacritty")]
+    Alacritty(AlacrittyTermHandle),
 }
 
 unsafe extern "C" fn term_finalizer(ptr: *mut c_void) {
@@ -134,6 +143,12 @@ fn init(env: &Env) -> Result<()> {
                         let mut backend = term.backend.write();
                         process_key_generic(&mut *backend, &key_str, modifiers);
                     }
+                    #[cfg(feature = "backend-alacritty")]
+                    TermHandleEnum::Alacritty(handle) => {
+                        let term = handle.read();
+                        let mut backend = term.backend.write();
+                        process_key_generic(&mut *backend, &key_str, modifiers);
+                    }
                 }
             }
         }
@@ -190,6 +205,17 @@ fn init(env: &Env) -> Result<()> {
                     output.extend_from_slice(&buf[..n]);
                 }
             }
+            #[cfg(feature = "backend-alacritty")]
+            TermHandleEnum::Alacritty(handle) => {
+                let term = handle.read();
+                loop {
+                    let n = term.read_output(&mut buf);
+                    if n == 0 {
+                        break;
+                    }
+                    output.extend_from_slice(&buf[..n]);
+                }
+            }
         }
 
         if !output.is_empty() {
@@ -221,6 +247,12 @@ fn init(env: &Env) -> Result<()> {
             }
             #[cfg(feature = "backend-libvtermrs")]
             TermHandleEnum::Libvtermrs(handle) => {
+                let term = handle.read();
+                let backend = term.backend.read();
+                backend.is_invalidated()
+            }
+            #[cfg(feature = "backend-alacritty")]
+            TermHandleEnum::Alacritty(handle) => {
                 let term = handle.read();
                 let backend = term.backend.read();
                 backend.is_invalidated()
@@ -266,12 +298,27 @@ fn new<'a>(
     let rows = rows as u16;
     let cols = cols as u16;
 
-    let backend_sym = env.call("symbol-value", [env.intern("vtermrs-backend")?]);
-    let backend_name: String = backend_sym
+    // Call vtermrs--effective-backend to get the validated backend
+    // Falls back to direct symbol-value if the function doesn't exist yet
+    let backend_name: String = env
+        .call("vtermrs--effective-backend", [])
         .ok()
         .and_then(|v| env.call("symbol-name", [v]).ok())
         .and_then(|v| v.into_rust().ok())
-        .unwrap_or_else(|| "libvterm".to_string());
+        .or_else(|| {
+            // Fallback: read vtermrs-backend directly
+            env.call("symbol-value", [env.intern("vtermrs-backend").ok()?])
+                .ok()
+                .and_then(|v| {
+                    if v.is_not_nil() {
+                        env.call("symbol-name", [v]).ok()
+                    } else {
+                        None
+                    }
+                })
+                .and_then(|v| v.into_rust().ok())
+        })
+        .unwrap_or_else(|| "libvtermrs".to_string());
 
     let (fg_color, bg_color) = get_vtermrs_default_colors(env);
 
@@ -314,6 +361,18 @@ fn new<'a>(
         "libvtermrs" => {
             return Err(anyhow::anyhow!(
                 "vtermrs: libvtermrs backend not compiled (enable feature backend-libvtermrs)"
+            ))
+        }
+        #[cfg(feature = "backend-alacritty")]
+        "alacritty" => {
+            let backend = AlacrittyBackend::new(rows, cols)?;
+            let term = Term::new(backend, rows, cols)?;
+            TermHandleEnum::Alacritty(Arc::new(RwLock::new(term)))
+        }
+        #[cfg(not(feature = "backend-alacritty"))]
+        "alacritty" => {
+            return Err(anyhow::anyhow!(
+                "vtermrs: alacritty backend not compiled (enable feature backend-alacritty)"
             ))
         }
         _ => {
@@ -487,6 +546,12 @@ macro_rules! with_term {
                 let mut $backend = $term.backend.write();
                 $body
             }
+            #[cfg(feature = "backend-alacritty")]
+            TermHandleEnum::Alacritty(handle) => {
+                let $term = handle.read();
+                let mut $backend = $term.backend.write();
+                $body
+            }
         }
     }};
 }
@@ -513,8 +578,14 @@ macro_rules! with_term_read {
                 let $backend = $term.backend.read();
                 $body
             }
-                    #[cfg(feature = "backend-libvtermrs")]
+            #[cfg(feature = "backend-libvtermrs")]
             TermHandleEnum::Libvtermrs(handle) => {
+                let $term = handle.read();
+                let $backend = $term.backend.read();
+                $body
+            }
+            #[cfg(feature = "backend-alacritty")]
+            TermHandleEnum::Alacritty(handle) => {
                 let $term = handle.read();
                 let $backend = $term.backend.read();
                 $body
@@ -593,6 +664,12 @@ fn send_string<'a>(env: &'a Env, term_handle: Value<'a>, input: String) -> Resul
             let mut backend = term.backend.write();
             backend.keyboard_string(&input);
         }
+        #[cfg(feature = "backend-alacritty")]
+        TermHandleEnum::Alacritty(handle) => {
+            let term = handle.read();
+            let mut backend = term.backend.write();
+            backend.keyboard_string(&input);
+        }
     }
 
     let mut buf = [0u8; 4096];
@@ -642,6 +719,17 @@ fn send_string<'a>(env: &'a Env, term_handle: Value<'a>, input: String) -> Resul
                 output.extend_from_slice(&buf[..n]);
             }
         }
+        #[cfg(feature = "backend-alacritty")]
+        TermHandleEnum::Alacritty(handle) => {
+            let term = handle.read();
+            loop {
+                let n = term.read_output(&mut buf);
+                if n == 0 {
+                    break;
+                }
+                output.extend_from_slice(&buf[..n]);
+            }
+        }
     }
 
     if output.is_empty() {
@@ -676,6 +764,11 @@ fn write_input<'a>(env: &'a Env, term_handle: Value<'a>, input: String) -> Resul
         }
         #[cfg(feature = "backend-libvtermrs")]
         TermHandleEnum::Libvtermrs(handle) => {
+            let term = handle.read();
+            term.write_input(input.as_bytes())?;
+        }
+        #[cfg(feature = "backend-alacritty")]
+        TermHandleEnum::Alacritty(handle) => {
             let term = handle.read();
             term.write_input(input.as_bytes())?;
         }
@@ -783,6 +876,12 @@ fn get_scrollback_slice<'a>(
             let guard = term.scrollback.read();
             guard.get_oldest_range(start_usize, count_usize)
         }
+        #[cfg(feature = "backend-alacritty")]
+        TermHandleEnum::Alacritty(handle) => {
+            let term = handle.read();
+            let guard = term.scrollback.read();
+            guard.get_oldest_range(start_usize, count_usize)
+        }
     };
 
     let mut result_vec: Vec<Value<'a>> = Vec::with_capacity(slice.len());
@@ -861,6 +960,8 @@ fn get_scrollback_len<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<
         TermHandleEnum::Wezterm(handle) => handle.read().scrollback_len(),
         #[cfg(feature = "backend-libvtermrs")]
         TermHandleEnum::Libvtermrs(handle) => handle.read().scrollback_len(),
+        #[cfg(feature = "backend-alacritty")]
+        TermHandleEnum::Alacritty(handle) => handle.read().scrollback_len(),
     };
     (len as i64).into_lisp(env)
 }
@@ -887,6 +988,11 @@ fn redraw<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
         }
         #[cfg(feature = "backend-libvtermrs")]
         TermHandleEnum::Libvtermrs(handle) => {
+            let term = handle.read();
+            do_redraw_impl(env, &term, false)
+        }
+        #[cfg(feature = "backend-alacritty")]
+        TermHandleEnum::Alacritty(handle) => {
             let term = handle.read();
             do_redraw_impl(env, &term, false)
         }
@@ -918,6 +1024,11 @@ fn redraw_force<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
             let term = handle.read();
             do_redraw_impl(env, &term, true)
         }
+        #[cfg(feature = "backend-alacritty")]
+        TermHandleEnum::Alacritty(handle) => {
+            let term = handle.read();
+            do_redraw_impl(env, &term, true)
+        }
     }
 }
 
@@ -936,6 +1047,8 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
         TermHandleEnum::Wezterm(handle) => handle.read().drain_events(),
         #[cfg(feature = "backend-libvtermrs")]
         TermHandleEnum::Libvtermrs(handle) => handle.read().drain_events(),
+        #[cfg(feature = "backend-alacritty")]
+        TermHandleEnum::Alacritty(handle) => handle.read().drain_events(),
     };
 
     if events.is_empty() {
@@ -1554,6 +1667,23 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                     backend.clear_damage();
                 }
             }
+            #[cfg(feature = "backend-alacritty")]
+            TermHandleEnum::Alacritty(handle) => {
+                let term = handle.read();
+                let mut backend = term.backend.write();
+                let damage = backend.get_damage();
+                if damage.is_full_redraw {
+                    let scrollback = term.scrollback.read();
+                    let mut renderer = term.renderer.lock();
+                    renderer.render_and_flush_with_scrollback(
+                        env,
+                        &*backend,
+                        &scrollback,
+                        &damage,
+                    )?;
+                    backend.clear_damage();
+                }
+            }
         }
     }
 
@@ -1589,6 +1719,12 @@ fn set_size<'a>(env: &'a Env, term_handle: Value<'a>, rows: i64, cols: i64) -> R
         }
         #[cfg(feature = "backend-libvtermrs")]
         TermHandleEnum::Libvtermrs(handle) => {
+            let mut term = handle.write();
+            term.resize(rows as u16, cols as u16)?;
+            term.renderer.lock().handle_resize(rows);
+        }
+        #[cfg(feature = "backend-alacritty")]
+        TermHandleEnum::Alacritty(handle) => {
             let mut term = handle.write();
             term.resize(rows as u16, cols as u16)?;
             term.renderer.lock().handle_resize(rows);
@@ -1648,6 +1784,12 @@ fn debug_row_cells<'a>(env: &'a Env, term_handle: Value<'a>, row: i64) -> Result
             let backend = term.backend.read();
             backend.get_screen_rows_batch(row as u16, row as u16 + 1)
         }
+        #[cfg(feature = "backend-alacritty")]
+        TermHandleEnum::Alacritty(handle) => {
+            let term = handle.read();
+            let backend = term.backend.read();
+            backend.get_screen_rows_batch(row as u16, row as u16 + 1)
+        }
     };
 
     if cells.is_empty() {
@@ -1700,6 +1842,13 @@ fn get_prerendered_frame<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Val
         }
         #[cfg(feature = "backend-libvtermrs")]
         TermHandleEnum::Libvtermrs(handle) => {
+            let term = handle.read();
+            let backend = term.backend.read();
+            let renderer = term.renderer.lock();
+            renderer.prerender_frame(&*backend)
+        }
+        #[cfg(feature = "backend-alacritty")]
+        TermHandleEnum::Alacritty(handle) => {
             let term = handle.read();
             let backend = term.backend.read();
             let renderer = term.renderer.lock();
@@ -1820,6 +1969,11 @@ fn redraw_diff<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
             let term = handle.read();
             do_redraw_diff_impl(env, &term)
         }
+        #[cfg(feature = "backend-alacritty")]
+        TermHandleEnum::Alacritty(handle) => {
+            let term = handle.read();
+            do_redraw_diff_impl(env, &term)
+        }
     }
 }
 
@@ -1911,6 +2065,11 @@ fn redraw_char_diff<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a
             let term = handle.read();
             do_redraw_char_diff_impl(env, &term)
         }
+        #[cfg(feature = "backend-alacritty")]
+        TermHandleEnum::Alacritty(handle) => {
+            let term = handle.read();
+            do_redraw_char_diff_impl(env, &term)
+        }
     }
 }
 
@@ -1991,6 +2150,11 @@ fn set_channel<'a>(
         }
         #[cfg(feature = "backend-libvtermrs")]
         TermHandleEnum::Libvtermrs(handle) => {
+            let term = handle.read();
+            term.event_channel.set_channel_fd(fd);
+        }
+        #[cfg(feature = "backend-alacritty")]
+        TermHandleEnum::Alacritty(handle) => {
             let term = handle.read();
             term.event_channel.set_channel_fd(fd);
         }
@@ -2136,6 +2300,11 @@ fn encode_mouse_event<'a>(
             let term = handle.read();
             term.encode_mouse_event(&event)
         }
+        #[cfg(feature = "backend-alacritty")]
+        TermHandleEnum::Alacritty(handle) => {
+            let term = handle.read();
+            term.encode_mouse_event(&event)
+        }
     };
 
     if encoded.is_empty() {
@@ -2169,6 +2338,11 @@ fn get_mouse_mode<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>>
         }
         #[cfg(feature = "backend-libvtermrs")]
         TermHandleEnum::Libvtermrs(handle) => {
+            let term = handle.read();
+            term.mouse_mode()
+        }
+        #[cfg(feature = "backend-alacritty")]
+        TermHandleEnum::Alacritty(handle) => {
             let term = handle.read();
             term.mouse_mode()
         }
@@ -2231,6 +2405,11 @@ fn set_mouse_mode<'a>(
             let term = handle.read();
             term.set_mouse_mode(mode as u16, enabled);
         }
+        #[cfg(feature = "backend-alacritty")]
+        TermHandleEnum::Alacritty(handle) => {
+            let term = handle.read();
+            term.set_mouse_mode(mode as u16, enabled);
+        }
     }
 
     env.intern("t")
@@ -2280,9 +2459,123 @@ fn encode_clipboard_response<'a>(
             let interceptor = term.interceptor.lock();
             interceptor.encode_clipboard_response(&sel, &data)
         }
+        #[cfg(feature = "backend-alacritty")]
+        TermHandleEnum::Alacritty(handle) => {
+            let term = handle.read();
+            let interceptor = term.interceptor.lock();
+            interceptor.encode_clipboard_response(&sel, &data)
+        }
     };
 
     String::from_utf8_lossy(&response)
         .into_owned()
         .into_lisp(env)
+}
+
+/// Returns a list of available backends compiled into this module.
+/// Each backend is returned as a symbol (e.g., 'libvterm, 'wezterm, 'ghostty, 'alacritty, 'libvtermrs).
+/// This allows Elisp to query which backends are available at runtime.
+#[defun]
+fn available_backends<'a>(env: &'a Env) -> Result<Value<'a>> {
+    let mut backends = Vec::new();
+
+    // libvterm (C) is always available as fallback on Unix
+    #[cfg(all(unix, feature = "backend-libvterm"))]
+    backends.push(env.intern("libvterm")?);
+
+    // libvtermrs (Rust) - available on all platforms
+    #[cfg(feature = "backend-libvtermrs")]
+    backends.push(env.intern("libvtermrs")?);
+
+    // wezterm - available on all platforms (pure Rust)
+    #[cfg(feature = "backend-wezterm")]
+    backends.push(env.intern("wezterm")?);
+
+    // ghostty - available on Unix only (requires Zig)
+    #[cfg(all(unix, feature = "backend-ghostty"))]
+    backends.push(env.intern("ghostty")?);
+
+    // alacritty - available on all platforms (pure Rust)
+    #[cfg(feature = "backend-alacritty")]
+    backends.push(env.intern("alacritty")?);
+
+    env.call("list", &backends)
+}
+
+/// Returns the current operating system as a symbol.
+/// Possible values: 'linux, 'macos, 'windows, 'unix, 'unknown
+#[defun]
+fn current_os<'a>(env: &'a Env) -> Result<Value<'a>> {
+    #[cfg(target_os = "linux")]
+    return env.intern("linux");
+
+    #[cfg(target_os = "macos")]
+    return env.intern("macos");
+
+    #[cfg(target_os = "windows")]
+    return env.intern("windows");
+
+    #[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
+    return env.intern("unix");
+
+    #[cfg(not(any(unix, windows)))]
+    return env.intern("unknown");
+}
+
+/// Returns the default backend for the current OS.
+/// - Unix (Linux/macOS): libvtermrs (if available), otherwise wezterm
+/// - Windows: wezterm (if available), otherwise alacritty
+/// Note: libvtermrs uses C FFI and is not verified on Windows
+#[defun]
+fn default_backend<'a>(env: &'a Env) -> Result<Value<'a>> {
+    #[cfg(unix)]
+    {
+        #[cfg(feature = "backend-libvtermrs")]
+        return env.intern("libvtermrs");
+
+        #[cfg(all(not(feature = "backend-libvtermrs"), feature = "backend-wezterm"))]
+        return env.intern("wezterm");
+
+        #[cfg(all(
+            not(feature = "backend-libvtermrs"),
+            not(feature = "backend-wezterm"),
+            feature = "backend-ghostty"
+        ))]
+        return env.intern("ghostty");
+
+        #[cfg(all(
+            not(feature = "backend-libvtermrs"),
+            not(feature = "backend-wezterm"),
+            not(feature = "backend-ghostty"),
+            feature = "backend-alacritty"
+        ))]
+        return env.intern("alacritty");
+
+        #[cfg(all(
+            not(feature = "backend-libvtermrs"),
+            not(feature = "backend-wezterm"),
+            not(feature = "backend-ghostty"),
+            not(feature = "backend-alacritty")
+        ))]
+        return env.intern("libvterm");
+    }
+
+    #[cfg(windows)]
+    {
+        // Windows: prefer pure Rust backends (wezterm, alacritty)
+        // libvtermrs uses C FFI and is not verified on Windows
+        #[cfg(feature = "backend-wezterm")]
+        return env.intern("wezterm");
+
+        #[cfg(all(not(feature = "backend-wezterm"), feature = "backend-alacritty"))]
+        return env.intern("alacritty");
+
+        #[cfg(all(not(feature = "backend-wezterm"), not(feature = "backend-alacritty")))]
+        return Err(anyhow::anyhow!(
+            "No Windows-compatible backend available. Enable backend-wezterm or backend-alacritty."
+        ));
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    return Err(anyhow::anyhow!("Unsupported operating system"));
 }

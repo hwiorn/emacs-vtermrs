@@ -312,6 +312,77 @@ mod backend_scrollback_tests {
         }
     }
 
+    #[cfg(feature = "backend-alacritty")]
+    mod alacritty_tests {
+        use super::*;
+        use crate::backend::alacritty::AlacrittyBackend;
+
+        #[test]
+        fn test_alacritty_scrollback_events() {
+            let mut backend = AlacrittyBackend::new(ROWS, COLS).unwrap();
+            let event_channel = create_event_channel();
+            backend.set_event_sender(event_channel.sender());
+
+            let output = generate_scrollback_output(50, ROWS);
+            backend.process_input(&output).unwrap();
+
+            let events = event_channel.drain();
+            let scrollback_count = count_scrollback_lines(&events);
+
+            assert!(
+                scrollback_count >= 50,
+                "Should have at least 50 scrollback lines, got {}",
+                scrollback_count
+            );
+        }
+
+        #[test]
+        fn test_alacritty_large_output() {
+            let mut backend = AlacrittyBackend::new(ROWS, COLS).unwrap();
+            let event_channel = create_event_channel();
+            backend.set_event_sender(event_channel.sender());
+
+            let output = generate_scrollback_output(500, ROWS);
+            backend.process_input(&output).unwrap();
+
+            let events = event_channel.drain();
+            let scrollback_count = count_scrollback_lines(&events);
+
+            assert!(
+                scrollback_count >= 500,
+                "Should have at least 500 scrollback lines, got {}",
+                scrollback_count
+            );
+        }
+
+        #[test]
+        fn test_alacritty_scrollback_content() {
+            let mut backend = AlacrittyBackend::new(ROWS, COLS).unwrap();
+            let event_channel = create_event_channel();
+            backend.set_event_sender(event_channel.sender());
+
+            let output = generate_scrollback_output(100, ROWS);
+            backend.process_input(&output).unwrap();
+
+            let events = event_channel.drain();
+            let scrollback_lines = extract_scrollback_lines(&events);
+            let lines: Vec<String> = scrollback_lines
+                .iter()
+                .map(|line| line.cells.iter().map(|c| c.char()).collect::<String>())
+                .collect();
+
+            assert!(!lines.is_empty(), "Should have scrollback lines");
+
+            for line in lines.iter() {
+                assert!(
+                    line.trim().starts_with("LINE-"),
+                    "Each line should start with 'LINE-', got '{}'",
+                    line.trim()
+                );
+            }
+        }
+    }
+
     #[cfg(feature = "backend-libvterm")]
     mod integration_tests {
         use super::*;

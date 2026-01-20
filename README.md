@@ -13,14 +13,30 @@
 </p>
 
 <p align="center">
+  <a href="#quick-start">Quick Start</a> •
   <a href="#features">Features</a> •
   <a href="#installation">Installation</a> •
   <a href="#usage">Usage</a> •
   <a href="#backends">Backends</a> •
-  <a href="#benchmarks">Benchmarks</a>
+  <a href="#benchmarks">Benchmarks</a> •
+  <a href="#contributing">Contributing</a>
 </p>
 
 ---
+
+## Quick Start
+
+```bash
+# 1. Build (no Zig required)
+cargo build --release --no-default-features --features "backend-libvtermrs,backend-wezterm,backend-alacritty"
+
+# 2. Add to Emacs config
+echo '(add-to-list '\''load-path "/path/to/emacs-vtermrs")' >> ~/.emacs.d/init.el
+echo '(require '\''vtermrs)' >> ~/.emacs.d/init.el
+
+# 3. Run in Emacs
+# M-x vtermrs
+```
 
 ## Overview
 
@@ -105,21 +121,24 @@ See [docs/SCROLLBACK_FIX.md](docs/SCROLLBACK_FIX.md) for details on the scrollba
 
 ### Requirements
 
-- Emacs 28+ (for `open_channel` support)
+- Emacs 27+ (Emacs 28+ recommended for `open_channel` support)
 - Rust 1.70+
-- For ghostty backend: Zig 0.15.2
+- Optional: Zig 0.15.2 (for ghostty backend)
 
 ### Building
 
 ```bash
-# Default (libvtermrs + wezterm + ghostty)
-cargo build --release
+# Recommended (libvtermrs + wezterm + alacritty, no Zig required)
+cargo build --release --no-default-features --features "backend-libvtermrs,backend-wezterm,backend-alacritty"
 
-# Without ghostty (no Zig required)
-cargo build --release --no-default-features --features "backend-libvtermrs,backend-wezterm"
+# With ghostty backend (requires Zig 0.15.2)
+ZIG=/path/to/zig cargo build --release --features "backend-ghostty"
 
-# With ghostty (requires Zig 0.15.2)
-ZIG=/path/to/zig cargo build --release
+# Build session server binary
+cargo build --release --bin vtermrs --no-default-features --features "backend-libvtermrs,backend-wezterm"
+
+# Cross-compile for all platforms
+./scripts/build-cross.sh
 ```
 
 ### Emacs Configuration
@@ -131,8 +150,13 @@ ZIG=/path/to/zig cargo build --release
 ;; Load the module
 (require 'vtermrs)
 
-;; Optional: Select backend (default: libvtermrs)
-(setq vtermrs-backend 'wezterm)  ; or 'libvtermrs, 'ghostty, 'alacritty
+;; Optional: Select backend (default: auto-detect)
+(setq vtermrs-backend nil)  ; Auto-detect (recommended)
+;; Or specify explicitly:
+;; (setq vtermrs-backend 'libvtermrs)  ; or 'wezterm, 'ghostty, 'alacritty
+
+;; Query available backends
+(vtermrs-available-backends)  ; => (libvtermrs wezterm alacritty)
 ```
 
 ## Usage
@@ -145,6 +169,25 @@ M-x vtermrs
 C-u M-x vtermrs
 ```
 
+### Migrating from emacs-libvterm
+
+If you're already using `emacs-libvterm`, you can use the compatibility layer for a gradual migration:
+
+```elisp
+;; Load vtermrs with compatibility layer
+(require 'vtermrs-compat)
+
+;; Now M-x vterm uses vtermrs backend
+M-x vterm
+```
+
+The `vtermrs-compat.el` package provides:
+- `vterm` command that uses vtermrs backend
+- Aliases for common functions: `vterm-mode`, `vterm-send-key`, `vterm-send-string`, `vterm-send-return`
+- Compatibility bindings for `vterm--*` internal helpers used by existing configurations
+
+This allows you to keep your existing keybindings and configurations while using the faster Rust backend.
+
 ### Key Bindings
 
 | Key | Action |
@@ -152,6 +195,30 @@ C-u M-x vtermrs
 | `C-c C-t` | Toggle copy mode |
 | `C-c C-k` | Send C-k |
 | `C-c C-c` | Send C-c |
+
+### Session Management
+
+vtermrs includes a standalone session server (`vtermrs`) that manages terminal sessions independently of Emacs, similar to tmux/screen:
+
+```bash
+# Build the session server
+cargo build --bin vtermrs --release --no-default-features --features "backend-libvtermrs,backend-wezterm"
+
+# Run the server
+./target/release/vtermrs
+
+# In Emacs, enable session management
+(setq vtermrs-enable-session-management t)
+(setq vtermrs-session-backend 'server)  ; or 'auto to detect
+```
+
+**Features:**
+- Sessions survive Emacs crashes
+- Attach/detach from sessions
+- PTY management via `portable-pty`
+- Unix socket IPC (JSON protocol)
+
+See [docs/SESSION_MANAGEMENT.md](docs/SESSION_MANAGEMENT.md) for detailed documentation.
 
 ## Backends
 
@@ -163,18 +230,37 @@ C-u M-x vtermrs
 | **alacritty** | Best large_output (no Zig) | ✅ Production | Pure Rust, alacritty_terminal 0.25 |
 | **libvterm(C)** | Baseline | ✅ Production | Original C library, requires C build toolchain |
 
-**Why libvtermrs(Rust) over libvterm(C)?** libvtermrs is the default backend because it eliminates C build dependencies, provides memory safety guarantees through Rust's ownership system, and includes O(1) scroll optimization that outperforms the original C implementation.
+### Platform Support
+
+| Backend | Linux | macOS | Windows | Notes |
+|---------|:-----:|:-----:|:-------:|-------|
+| **libvtermrs** | ✅ | ✅ | ⚠️ | C FFI, not verified on Windows |
+| **wezterm** | ✅ | ✅ | ✅ | Pure Rust, recommended for Windows |
+| **alacritty** | ✅ | ✅ | ✅ | Pure Rust |
+| **ghostty** | ✅ | ✅ | ❌ | Requires Zig 0.15.2, Unix only |
+| **libvterm** | ✅ | ✅ | ❌ | C library, Unix only |
+
+**Default Backend:**
+- **Unix (Linux/macOS)**: `libvtermrs` → `wezterm` → `ghostty` → `alacritty`
+- **Windows**: `wezterm` → `alacritty` (pure Rust only)
+
+The backend is auto-selected at runtime. Set `vtermrs-backend` to `nil` (default) for automatic selection.
+
+**Why libvtermrs(Rust) over libvterm(C)?** libvtermrs is the default backend on Unix because it eliminates C build dependencies, provides memory safety guarantees through Rust's ownership system, and includes O(1) scroll optimization that outperforms the original C implementation.
 
 **Note**: `backend-libvterm` and `backend-libvtermrs` cannot be enabled simultaneously due to FFI symbol conflicts. See [AGENTS.md](AGENTS.md#why-libvtermc-and-libvtermrsrust-cannot-coexist) for details.
 
 ### Backend Selection
 
 ```elisp
-;; In your init.el
+;; Auto-detect (recommended)
+(setq vtermrs-backend nil)
+
+;; Or specify explicitly
 (setq vtermrs-backend 'wezterm)
 
-;; Or dynamically
-(vtermrs-set-backend 'ghostty)
+;; Query available backends
+(vtermrs-available-backends)  ; => (libvtermrs wezterm alacritty)
 ```
 
 ## Benchmarks
@@ -183,14 +269,14 @@ C-u M-x vtermrs
 
 | Metric | libvtermrs (Rust) | wezterm | alacritty |
 |--------|-------------------|---------|-----------|
-| process_input | **447K ops/s** | 398K ops/s | 236K ops/s |
-| large_output | 21.6 MB/s | 19.5 MB/s | **25.6 MB/s** |
-| resize | **42.5M ops/s** | 323K ops/s | 2.7K ops/s |
-| get_rows_batch | 33.8K ops/s | **56.4K ops/s** | 35.6K ops/s |
-| korean_output | **31.4 MB/s** | 20.0 MB/s | 16.3 MB/s |
-| prerender_frame | 6.8K ops/s | **9.7K ops/s** | 8.8K ops/s |
+| process_input | **518K ops/s** | 380K ops/s | 238K ops/s |
+| large_output | 18.7 MB/s | 17.7 MB/s | **23.3 MB/s** |
+| resize | **53.6M ops/s** | 304K ops/s | 2.3K ops/s |
+| get_rows_batch | 25.4K ops/s | **56.3K ops/s** | 36.2K ops/s |
+| korean_output | **31.5 MB/s** | 18.6 MB/s | 13.6 MB/s |
+| prerender_frame | 7.1K ops/s | **9.7K ops/s** | 7.9K ops/s |
 
-**Note**: libvtermrs(Rust) is now the default backend after O(1) scroll optimization. ghostty backend requires Zig 0.15.2.
+**Note**: libvtermrs(Rust) is the default backend on Unix after O(1) scroll optimization. ghostty backend requires Zig 0.15.2.
 
 ### OSC Interceptor Performance
 
@@ -236,7 +322,41 @@ C-u M-x vtermrs
 
 ## Contributing
 
-Contributions are welcome! Please see [AGENTS.md](AGENTS.md) for detailed architecture documentation and [TODO.md](TODO.md) for the roadmap.
+Contributions are welcome! Here's how to get started:
+
+### Development Setup
+
+```bash
+# Clone the repository
+git clone https://github.com/yourusername/emacs-vtermrs.git
+cd emacs-vtermrs
+
+# Build with all backends
+cargo build --release --no-default-features --features "backend-libvtermrs,backend-wezterm,backend-alacritty"
+
+# Run tests
+cargo test --no-default-features --features "backend-libvtermrs,backend-wezterm,backend-alacritty" --lib
+./run_test.sh  # ERT tests
+
+# Run benchmarks
+cargo build --release --bin backend_bench
+./target/release/backend_bench
+```
+
+### Documentation
+
+- **[AGENTS.md](AGENTS.md)**: Detailed architecture, implementation status, and development guide
+- **[docs/OPTIMIZATION.md](docs/OPTIMIZATION.md)**: Rendering optimization details
+- **[docs/SESSION_MANAGEMENT.md](docs/SESSION_MANAGEMENT.md)**: Session management implementation
+- **[docs/SCROLLBACK_FIX.md](docs/SCROLLBACK_FIX.md)**: Scrollback implementation details
+- **[docs/MULTI_VTERM_PLAN.md](docs/MULTI_VTERM_PLAN.md)**: Multi-vterm support roadmap
+
+### Adding Features
+
+See [AGENTS.md](AGENTS.md) for:
+- Adding a new VT backend
+- Adding a new terminal protocol (OSC/APC/DCS)
+- Performance optimization guidelines
 
 ## License
 

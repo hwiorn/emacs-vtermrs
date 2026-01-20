@@ -1,4 +1,4 @@
-//! vtermrs-session-server: Session management server for vtermrs
+//! vtermrs: Session management server for vtermrs
 //!
 //! This server manages terminal sessions independently of Emacs,
 //! allowing sessions to survive Emacs crashes and be shared across

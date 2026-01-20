@@ -12,9 +12,18 @@ TARGETS=(
     "aarch64-apple-darwin"
     "x86_64-pc-windows-gnu"
     "x86_64-pc-windows-msvc"
+    "aarch64-pc-windows-msvc"
 )
 
-FEATURES="backend-libvtermrs,backend-wezterm"
+# Default features for Unix (no ghostty to avoid Zig dependency)
+FEATURES_UNIX="backend-libvtermrs,backend-wezterm,backend-alacritty"
+# Windows-only features (pure Rust backends only)
+FEATURES_WINDOWS="backend-wezterm,backend-alacritty"
+# To include ghostty on Unix: --features "backend-libvtermrs,backend-wezterm,backend-ghostty"
+# Requires: ZIG=/path/to/zig environment variable
+
+# Default to Unix features (will be overridden per-target)
+FEATURES="$FEATURES_UNIX"
 
 usage() {
     cat <<EOF
@@ -33,10 +42,14 @@ TARGETS:
     ${TARGETS[@]}
 
 EXAMPLES:
-    $0                                          # Build all targets in release mode
-    $0 --target x86_64-unknown-linux-musl      # Build specific target
-    $0 --debug                                  # Build all targets in debug mode
-    $0 --features backend-libvtermrs           # Build with specific features
+    $0                                                    # Build all targets in release mode
+    $0 --target x86_64-unknown-linux-musl                # Build specific target
+    $0 --debug                                            # Build all targets in debug mode
+    $0 --features backend-libvtermrs,backend-ghostty     # Build with ghostty backend (requires Zig)
+
+NOTES:
+    - ghostty backend requires Zig 0.15.2: ZIG=/path/to/zig $0 --features "backend-libvtermrs,backend-wezterm,backend-ghostty"
+    - Windows ARM (aarch64-pc-windows-msvc) requires Windows 11 ARM64 host or cargo-xwin
 
 EOF
 }
@@ -145,10 +158,15 @@ build_target() {
     local target=$1
     local mode=$2
     
+    local target_features="$FEATURES"
+    if [[ "$target" == *"-windows-"* ]]; then
+        target_features="$FEATURES_WINDOWS"
+    fi
+    
     echo ""
     echo "=========================================="
     echo "Building for: $target ($mode)"
-    echo "Features: $FEATURES"
+    echo "Features: $target_features"
     echo "=========================================="
     
     install_rust_target "$target"
@@ -158,7 +176,7 @@ build_target() {
         "build"
         "--target" "$target"
         "--no-default-features"
-        "--features" "$FEATURES"
+        "--features" "$target_features"
     )
     
     if [[ "$mode" == "release" ]]; then
@@ -202,15 +220,15 @@ build_target() {
         echo "==> Copied: $output_dir/emacs_vtermrs.dll"
     fi
     
-    if [[ -f "$binary_dir/vtermrs-session-server" ]]; then
-        cp "$binary_dir/vtermrs-session-server" "$output_dir/"
-        echo "==> Copied: $output_dir/vtermrs-session-server"
-    fi
-    
-    if [[ -f "$binary_dir/vtermrs-session-server.exe" ]]; then
-        cp "$binary_dir/vtermrs-session-server.exe" "$output_dir/"
-        echo "==> Copied: $output_dir/vtermrs-session-server.exe"
-    fi
+if [[ -f "$binary_dir/vtermrs" ]]; then
+cp "$binary_dir/vtermrs" "$output_dir/"
+echo "==> Copied: $output_dir/vtermrs"
+fi
+
+if [[ -f "$binary_dir/vtermrs.exe" ]]; then
+cp "$binary_dir/vtermrs.exe" "$output_dir/"
+echo "==> Copied: $output_dir/vtermrs.exe"
+fi
     
     echo "==> Build complete: $target"
 }
