@@ -4046,8 +4046,7 @@ mod unicode_tests {
         [
             "test_utf8_split_2byte",
             "test_utf8_split_4byte",
-            "test_cursor_beyond_screen",
-            "test_sgr_underline_styles_values"
+            "test_cursor_beyond_screen"
         ]
     );
 
