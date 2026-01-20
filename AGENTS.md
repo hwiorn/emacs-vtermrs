@@ -145,8 +145,13 @@ cargo build --no-default-features --features "backend-libvtermrs,backend-wezterm
 | Feature | Effort | Description |
 |---------|--------|-------------|
 | Windows support | 8hr+ | PTY alternatives needed |
-| Kitty remote control | 8hr+ | Window/layout management protocol |
 | Session management | 8hr+ | Detach/attach with `diss` crate |
+
+### Not Applicable
+
+| Feature | Reason |
+|---------|--------|
+| Kitty remote control | Protocol for controlling Kitty app externally, not a terminal emulator feature |
 
 ---
 
