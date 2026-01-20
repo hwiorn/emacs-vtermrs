@@ -106,7 +106,7 @@ cargo build --no-default-features --features "backend-libvtermrs,backend-wezterm
 | OSC 52 | ✅ | Clipboard |
 | OSC 133 | ✅ | Shell integration |
 | OSC 1337 | ✅ | iTerm2 images/files |
-| Kitty Graphics | ✅ Parsing | Elisp rendering TODO |
+| Kitty Graphics | ✅ | APC G sequences, chunked transfer, Elisp rendering |
 | Kitty Keyboard | ✅ | CSI > u, < u, ? u |
 | Mouse Modes | ✅ | DEC 1000/1002/1003/1006 |
 
@@ -120,7 +120,7 @@ cargo build --no-default-features --features "backend-libvtermrs,backend-wezterm
 | Char-diff rendering | ✅ | similar crate |
 | Pre-rendering | ✅ | Rust prepares frame data |
 | Frame coalescing | ✅ | 144fps default |
-| **Rayon parallel rendering** | ❌ TODO | Dependency added, not used |
+| Rayon parallel rendering | ✅ | `prerender_frame()`, `prerender_diff()` |
 
 ### Other Features
 
@@ -140,27 +140,29 @@ cargo build --no-default-features --features "backend-libvtermrs,backend-wezterm
 
 | Feature | Effort | Description |
 |---------|--------|-------------|
-| **Rayon parallel rendering** | 30min-1hr | `get_screen_rows_batch()` → `par_iter()` → `render_cells_to_hash()` |
-| **Underline style rendering** | 1hr | Map `UnderlineStyle` to Emacs face `:underline (:style wave)` etc. |
-| **Kitty image Elisp rendering** | 2hr | Display parsed images in Emacs buffer |
+| **Underline style rendering** | 1hr | Map `UnderlineStyle` to Emacs face `:underline (:style wave)` etc. Currently only `:underline t` |
+| **Underline color rendering** | 1hr | `:underline (:color "#RGB" :style ...)` - parsed but not rendered |
 
 ### Medium Priority
 
 | Feature | Effort | Description |
 |---------|--------|-------------|
-| CSI 22 J / CSI +T handlers | 1hr | Move screen to scrollback, unscroll |
-| Underline color rendering | 1hr | `:underline (:color "#RGB" :style ...)` |
+| CSI 22 J Elisp handler | 30min | Move screen to scrollback - parsed, Elisp handler TODO |
+| CSI +T Elisp handler | 30min | Unscroll from scrollback - parsed, Elisp handler TODO |
 | Emacs 27 support | 2hr | Timer polling fallback for `open_channel` |
+| Ghostty underline style | 2hr | Currently returns `UnderlineStyle::None` always |
 
 ### Low Priority
 
 | Feature | Effort | Description |
 |---------|--------|-------------|
 | Windows support | 8hr+ | PTY alternatives needed |
-| Kitty shared memory images | 4hr | Large image optimization |
-| Kitty remote control | 8hr+ | Window/layout management |
+| Kitty shared memory images | 4hr | `t=s` transmission mode |
+| Kitty animation frames | 4hr | `a=f` action for animated images |
+| Kitty image composition | 4hr | `a=c` action for composing images |
+| Kitty remote control | 8hr+ | Window/layout management protocol |
 | Sixel graphics | 4hr | Legacy image protocol |
-| Session management (tmux-like) | 8hr+ | Detach/attach with `diss` crate |
+| Session management | 8hr+ | Detach/attach with `diss` crate |
 
 ---
 
