@@ -139,67 +139,48 @@ cargo build --no-default-features --features "backend-libvtermrs,backend-wezterm
 
 ---
 
-## Unimplemented Features
+## Completed Features ✅
 
-### Code-level TODOs
+### Recently Implemented
 
-**Rust (`src/bin/vtermrs-session-server.rs`):**
-- Line 100: Add PTY and backend integration
-- Line 125: Check actual process state (currently hardcoded `alive: true`)
-- Line 212: Get rows/cols from actual PTY (currently hardcoded 24x80)
-- Line 257: Forward input to PTY
-- Line 270: Resize PTY
+**Session Management:**
+- ✅ vtermrs-session-server PTY integration (portable-pty)
+- ✅ Unix socket IPC in vtermrs.el (JSON protocol)
+- ✅ Session create/attach/detach/list/kill operations
+- ✅ Process state tracking (alive/dead detection)
+- ✅ PTY resize support
 
-**Rust (`src/backend/libvtermrs.rs`):**
-- Line 76: Implement default color setting for libvtermrs backend
+**Backend Improvements:**
+- ✅ libvtermrs default colors (VTermColor::rgb API)
+- ✅ Resize callback (window-size-change-functions)
 
-**Elisp (`vtermrs.el`):**
-- Lines 1098, 1104, 1110, 1116: Implement actual Unix socket IPC for vtermrs-session-server
+**Build System:**
+- ✅ musl support for Linux (no glibc dependency)
+- ✅ Zig musl configuration for ghostty backend
+- ✅ Cross-compilation build script (scripts/build-cross.sh)
+- ✅ GitHub Actions CI workflow
 
-### Feature Priorities
+**Supported Platforms:**
+- ✅ Linux x86_64 (musl)
+- ✅ Linux aarch64 (musl)
+- ✅ macOS x86_64
+- ✅ macOS aarch64 (Apple Silicon)
 
-#### Medium Priority (11-17hr total)
+## Remaining Features
 
-| Feature | Effort | Status | Description |
-|---------|--------|--------|-------------|
-| vtermrs-session-server PTY | 8-12hr | 🟡 | PTY integration for native session server (server binary exists, needs PTY) |
-| libvtermrs default colors | 1-2hr | ⏳ | Default fg/bg color setting |
-| resize callback | 2-3hr | ⏳ | Terminal resize callback handling |
-
-#### Low Priority (10-20hr total)
+### Low Priority
 
 | Feature | Effort | Status | Description |
 |---------|--------|--------|-------------|
 | Windows support | 8-16hr | ⏳ | PTY alternatives (ConPTY), Named pipes, PostMessage |
 | Session naming/grouping | 2-4hr | ⏳ | Advanced session management features |
+| Screen state restoration | 4-6hr | ⏳ | Restore screen/scrollback on session attach |
 
-#### Not Applicable
+### Not Applicable
 
 | Feature | Reason |
 |---------|--------|
 | Kitty remote control | Protocol for controlling Kitty app externally, not a terminal emulator feature |
-
-### Implementation Roadmap
-
-**Phase 1: Session Management Completion (2 weeks)**
-1. vtermrs-session-server PTY integration (8-12hr)
-   - Integrate `portable-pty` crate
-   - Create VT backend instances per session
-   - Implement PTY ↔ Backend data flow
-   - Add session state restoration (screen, scrollback)
-2. Elisp Unix socket IPC (4-6hr)
-   - Implement JSON protocol client
-   - Connect session list/attach/detach to server
-
-**Phase 2: Backend Polish (1 week)**
-3. libvtermrs default colors (1-2hr)
-4. resize callback (2-3hr)
-
-**Phase 3: Platform Expansion (optional)**
-5. Windows support (8-16hr)
-6. Session naming/grouping (2-4hr)
-
-**Total estimated effort:** 23-40 hours
 
 ---
 

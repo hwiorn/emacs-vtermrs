@@ -27,18 +27,18 @@
 
 ## Medium Priority
 
-### vtermrs-session-server PTY 통합
-네이티브 세션 서버 완성을 위한 PTY 통합.
-- `src/bin/vtermrs-session-server.rs`의 TODO 항목 구현
-- `portable-pty` 통합
-- VT backend 인스턴스 생성
-- PTY ↔ Backend 데이터 흐름
+### ✅ vtermrs-session-server PTY 통합
+**해결됨**: `portable-pty` 통합 완료.
+- PTY 생성 및 프로세스 spawn
+- 입력/출력 처리
+- 크기 조정 지원
+- 프로세스 상태 추적
 
-### libvtermrs 기본 색상 설정
-`src/backend/libvtermrs.rs` line 76 구현.
+### ✅ libvtermrs 기본 색상 설정
+**해결됨**: `VTermColor::rgb` API 사용.
 
-### resize callback 구현
-터미널 크기 변경 시 콜백 처리.
+### ✅ resize callback 구현
+**해결됨**: `window-size-change-functions` 훅 사용.
 
 ## Low Priority
 
