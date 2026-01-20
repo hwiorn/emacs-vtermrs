@@ -133,16 +133,11 @@ cargo build --no-default-features --features "backend-libvtermrs,backend-wezterm
 | Image storage | ✅ | Chunked, FIFO eviction, 64KB threshold |
 | SIMD base64 | ✅ | base64-simd, 8-9 GB/sec |
 | SIMD hex | ✅ | faster-hex |
+| Async event channel | ✅ | Emacs 28+ `open_channel`, instant OSC event notification |
 
 ---
 
 ## TODO: Unimplemented Features
-
-### Medium Priority
-
-| Feature | Effort | Description |
-|---------|--------|-------------|
-| Emacs 28+ async channel | 2hr | Use `open_channel` for instant event notification (currently uses timer polling) |
 
 ### Low Priority
 

@@ -119,6 +119,14 @@ Set to 0 to disable frame coalescing."
   :type 'integer
   :group 'vtermrs)
 
+(defcustom vtermrs-use-async-channel t
+  "Use async channel for event notification on Emacs 28+.
+When non-nil and running on Emacs 28+, use `open_channel' for
+instant event notification instead of timer polling.
+This reduces CPU usage and improves responsiveness."
+  :type 'boolean
+  :group 'vtermrs)
+
 (defcustom vtermrs-render-method 'char-diff
   "Rendering method to use.
 - `normal': Full redraw (most compatible)
@@ -201,7 +209,10 @@ Currently only libvterm is fully supported."
   "The shell process.")
 
 (defvar-local vtermrs--pipe-process nil
-  "Pipe process for async notifications.")
+  "Pipe process for async notifications from Rust module.")
+
+(defvar-local vtermrs--use-channel nil
+  "Non-nil if using async channel instead of timer polling.")
 
 (defvar-local vtermrs--render-timer nil
   "Timer for coalesced rendering.")
@@ -269,6 +280,40 @@ ARGS is ignored (for compatibility)."
 (defun vtermrs--invalidate ()
   "Schedule a redraw of the terminal."
   (vtermrs--schedule-render))
+
+;;; ============================================================
+;;; Async Channel (Emacs 28+)
+;;; ============================================================
+
+(defun vtermrs--async-channel-available-p ()
+  "Return non-nil if async channel is available (Emacs 28+)."
+  (and vtermrs-use-async-channel
+       (>= emacs-major-version 28)))
+
+(defun vtermrs--pipe-filter (_proc output)
+  "Process filter for pipe process notifications.
+OUTPUT is ignored; we just use this as a signal to render."
+  (ignore output)
+  (when (and vtermrs--term (buffer-live-p (current-buffer)))
+    (vtermrs--schedule-render)))
+
+(defun vtermrs--setup-async-channel ()
+  "Set up async channel for event notification.
+Returns non-nil if successful."
+  (when (vtermrs--async-channel-available-p)
+    (condition-case err
+        (let ((pipe (make-pipe-process
+                     :name "vtermrs-pipe"
+                     :buffer nil
+                     :filter #'vtermrs--pipe-filter
+                     :noquery t)))
+          (vtermrs--set-channel vtermrs--term pipe)
+          (setq vtermrs--pipe-process pipe
+                vtermrs--use-channel t)
+          t)
+      (error
+       (message "vtermrs: async channel setup failed: %s" (error-message-string err))
+       nil))))
 
 ;;; ============================================================
 ;;; Frame Coalescing
@@ -769,6 +814,9 @@ With prefix ARG, prompt for shell command."
       (message "vtermrs: Creating terminal %dx%d" width height)
       (let ((term (vtermrs--new height width vtermrs-max-scrollback nil nil nil nil nil)))
         (setq vtermrs--term term)
+        ;; Set up async channel for Emacs 28+ (before starting shell process)
+        (when (vtermrs--setup-async-channel)
+          (message "vtermrs: Using async channel for event notification"))
         (let ((proc (make-process
                      :name "vtermrs"
                      :buffer buf
