@@ -133,25 +133,73 @@ cargo build --no-default-features --features "backend-libvtermrs,backend-wezterm
 | Virtual scrollback | ✅ | Lazy load, sliding window |
 | Image storage | ✅ | Chunked, FIFO eviction, 64KB threshold |
 | SIMD base64 | ✅ | base64-simd, 8-9 GB/sec |
-| SIMD hex | ✅ | faster-hex |
-| Async event channel | ✅ | Emacs 28+ `open_channel`, instant OSC event notification |
+| LUT hex parsing | ✅ | LUT-based, 33333M ops/sec for color parsing |
+| Async event channel | ✅ | Emacs 27+ (timer polling), Emacs 28+ (`open_channel`) |
+| Session management | 🟡 | tmux/Zellij ✅, vtermrs-session-server (PTY pending) |
 
 ---
 
-## TODO: Unimplemented Features
+## Unimplemented Features
 
-### Low Priority
+### Code-level TODOs
 
-| Feature | Effort | Description |
-|---------|--------|-------------|
-| Windows support | 8hr+ | PTY alternatives needed |
-| Session management | 8hr+ | Detach/attach with `diss` crate |
+**Rust (`src/bin/vtermrs-session-server.rs`):**
+- Line 100: Add PTY and backend integration
+- Line 125: Check actual process state (currently hardcoded `alive: true`)
+- Line 212: Get rows/cols from actual PTY (currently hardcoded 24x80)
+- Line 257: Forward input to PTY
+- Line 270: Resize PTY
 
-### Not Applicable
+**Rust (`src/backend/libvtermrs.rs`):**
+- Line 76: Implement default color setting for libvtermrs backend
+
+**Elisp (`vtermrs.el`):**
+- Lines 1098, 1104, 1110, 1116: Implement actual Unix socket IPC for vtermrs-session-server
+
+### Feature Priorities
+
+#### Medium Priority (11-17hr total)
+
+| Feature | Effort | Status | Description |
+|---------|--------|--------|-------------|
+| vtermrs-session-server PTY | 8-12hr | 🟡 | PTY integration for native session server (server binary exists, needs PTY) |
+| libvtermrs default colors | 1-2hr | ⏳ | Default fg/bg color setting |
+| resize callback | 2-3hr | ⏳ | Terminal resize callback handling |
+
+#### Low Priority (10-20hr total)
+
+| Feature | Effort | Status | Description |
+|---------|--------|--------|-------------|
+| Windows support | 8-16hr | ⏳ | PTY alternatives (ConPTY), Named pipes, PostMessage |
+| Session naming/grouping | 2-4hr | ⏳ | Advanced session management features |
+
+#### Not Applicable
 
 | Feature | Reason |
 |---------|--------|
 | Kitty remote control | Protocol for controlling Kitty app externally, not a terminal emulator feature |
+
+### Implementation Roadmap
+
+**Phase 1: Session Management Completion (2 weeks)**
+1. vtermrs-session-server PTY integration (8-12hr)
+   - Integrate `portable-pty` crate
+   - Create VT backend instances per session
+   - Implement PTY ↔ Backend data flow
+   - Add session state restoration (screen, scrollback)
+2. Elisp Unix socket IPC (4-6hr)
+   - Implement JSON protocol client
+   - Connect session list/attach/detach to server
+
+**Phase 2: Backend Polish (1 week)**
+3. libvtermrs default colors (1-2hr)
+4. resize callback (2-3hr)
+
+**Phase 3: Platform Expansion (optional)**
+5. Windows support (8-16hr)
+6. Session naming/grouping (2-4hr)
+
+**Total estimated effort:** 23-40 hours
 
 ---
 

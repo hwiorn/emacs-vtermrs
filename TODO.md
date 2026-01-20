@@ -20,19 +20,22 @@
 
 ## High Priority
 
-### Emacs 27 Fallback
-`open_channel`은 Emacs 28+에서만 사용 가능. Emacs 27 지원을 위해 timer polling fallback 필요.
-
-**해결 방안:**
-```elisp
-(if (fboundp 'make-pipe-process)
-    ;; Emacs 28+: open_channel 사용
-    (vterm--setup-channel)
-  ;; Emacs 27: timer polling
-  (run-at-time 0 0.01 #'vterm--poll))
-```
+### ✅ Emacs 27 Fallback
+**해결됨**: `vtermrs--async-channel-available-p`에서 Emacs 버전 체크.
+- Emacs 28+: `open_channel` 사용 (즉시 알림)
+- Emacs 27: 자동으로 timer polling 사용 (frame coalescing과 통합)
 
 ## Medium Priority
+
+### vtermrs-session-server PTY 통합
+네이티브 세션 서버 완성을 위한 PTY 통합.
+- `src/bin/vtermrs-session-server.rs`의 TODO 항목 구현
+- `portable-pty` 통합
+- VT backend 인스턴스 생성
+- PTY ↔ Backend 데이터 흐름
+
+### libvtermrs 기본 색상 설정
+`src/backend/libvtermrs.rs` line 76 구현.
 
 ### resize callback 구현
 터미널 크기 변경 시 콜백 처리.
