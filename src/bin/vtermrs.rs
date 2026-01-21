@@ -124,14 +124,24 @@ enum ClientMessage {
 }
 
 /// Serializable cell attributes for Frame protocol
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 struct SerializableCellAttrs {
+    #[serde(rename = "B", skip_serializing_if = "is_false")]
     bold: bool,
+    #[serde(rename = "I", skip_serializing_if = "is_false")]
     italic: bool,
+    #[serde(rename = "U", skip_serializing_if = "is_false")]
     underline: bool,
+    #[serde(rename = "K", skip_serializing_if = "is_false")]
     blink: bool,
+    #[serde(rename = "R", skip_serializing_if = "is_false")]
     reverse: bool,
+    #[serde(rename = "S", skip_serializing_if = "is_false")]
     strikethrough: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 impl From<CellAttrs> for SerializableCellAttrs {
@@ -148,11 +158,17 @@ impl From<CellAttrs> for SerializableCellAttrs {
 }
 
 /// Serializable color for Frame protocol
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(tag = "t")]
 enum SerializableColor {
+    #[serde(rename = "D")]
     Default,
-    Indexed { index: u8 },
+    #[serde(rename = "I")]
+    Indexed {
+        #[serde(rename = "i")]
+        index: u8,
+    },
+    #[serde(rename = "R")]
     Rgb { r: u8, g: u8, b: u8 },
 }
 
@@ -167,19 +183,24 @@ impl From<Color> for SerializableColor {
 }
 
 /// Serializable cell for Frame protocol
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 struct SerializableCell {
-    char: String,
+    #[serde(rename = "c")]
+    char: char, // Single char instead of String to reduce allocations
+    #[serde(rename = "f")]
     fg: SerializableColor,
+    #[serde(rename = "b")]
     bg: SerializableColor,
+    #[serde(rename = "a")]
     attrs: SerializableCellAttrs,
+    #[serde(rename = "w")]
     width: u8,
 }
 
 impl From<Cell> for SerializableCell {
     fn from(cell: Cell) -> Self {
         Self {
-            char: cell.char().to_string(),
+            char: cell.char(),
             fg: cell.fg.into(),
             bg: cell.bg.into(),
             attrs: cell.attrs.into(),
@@ -188,17 +209,38 @@ impl From<Cell> for SerializableCell {
     }
 }
 
-/// Frame data sent to clients
+/// Row with hash for diff detection
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RowData {
+    #[serde(rename = "i")]
+    index: u16,
+    #[serde(rename = "h")]
+    hash: u64,
+    #[serde(rename = "c")]
+    cells: Vec<SerializableCell>,
+}
+
+/// Frame data sent to clients (diff-based)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct FrameData {
-    rows: Vec<Vec<SerializableCell>>,
+    #[serde(rename = "r")]
+    rows: Vec<RowData>,
+    #[serde(rename = "cr")]
     cursor_row: u16,
+    #[serde(rename = "cc")]
     cursor_col: u16,
+    #[serde(rename = "cv")]
     cursor_visible: bool,
+    #[serde(rename = "t", skip_serializing_if = "Option::is_none")]
     title: Option<String>,
+    #[serde(rename = "d", skip_serializing_if = "Option::is_none")]
     directory: Option<String>,
+    #[serde(rename = "nr")]
     num_rows: u16,
+    #[serde(rename = "nc")]
     num_cols: u16,
+    #[serde(rename = "full")]
+    is_full_frame: bool,
 }
 
 /// Terminal events sent to clients
@@ -285,11 +327,12 @@ struct Session {
     rows: u16,
     cols: u16,
     attached_clients: Vec<AttachedClient>,
-    // VT parsing components
     backend: Arc<Mutex<WeztermBackend>>,
     interceptor: Arc<Mutex<OscInterceptor>>,
+    #[allow(dead_code)]
     scrollback: Arc<Mutex<RingScrollback>>,
     pending_events: Arc<Mutex<Vec<TermEvent>>>,
+    row_hashes: Vec<u64>,
 }
 
 impl Session {
@@ -351,6 +394,7 @@ impl Session {
             interceptor: Arc::new(Mutex::new(OscInterceptor::new())),
             scrollback: Arc::new(Mutex::new(RingScrollback::new(10000))),
             pending_events: Arc::new(Mutex::new(Vec::new())),
+            row_hashes: vec![0; rows as usize],
         })
     }
 
@@ -379,8 +423,9 @@ impl Session {
             })
             .context("Failed to resize PTY")?;
 
-        // Resize VT backend
         self.backend.lock().unwrap().resize(rows, cols)?;
+        self.row_hashes.resize(rows as usize, 0);
+        self.row_hashes.fill(0);
 
         Ok(())
     }
@@ -397,20 +442,40 @@ impl Session {
         Ok(())
     }
 
-    fn get_frame(&self) -> FrameData {
+    fn get_frame(&mut self, force_full: bool) -> FrameData {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
         let backend = self.backend.lock().unwrap();
         let cursor = backend.get_cursor();
 
-        let rows: Vec<Vec<SerializableCell>> = (0..self.rows)
-            .map(|row| {
-                (0..self.cols)
-                    .map(|col| backend.get_screen_cell(row, col).into())
-                    .collect()
-            })
-            .collect();
+        let mut changed_rows = Vec::new();
+
+        for row_idx in 0..self.rows {
+            let cells: Vec<SerializableCell> = (0..self.cols)
+                .map(|col| backend.get_screen_cell(row_idx, col).into())
+                .collect();
+
+            let mut hasher = DefaultHasher::new();
+            cells.hash(&mut hasher);
+            let new_hash = hasher.finish();
+
+            let old_hash = self.row_hashes.get(row_idx as usize).copied().unwrap_or(0);
+
+            if force_full || new_hash != old_hash {
+                if let Some(h) = self.row_hashes.get_mut(row_idx as usize) {
+                    *h = new_hash;
+                }
+                changed_rows.push(RowData {
+                    index: row_idx,
+                    hash: new_hash,
+                    cells,
+                });
+            }
+        }
 
         FrameData {
-            rows,
+            rows: changed_rows,
             cursor_row: cursor.row,
             cursor_col: cursor.col,
             cursor_visible: true,
@@ -418,6 +483,7 @@ impl Session {
             directory: backend.get_directory(),
             num_rows: self.rows,
             num_cols: self.cols,
+            is_full_frame: force_full,
         }
     }
 
@@ -496,7 +562,10 @@ impl Server {
                 }
             };
 
-            let mut buf = [0u8; 4096];
+            let mut buf = [0u8; 8192];
+            let mut coalesce_buf = Vec::with_capacity(32768);
+            let mut last_frame_time = std::time::Instant::now();
+            const FRAME_INTERVAL: Duration = Duration::from_micros(6944); // ~144fps
 
             loop {
                 match pty_reader.read(&mut buf) {
@@ -507,46 +576,57 @@ impl Server {
                             &ServerMessage::SessionExit {
                                 session_id: session_id.clone(),
                             },
-                            None, // Send to all clients
+                            None,
                         );
                         break;
                     }
                     Ok(n) => {
                         let data = &buf[..n];
+                        coalesce_buf.extend_from_slice(data);
 
-                        // Process through VT parser
-                        {
+                        let now = std::time::Instant::now();
+                        let should_send_frame = now.duration_since(last_frame_time)
+                            >= FRAME_INTERVAL
+                            || coalesce_buf.len() >= 16384;
+
+                        let (raw_msg, frame_msg) = {
                             let mut sessions_lock = sessions.lock().unwrap();
                             if let Some(session) = sessions_lock.get_mut(&session_id) {
-                                if let Err(e) = session.process_pty_output(data) {
+                                if let Err(e) = session.process_pty_output(&coalesce_buf) {
                                     eprintln!("[vtermrs] Error processing PTY output: {}", e);
                                 }
-                            }
-                        }
 
-                        // Send raw output to CLI clients
-                        broadcast_to_session(
-                            &sessions,
-                            &session_id,
-                            &ServerMessage::Output {
-                                data: data.to_vec(),
-                            },
-                            Some(ClientMode::Raw),
-                        );
+                                let raw = ServerMessage::Output {
+                                    data: coalesce_buf.clone(),
+                                };
 
-                        // Send frame to Emacs clients
-                        let frame_msg = {
-                            let sessions_lock = sessions.lock().unwrap();
-                            if let Some(session) = sessions_lock.get(&session_id) {
-                                let frame = session.get_frame();
-                                let events = session.drain_events();
-                                Some(ServerMessage::Frame { frame, events })
+                                let frame = if should_send_frame {
+                                    let f = session.get_frame(false);
+                                    let events = session.drain_events();
+                                    Some(ServerMessage::Frame { frame: f, events })
+                                } else {
+                                    None
+                                };
+
+                                (Some(raw), frame)
                             } else {
-                                None
+                                (None, None)
                             }
                         };
 
+                        coalesce_buf.clear();
+
+                        if let Some(msg) = raw_msg {
+                            broadcast_to_session(
+                                &sessions,
+                                &session_id,
+                                &msg,
+                                Some(ClientMode::Raw),
+                            );
+                        }
+
                         if let Some(msg) = frame_msg {
+                            last_frame_time = now;
                             broadcast_to_session(
                                 &sessions,
                                 &session_id,
@@ -556,7 +636,44 @@ impl Server {
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
+                        if !coalesce_buf.is_empty() {
+                            let frame_msg = {
+                                let mut sessions_lock = sessions.lock().unwrap();
+                                if let Some(session) = sessions_lock.get_mut(&session_id) {
+                                    if let Err(e) = session.process_pty_output(&coalesce_buf) {
+                                        eprintln!("[vtermrs] Error processing PTY output: {}", e);
+                                    }
+
+                                    broadcast_to_session(
+                                        &sessions,
+                                        &session_id,
+                                        &ServerMessage::Output {
+                                            data: coalesce_buf.clone(),
+                                        },
+                                        Some(ClientMode::Raw),
+                                    );
+
+                                    let f = session.get_frame(false);
+                                    let events = session.drain_events();
+                                    Some(ServerMessage::Frame { frame: f, events })
+                                } else {
+                                    None
+                                }
+                            };
+
+                            coalesce_buf.clear();
+                            last_frame_time = std::time::Instant::now();
+
+                            if let Some(msg) = frame_msg {
+                                broadcast_to_session(
+                                    &sessions,
+                                    &session_id,
+                                    &msg,
+                                    Some(ClientMode::Frame),
+                                );
+                            }
+                        }
+                        thread::sleep(Duration::from_millis(1));
                     }
                     Err(_) => {
                         broadcast_to_session(

@@ -2161,16 +2161,17 @@ PROC is the network process, OUTPUT is the received data."
 
 (defun vtermrs--server-color-to-face-spec (color type)
   "Convert server COLOR to Emacs face spec.
-TYPE is either :foreground or :background."
-  (let ((color-type (cdr (assoc 'type color))))
+TYPE is either :foreground or :background.
+Handles both old format (type/Rgb/Indexed) and new compact format (t/R/I)."
+  (let ((color-type (or (cdr (assoc 't color)) (cdr (assoc 'type color)))))
     (pcase color-type
-      ("Rgb"
+      ((or "Rgb" "R")
        (let ((r (cdr (assoc 'r color)))
              (g (cdr (assoc 'g color)))
              (b (cdr (assoc 'b color))))
          (list type (format "#%02x%02x%02x" r g b))))
-      ("Indexed"
-       (let ((index (cdr (assoc 'index color))))
+      ((or "Indexed" "I")
+       (let ((index (or (cdr (assoc 'i color)) (cdr (assoc 'index color)))))
          (list type (vtermrs--indexed-color-to-hex index))))
       (_ nil))))
 
@@ -2200,28 +2201,25 @@ TYPE is either :foreground or :background."
       (format "#%02x%02x%02x" gray gray gray)))))
 
 (defun vtermrs--server-cell-to-face (cell)
-  "Convert server CELL to Emacs face properties."
-  (let ((fg (cdr (assoc 'fg cell)))
-        (bg (cdr (assoc 'bg cell)))
-        (attrs (cdr (assoc 'attrs cell)))
+  "Convert server CELL to Emacs face properties.
+Handles both old format (fg/bg/attrs) and new compact format (f/b/a)."
+  (let ((fg (or (cdr (assoc 'f cell)) (cdr (assoc 'fg cell))))
+        (bg (or (cdr (assoc 'b cell)) (cdr (assoc 'bg cell))))
+        (attrs (or (cdr (assoc 'a cell)) (cdr (assoc 'attrs cell))))
         (face-props nil))
-    ;; Foreground color
     (when-let ((fg-spec (vtermrs--server-color-to-face-spec fg :foreground)))
       (push fg-spec face-props))
-    ;; Background color
     (when-let ((bg-spec (vtermrs--server-color-to-face-spec bg :background)))
       (push bg-spec face-props))
-    ;; Attributes
-    (when (eq (cdr (assoc 'bold attrs)) t)
+    (when (eq (or (cdr (assoc 'B attrs)) (cdr (assoc 'bold attrs))) t)
       (push '(:weight bold) face-props))
-    (when (eq (cdr (assoc 'italic attrs)) t)
+    (when (eq (or (cdr (assoc 'I attrs)) (cdr (assoc 'italic attrs))) t)
       (push '(:slant italic) face-props))
-    (when (eq (cdr (assoc 'underline attrs)) t)
+    (when (eq (or (cdr (assoc 'U attrs)) (cdr (assoc 'underline attrs))) t)
       (push '(:underline t) face-props))
-    (when (eq (cdr (assoc 'strikethrough attrs)) t)
+    (when (eq (or (cdr (assoc 'S attrs)) (cdr (assoc 'strikethrough attrs))) t)
       (push '(:strike-through t) face-props))
-    (when (eq (cdr (assoc 'reverse attrs)) t)
-      ;; Swap fg/bg for reverse video
+    (when (eq (or (cdr (assoc 'R attrs)) (cdr (assoc 'reverse attrs))) t)
       (let ((new-props nil))
         (dolist (prop face-props)
           (cond
@@ -2234,15 +2232,14 @@ TYPE is either :foreground or :background."
     (apply #'append face-props)))
 
 (defun vtermrs--server-render-row (row-cells)
-  "Render ROW-CELLS to a propertized string."
+  "Render ROW-CELLS to a propertized string.
+Handles both old format (char) and new compact format (c)."
   (let ((result "")
         (current-text "")
-        (current-face nil)
-        (span-start 0))
+        (current-face nil))
     (dolist (cell row-cells)
-      (let ((char (cdr (assoc 'char cell)))
+      (let ((char (or (cdr (assoc 'c cell)) (cdr (assoc 'char cell))))
             (face (vtermrs--server-cell-to-face cell)))
-        ;; If face changed, flush current span
         (when (and current-text (not (equal face current-face)))
           (when (> (length current-text) 0)
             (setq result (concat result
@@ -2251,10 +2248,8 @@ TYPE is either :foreground or :background."
                                    current-text))))
           (setq current-text "")
           (setq current-face face))
-        ;; Accumulate character
         (setq current-text (concat current-text (or char " ")))
         (setq current-face face)))
-    ;; Flush remaining
     (when (> (length current-text) 0)
       (setq result (concat result
                            (if current-face
@@ -2262,35 +2257,69 @@ TYPE is either :foreground or :background."
                              current-text))))
     result))
 
+(defvar-local vtermrs--server-row-cache nil
+  "Cache of rendered rows for diff-based updates.")
+
 (defun vtermrs--server-render-frame (frame events)
-  "Render FRAME data and process EVENTS from server."
+  "Render FRAME data and process EVENTS from server.
+Supports diff-based updates: only changed rows are sent."
   (when frame
-    (let ((rows (cdr (assoc 'rows frame)))
-          (cursor-row (cdr (assoc 'cursor_row frame)))
-          (cursor-col (cdr (assoc 'cursor_col frame)))
-          (cursor-visible (cdr (assoc 'cursor_visible frame)))
-          (title (cdr (assoc 'title frame)))
-          (num-rows (cdr (assoc 'num_rows frame)))
-          (num-cols (cdr (assoc 'num_cols frame)))
+    (let ((rows (or (cdr (assoc 'r frame)) (cdr (assoc 'rows frame))))
+          (cursor-row (or (cdr (assoc 'cr frame)) (cdr (assoc 'cursor_row frame))))
+          (cursor-col (or (cdr (assoc 'cc frame)) (cdr (assoc 'cursor_col frame))))
+          (cursor-visible (or (cdr (assoc 'cv frame)) (cdr (assoc 'cursor_visible frame))))
+          (title (or (cdr (assoc 't frame)) (cdr (assoc 'title frame))))
+          (num-rows (or (cdr (assoc 'nr frame)) (cdr (assoc 'num_rows frame))))
+          (num-cols (or (cdr (assoc 'nc frame)) (cdr (assoc 'num_cols frame))))
+          (is-full-frame (cdr (assoc 'full frame)))
           (inhibit-read-only t))
-      ;; Update title
       (when title
         (rename-buffer (format "*vtermrs:%s*" title) t))
-      ;; Render screen
       (when rows
-        (erase-buffer)
-        (let ((row-idx 0))
-          (dolist (row rows)
-            (insert (vtermrs--server-render-row row))
-            (setq row-idx (1+ row-idx))
-            (when (< row-idx (length rows))
-              (insert "\n"))))
-        ;; Position cursor
+        (unless vtermrs--server-row-cache
+          (setq vtermrs--server-row-cache (make-hash-table :test 'eql)))
+        (if (or is-full-frame
+                (and (vectorp rows) (> (length rows) 0)
+                     (not (cdr (assoc 'i (aref rows 0))))))
+            (progn
+              (clrhash vtermrs--server-row-cache)
+              (erase-buffer)
+              (let ((row-idx 0)
+                    (total-rows (length rows)))
+                (dotimes (i total-rows)
+                  (let* ((row-data (if (vectorp rows) (aref rows i) (nth i rows)))
+                         (cells (or (cdr (assoc 'c row-data)) row-data))
+                         (rendered (vtermrs--server-render-row cells)))
+                    (puthash i rendered vtermrs--server-row-cache)
+                    (insert rendered)
+                    (when (< i (1- total-rows))
+                      (insert "\n"))))))
+          (let ((total-rows (or num-rows 24)))
+            (when (= (hash-table-count vtermrs--server-row-cache) 0)
+              (erase-buffer)
+              (dotimes (i total-rows)
+                (puthash i (make-string (or num-cols 80) ?\s) vtermrs--server-row-cache)
+                (insert (make-string (or num-cols 80) ?\s))
+                (when (< i (1- total-rows))
+                  (insert "\n"))))
+            (let ((rows-list (if (vectorp rows) (append rows nil) rows)))
+              (dolist (row-data rows-list)
+                (let* ((row-idx (cdr (assoc 'i row-data)))
+                       (cells (cdr (assoc 'c row-data)))
+                       (rendered (vtermrs--server-render-row cells)))
+                  (when row-idx
+                    (puthash row-idx rendered vtermrs--server-row-cache)
+                    (save-excursion
+                      (goto-char (point-min))
+                      (forward-line row-idx)
+                      (let ((line-start (point))
+                            (line-end (line-end-position)))
+                        (delete-region line-start line-end)
+                        (insert rendered)))))))))
         (when (and cursor-row cursor-col cursor-visible)
           (goto-char (point-min))
           (forward-line cursor-row)
           (move-to-column cursor-col)))))
-  ;; Process events
   (when events
     (dolist (event events)
       (let ((event-type (cdr (assoc 'event_type event))))
