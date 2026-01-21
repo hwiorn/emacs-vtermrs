@@ -59,7 +59,7 @@ emacs-vtermrs/
 ├── vtermrs.el                 # Main Emacs package
 ├── vtermrs-compat.el          # vterm.el compatibility layer
 ├── benches/backend_bench.rs   # Performance benchmarks
-├── test/vterm-test.el         # ERT tests (117 cases)
+├── test/vterm-test.el         # ERT tests (188 cases)
 └── src/bin/vtermrs.rs         # Session server binary
 ```
 
@@ -144,12 +144,27 @@ cargo build --no-default-features --features "backend-libvtermrs,backend-wezterm
 
 ### Recently Implemented
 
-**Session Management:**
+**Server Mode (vtermrs server):**
 - ✅ vtermrs server PTY integration (portable-pty)
 - ✅ Unix socket IPC in vtermrs.el (JSON protocol)
 - ✅ Session create/attach/detach/list/kill operations
 - ✅ Process state tracking (alive/dead detection)
 - ✅ PTY resize support
+- ✅ VT parsing on server side (Frame protocol)
+- ✅ Server mode rendering in pure Elisp
+- ✅ DWIM mode selection (`M-x vtermrs` auto-detects best mode)
+
+**TRAMP Integration:**
+- ✅ Remote vtermrs server connection via SSH tunnel
+- ✅ Remote server binary installation (`M-x vtermrs-install-server`)
+- ✅ Remote server startup (`M-x vtermrs-start-remote-server`)
+- ✅ Fallback to Direct mode if remote server unavailable
+
+**Installation & Compilation:**
+- ✅ Prebuilt module download from GitHub releases
+- ✅ Module compilation via `cargo build`
+- ✅ First-run installation prompt (download or compile)
+- ✅ Server binary installation (local and remote)
 
 **Backend Improvements:**
 - ✅ libvtermrs default colors (VTermColor::rgb API)
@@ -244,6 +259,58 @@ The `vtermrs` binary is a standalone session server that manages terminal sessio
 - Session create/attach/detach/list/kill operations
 
 See [docs/SESSION_MANAGEMENT.md](docs/SESSION_MANAGEMENT.md) for details.
+
+### Installation
+
+vtermrs supports automatic installation of both the Emacs module and the session server binary.
+
+**Module Installation:**
+```elisp
+;; On first run, vtermrs prompts: [d]ownload prebuilt, [c]ompile from source, [q]uit?
+
+;; Manual commands:
+M-x vtermrs-download-module   ; Download prebuilt from GitHub releases
+M-x vtermrs-compile-module    ; Compile from source with cargo
+```
+
+**Server Binary Installation:**
+```elisp
+;; Local installation
+M-x vtermrs-install-server    ; Install to ~/.local/bin/vtermrs
+M-x vtermrs-start-server      ; Start local server (installs if needed)
+
+;; Remote installation (from TRAMP buffer)
+M-x vtermrs-install-server    ; Install on remote host
+M-x vtermrs-start-remote-server ; Start remote server (installs if needed)
+```
+
+**Configuration:**
+```elisp
+;; Module installation directory
+(setq vtermrs-install-dir "~/.emacs.d/vtermrs/")
+
+;; Server binary installation directory
+(setq vtermrs-server-install-dir "~/.local/bin/")
+
+;; Cargo features for compilation
+(setq vtermrs-compile-features '("backend-libvtermrs" "backend-wezterm" "backend-alacritty"))
+```
+
+### DWIM Mode Selection
+
+`M-x vtermrs` automatically selects the best mode:
+
+| Situation | Mode Selected |
+|-----------|---------------|
+| TRAMP path + remote server running | Server mode (SSH tunnel) |
+| TRAMP path + no remote server | Direct mode (fallback) |
+| Local + vtermrs server running | Server mode |
+| Local + no server | Direct mode |
+
+**Explicit mode commands:**
+- `M-x vtermrs-direct` - Always use Direct mode (local PTY)
+- `M-x vtermrs-session-server` - Always use Server mode (requires server)
+- `M-x vtermrs-remote` - Always use remote server (requires TRAMP path)
 
 ### Testing
 

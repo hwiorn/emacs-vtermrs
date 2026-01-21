@@ -10,7 +10,7 @@ authors = ["Tim Lee <hwiorn@gmail.com>"]
 description = "Emacs Vterm(e)rs: High-performance terminal emulator module for Emacs in Rust"
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 # Emacs Module Interface
@@ -46,6 +46,10 @@ unicode-width = "0.2"
 uuid = { version = "1.6", features = ["v4"] }
 chrono = "0.4"
 ctrlc = "3.4"
+clap = { version = "4.4", features = ["derive"] }
+termion = "4.0"
+daemonize = "0.5"
+nix = { version = "0.29", features = ["signal", "term"] }
 
 # Backend Options (Optional features)
 vtparse = { version = "0.6", optional = true }

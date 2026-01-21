@@ -1751,5 +1751,299 @@ This tests the elisp logic, not actual redisplay behavior."
     (vterm--redraw term)
     (should term)))
 
+;;; ============================================================
+;;; Server Mode Tests
+;;; ============================================================
+
+(ert-deftest vtermrs-server-mode-functions-exist ()
+  "Test that Server mode functions are defined."
+  (should (fboundp 'vtermrs--server-mode-create))
+  (should (fboundp 'vtermrs--server-connect))
+  (should (fboundp 'vtermrs--server-filter))
+  (should (fboundp 'vtermrs--server-handle-message))
+  (should (fboundp 'vtermrs--server-render-frame))
+  (should (fboundp 'vtermrs--server-send-input))
+  (should (fboundp 'vtermrs--server-send-resize))
+  (should (fboundp 'vtermrs--server-create-session))
+  (should (fboundp 'vtermrs--session-server-list-sessions))
+  (should (fboundp 'vtermrs--session-server-create-session))
+  (should (fboundp 'vtermrs--session-server-kill-session)))
+
+(ert-deftest vtermrs-server-mode-key-to-bytes ()
+  "Test key to bytes conversion for Server mode."
+  (should (fboundp 'vtermrs--key-to-bytes))
+  ;; Test special keys
+  (should (string= (vtermrs--key-to-bytes "RET") "\r"))
+  (should (string= (vtermrs--key-to-bytes "TAB") "\t"))
+  (should (string= (vtermrs--key-to-bytes "ESC") "\e"))
+  (should (string= (vtermrs--key-to-bytes "DEL") "\177"))
+  (should (string= (vtermrs--key-to-bytes "SPC") " "))
+  ;; Test arrow keys
+  (should (string= (vtermrs--key-to-bytes "up") "\e[A"))
+  (should (string= (vtermrs--key-to-bytes "down") "\e[B"))
+  (should (string= (vtermrs--key-to-bytes "right") "\e[C"))
+  (should (string= (vtermrs--key-to-bytes "left") "\e[D"))
+  ;; Test single characters
+  (should (string= (vtermrs--key-to-bytes "a") "a"))
+  (should (string= (vtermrs--key-to-bytes "Z") "Z"))
+  ;; Test Ctrl modifier
+  (should (string= (vtermrs--key-to-bytes "a" nil nil t) "\001"))  ; Ctrl-a
+  (should (string= (vtermrs--key-to-bytes "c" nil nil t) "\003"))  ; Ctrl-c
+  ;; Test Meta modifier
+  (should (string= (vtermrs--key-to-bytes "x" nil t nil) "\ex")))  ; Meta-x
+
+(ert-deftest vtermrs-server-mode-color-conversion ()
+  "Test color conversion for Server mode rendering."
+  (should (fboundp 'vtermrs--indexed-color-to-hex))
+  ;; Test standard 16 colors
+  (should (string= (vtermrs--indexed-color-to-hex 0) "#000000"))  ; black
+  (should (string= (vtermrs--indexed-color-to-hex 1) "#cd0000"))  ; red
+  (should (string= (vtermrs--indexed-color-to-hex 2) "#00cd00"))  ; green
+  (should (string= (vtermrs--indexed-color-to-hex 7) "#e5e5e5"))  ; white
+  ;; Test bright colors
+  (should (string= (vtermrs--indexed-color-to-hex 8) "#7f7f7f"))   ; bright black
+  (should (string= (vtermrs--indexed-color-to-hex 15) "#ffffff"))  ; bright white
+  ;; Test 216 color cube
+  (should (string= (vtermrs--indexed-color-to-hex 16) "#000000"))  ; 0,0,0
+  (should (string= (vtermrs--indexed-color-to-hex 231) "#ffffff")) ; 5,5,5
+  ;; Test grayscale
+  (should (string= (vtermrs--indexed-color-to-hex 232) "#080808"))  ; darkest gray
+  (should (string= (vtermrs--indexed-color-to-hex 255) "#eeeeee"))) ; lightest gray
+
+(ert-deftest vtermrs-server-mode-color-to-face-spec ()
+  "Test color to face spec conversion."
+  (should (fboundp 'vtermrs--server-color-to-face-spec))
+  ;; Test RGB color
+  (let ((rgb-color '((type . "Rgb") (r . 255) (g . 128) (b . 0))))
+    (should (equal (vtermrs--server-color-to-face-spec rgb-color :foreground)
+                   '(:foreground "#ff8000"))))
+  ;; Test indexed color
+  (let ((indexed-color '((type . "Indexed") (index . 1))))
+    (should (equal (vtermrs--server-color-to-face-spec indexed-color :foreground)
+                   '(:foreground "#cd0000"))))
+  ;; Test default color (should return nil)
+  (let ((default-color '((type . "Default"))))
+    (should (null (vtermrs--server-color-to-face-spec default-color :foreground)))))
+
+(ert-deftest vtermrs-server-mode-cell-to-face ()
+  "Test cell to face conversion."
+  (should (fboundp 'vtermrs--server-cell-to-face))
+  ;; Test cell with RGB foreground
+  (let ((cell '((char . "A")
+                (fg . ((type . "Rgb") (r . 255) (g . 0) (b . 0)))
+                (bg . ((type . "Default")))
+                (attrs . ((bold . :json-false) (italic . :json-false)
+                          (underline . :json-false) (strikethrough . :json-false)
+                          (reverse . :json-false)))
+                (width . 1))))
+    (let ((face (vtermrs--server-cell-to-face cell)))
+      (should (member :foreground face))
+      (should (member "#ff0000" face))))
+  ;; Test cell with bold attribute
+  (let ((cell '((char . "B")
+                (fg . ((type . "Default")))
+                (bg . ((type . "Default")))
+                (attrs . ((bold . t) (italic . :json-false)
+                          (underline . :json-false) (strikethrough . :json-false)
+                          (reverse . :json-false)))
+                (width . 1))))
+    (let ((face (vtermrs--server-cell-to-face cell)))
+      (should (member :weight face))
+      (should (member 'bold face)))))
+
+(ert-deftest vtermrs-server-mode-render-row ()
+  "Test row rendering for Server mode."
+  (should (fboundp 'vtermrs--server-render-row))
+  ;; Test simple row
+  (let ((row '(((char . "H") (fg . ((type . "Default"))) (bg . ((type . "Default")))
+                (attrs . ((bold . :json-false) (italic . :json-false)
+                          (underline . :json-false) (strikethrough . :json-false)
+                          (reverse . :json-false))) (width . 1))
+               ((char . "i") (fg . ((type . "Default"))) (bg . ((type . "Default")))
+                (attrs . ((bold . :json-false) (italic . :json-false)
+                          (underline . :json-false) (strikethrough . :json-false)
+                          (reverse . :json-false))) (width . 1)))))
+    (let ((result (vtermrs--server-render-row row)))
+      (should (stringp result))
+      (should (string= (substring-no-properties result) "Hi")))))
+
+(ert-deftest vtermrs-server-mode-session-backend ()
+  "Test session backend detection."
+  (should (fboundp 'vtermrs--get-session-backend))
+  (should (fboundp 'vtermrs--detect-session-backend))
+  (should (fboundp 'vtermrs--session-server-running-p))
+  ;; Test with session management disabled
+  (let ((vtermrs-enable-session-management nil))
+    (should (null (vtermrs--get-session-backend))))
+  ;; Test detection function exists and returns a symbol or none
+  (let ((vtermrs-session-backend 'auto)
+        (vtermrs-enable-session-management t))
+    (let ((backend (vtermrs--detect-session-backend)))
+      (should (symbolp backend))
+      (should (memq backend '(server tmux zellij none))))))
+
+(ert-deftest vtermrs-server-mode-socket-path ()
+  "Test socket path generation."
+  (should (fboundp 'vtermrs--session-socket-path))
+  (let ((path (vtermrs--session-socket-path)))
+    (should (stringp path))
+    (should (string-prefix-p "/tmp/vtermrs-" path))
+    (should (string-suffix-p ".sock" path))))
+
+(ert-deftest vtermrs-server-mode-message-handling ()
+  "Test server message handling."
+  (should (fboundp 'vtermrs--server-handle-message))
+  ;; Test Attached message
+  (with-temp-buffer
+    (let ((vtermrs--server-mode t)
+          (vtermrs--session-id nil))
+      (vtermrs--server-handle-message '((type . "Attached") (session_id . "test-123")))
+      ;; Should not error
+      (should t)))
+  ;; Test Error message
+  (with-temp-buffer
+    (let ((vtermrs--server-mode t))
+      (vtermrs--server-handle-message '((type . "Error") (code . "TEST") (message . "Test error")))
+      ;; Should not error
+      (should t))))
+
+(ert-deftest vtermrs-server-mode-with-session-function ()
+  "Test vtermrs-with-session function exists and handles backends."
+  (should (fboundp 'vtermrs-with-session))
+  (should (fboundp 'vtermrs-session-server))
+  (should (fboundp 'vtermrs-tmux))
+  (should (fboundp 'vtermrs-zellij)))
+
+;;; ============================================================
+;;; TRAMP Integration Tests
+;;; ============================================================
+
+(ert-deftest vtermrs-tramp-functions-exist ()
+  "Test that TRAMP integration functions are defined."
+  (should (fboundp 'vtermrs--tramp-remote-p))
+  (should (fboundp 'vtermrs--tramp-get-host))
+  (should (fboundp 'vtermrs--tramp-get-user))
+  (should (fboundp 'vtermrs--tramp-get-method))
+  (should (fboundp 'vtermrs--tramp-find-free-port))
+  (should (fboundp 'vtermrs--tramp-remote-socket-path))
+  (should (fboundp 'vtermrs--tramp-check-remote-server))
+  (should (fboundp 'vtermrs--tramp-start-tunnel))
+  (should (fboundp 'vtermrs--tramp-stop-tunnel))
+  (should (fboundp 'vtermrs--tramp-server-send-message))
+  (should (fboundp 'vtermrs-remote)))
+
+(ert-deftest vtermrs-tramp-remote-p-local ()
+  "Test vtermrs--tramp-remote-p returns nil for local paths."
+  (let ((default-directory "/tmp")
+        (vtermrs-tramp-enable t))
+    (should-not (vtermrs--tramp-remote-p))))
+
+(ert-deftest vtermrs-tramp-remote-p-disabled ()
+  "Test vtermrs--tramp-remote-p returns nil when disabled."
+  (let ((vtermrs-tramp-enable nil))
+    (should-not (vtermrs--tramp-remote-p))))
+
+(ert-deftest vtermrs-tramp-customization-options ()
+  "Test TRAMP customization options exist."
+  (should (boundp 'vtermrs-tramp-enable))
+  (should (boundp 'vtermrs-tramp-fallback-to-direct))
+  (should (boundp 'vtermrs-tramp-tunnel-port-range))
+  ;; Check default values
+  (should (eq vtermrs-tramp-enable t))
+  (should (eq vtermrs-tramp-fallback-to-direct t))
+  (should (consp vtermrs-tramp-tunnel-port-range)))
+
+(ert-deftest vtermrs-tramp-find-free-port ()
+  "Test that vtermrs--tramp-find-free-port finds a port."
+  (let ((vtermrs-tramp-tunnel-port-range '(10000 . 10100)))
+    (let ((port (vtermrs--tramp-find-free-port)))
+      (should (integerp port))
+      (should (>= port 10000))
+      (should (<= port 10100)))))
+
+(ert-deftest vtermrs-tramp-remote-socket-path ()
+  "Test remote socket path generation."
+  (let ((path (vtermrs--tramp-remote-socket-path)))
+    (should (stringp path))
+    (should (string-prefix-p "/tmp/vtermrs-" path))
+    (should (string-suffix-p ".sock" path))))
+
+(ert-deftest vtermrs-tramp-session-functions ()
+  "Test TRAMP session management functions exist."
+  (should (fboundp 'vtermrs--tramp-with-session))
+  (should (fboundp 'vtermrs--tramp-list-sessions))
+  (should (fboundp 'vtermrs--tramp-create-session))
+  (should (fboundp 'vtermrs--tramp-mode-create))
+  (should (fboundp 'vtermrs--tramp-connect))
+  (should (fboundp 'vtermrs--tramp-sentinel)))
+
+;;; ============================================================
+;;; Installation and Compilation Tests
+;;; ============================================================
+
+(ert-deftest vtermrs-install-functions-exist ()
+  "Test that installation functions are defined."
+  (should (fboundp 'vtermrs-download-module))
+  (should (fboundp 'vtermrs-compile-module))
+  (should (fboundp 'vtermrs-install-server))
+  (should (fboundp 'vtermrs-start-server))
+  (should (fboundp 'vtermrs-start-remote-server))
+  (should (fboundp 'vtermrs--find-module))
+  (should (fboundp 'vtermrs--find-server-binary))
+  (should (fboundp 'vtermrs--compile-module))
+  (should (fboundp 'vtermrs--download-file))
+  (should (fboundp 'vtermrs--install-server-remote)))
+
+(ert-deftest vtermrs-install-customization-options ()
+  "Test installation customization options exist."
+  (should (boundp 'vtermrs-install-dir))
+  (should (boundp 'vtermrs-server-install-dir))
+  (should (boundp 'vtermrs-compile-features))
+  (should (boundp 'vtermrs-github-repo))
+  (should (boundp 'vtermrs-version))
+  ;; Check default values
+  (should (stringp vtermrs-install-dir))
+  (should (stringp vtermrs-server-install-dir))
+  (should (listp vtermrs-compile-features)))
+
+(ert-deftest vtermrs-system-info ()
+  "Test system info detection."
+  (should (fboundp 'vtermrs--system-info))
+  (let ((info (vtermrs--system-info)))
+    (should (consp info))
+    (should (stringp (car info)))  ; OS
+    (should (stringp (cdr info)))  ; ARCH
+    (should (member (car info) '("linux" "macos" "windows")))
+    (should (member (cdr info) '("x86_64" "aarch64")))))
+
+(ert-deftest vtermrs-module-extension ()
+  "Test module extension detection."
+  (should (fboundp 'vtermrs--module-extension))
+  (let ((ext (vtermrs--module-extension)))
+    (should (stringp ext))
+    (should (member ext '(".so" ".dylib" ".dll")))))
+
+(ert-deftest vtermrs-server-binary-name ()
+  "Test server binary name."
+  (should (fboundp 'vtermrs--server-binary-name))
+  (let ((name (vtermrs--server-binary-name)))
+    (should (stringp name))
+    (should (or (string= name "vtermrs")
+                (string= name "vtermrs.exe")))))
+
+(ert-deftest vtermrs-find-module ()
+  "Test that vtermrs--find-module finds the loaded module."
+  ;; Since we're running tests, module should be loaded
+  (should vtermrs--module-loaded)
+  (let ((path (vtermrs--find-module)))
+    (should (stringp path))
+    (should (file-exists-p path))))
+
+(ert-deftest vtermrs-dwim-functions ()
+  "Test DWIM-related functions exist."
+  (should (fboundp 'vtermrs))
+  (should (fboundp 'vtermrs-direct))
+  (should (fboundp 'vtermrs--dwim-server-mode)))
+
 (provide 'vterm-test)
 ;;; vterm-test.el ends here

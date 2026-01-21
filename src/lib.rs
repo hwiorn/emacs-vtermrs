@@ -7,13 +7,13 @@ use std::ffi::c_void;
 use std::os::unix::io::RawFd;
 use std::sync::Arc;
 
-mod backend;
-mod event;
+pub mod backend;
+pub mod event;
 mod image_storage;
 mod io;
-mod osc_interceptor;
+pub mod osc_interceptor;
 mod renderer;
-mod scrollback;
+pub mod scrollback;
 mod term;
 mod terminal_state;
 #[cfg(test)]

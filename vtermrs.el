@@ -27,49 +27,374 @@
 
 (require 'cl-lib)
 (require 'subr-x)
+(require 'json)
+(require 'url)
 
 ;;; ============================================================
-;;; Module Loading
+;;; Module Loading and Installation
 ;;; ============================================================
 
 (defconst vtermrs-module-name "vtermrs-module"
   "Name of the vtermrs dynamic module.")
 
+(defconst vtermrs-github-repo "user/emacs-vtermrs"
+  "GitHub repository for vtermrs releases.")
+
+(defconst vtermrs-version "0.1.0"
+  "Current vtermrs version.")
+
 (defvar vtermrs--module-loaded nil
   "Non-nil if the vtermrs module has been loaded.")
+
+(defvar vtermrs--source-dir
+  (file-name-directory (or load-file-name buffer-file-name default-directory))
+  "Directory containing vtermrs source files.")
+
+(defcustom vtermrs-install-dir
+  (expand-file-name "vtermrs" user-emacs-directory)
+  "Directory for vtermrs module and server binary installation."
+  :type 'directory
+  :group 'vtermrs)
+
+(defcustom vtermrs-server-install-dir
+  (expand-file-name "bin" (or (getenv "XDG_DATA_HOME")
+                              (expand-file-name ".local" "~")))
+  "Directory for vtermrs server binary installation.
+Used for both local and remote installations."
+  :type 'directory
+  :group 'vtermrs)
+
+(defcustom vtermrs-compile-features
+  '("backend-libvtermrs" "backend-wezterm" "backend-alacritty")
+  "Cargo features to enable when compiling vtermrs module."
+  :type '(repeat string)
+  :group 'vtermrs)
+
+(defun vtermrs--system-info ()
+  "Return system info as (OS . ARCH) for download selection."
+  (let ((os (pcase system-type
+              ('darwin "macos")
+              ('gnu/linux "linux")
+              ('windows-nt "windows")
+              (_ nil)))
+        (arch (pcase (car (split-string system-configuration "-"))
+                ((or "x86_64" "amd64") "x86_64")
+                ((or "aarch64" "arm64") "aarch64")
+                (_ nil))))
+    (cons os arch)))
+
+(defun vtermrs--module-extension ()
+  "Return the dynamic module extension for current OS."
+  (pcase system-type
+    ('darwin ".dylib")
+    ('windows-nt ".dll")
+    (_ ".so")))
 
 (defun vtermrs--find-module ()
   "Find the vtermrs dynamic module file.
 Returns the path to the module or nil if not found."
-  (let* ((module-dir
-          (or (when (or load-file-name buffer-file-name)
-                (file-name-directory (or load-file-name buffer-file-name)))
-              default-directory
-              (expand-file-name ".")))
+  (let* ((ext (vtermrs--module-extension))
          (candidates (list
-                      ;; Development: symlink or direct dylib/so
-                      (expand-file-name "vtermrs-module.so" module-dir)
-                      (expand-file-name "vtermrs-module.dylib" module-dir)
-                      ;; Build output
-                      (expand-file-name "target/release/libemacs_vtermrs.dylib" module-dir)
-                      (expand-file-name "target/debug/libemacs_vtermrs.dylib" module-dir)
-                      (expand-file-name "target/release/libemacs_vtermrs.so" module-dir)
-                      (expand-file-name "target/debug/libemacs_vtermrs.dylib" module-dir)
-                      (expand-file-name "target/debug/libemacs_vtermrs.so" module-dir))))
+                      ;; Installed location
+                      (expand-file-name (concat "vtermrs-module" ext) vtermrs-install-dir)
+                      ;; Development: symlink or direct dylib/so in source dir
+                      (expand-file-name "vtermrs-module.so" vtermrs--source-dir)
+                      (expand-file-name "vtermrs-module.dylib" vtermrs--source-dir)
+                      ;; Build output in source dir
+                      (expand-file-name (concat "target/release/libemacs_vtermrs" ext) vtermrs--source-dir)
+                      (expand-file-name (concat "target/debug/libemacs_vtermrs" ext) vtermrs--source-dir))))
     (cl-find-if #'file-exists-p candidates)))
 
+(defun vtermrs--download-url (artifact)
+  "Return download URL for ARTIFACT (module or server)."
+  (let* ((info (vtermrs--system-info))
+         (os (car info))
+         (arch (cdr info)))
+    (unless (and os arch)
+      (error "Unsupported system: %s" system-configuration))
+    (format "https://github.com/%s/releases/download/v%s/%s-%s-%s%s"
+            vtermrs-github-repo
+            vtermrs-version
+            artifact
+            os
+            arch
+            (if (string= artifact "vtermrs-module")
+                (vtermrs--module-extension)
+              ""))))
+
+(defun vtermrs--download-file (url dest &optional callback)
+  "Download file from URL to DEST.
+If CALLBACK is provided, call it with (success . message) when done."
+  (make-directory (file-name-directory dest) t)
+  (let ((temp-file (make-temp-file "vtermrs-download")))
+    (url-copy-file url temp-file t)
+    (rename-file temp-file dest t)
+    (when (string-suffix-p ".so" dest)
+      (set-file-modes dest #o755))
+    (when callback
+      (funcall callback (cons t (format "Downloaded to %s" dest))))))
+
+(defun vtermrs--compile-module ()
+  "Compile vtermrs module using Cargo."
+  (interactive)
+  (unless (executable-find "cargo")
+    (error "Cargo not found. Please install Rust: https://rustup.rs"))
+  (let* ((default-directory vtermrs--source-dir)
+         (features (mapconcat #'identity vtermrs-compile-features ","))
+         (cmd (format "cargo build --release --no-default-features --features \"%s\"" features))
+         (buffer (get-buffer-create "*vtermrs-compile*")))
+    (with-current-buffer buffer
+      (erase-buffer)
+      (insert (format "Compiling vtermrs module...\n\n$ %s\n\n" cmd)))
+    (display-buffer buffer)
+    (let ((proc (start-process-shell-command "vtermrs-compile" buffer cmd)))
+      (set-process-sentinel
+       proc
+       (lambda (p _event)
+         (when (eq (process-status p) 'exit)
+           (if (= (process-exit-status p) 0)
+               (progn
+                 (with-current-buffer buffer
+                   (goto-char (point-max))
+                   (insert "\n\nCompilation successful!\n")
+                   (insert "Installing module...\n"))
+                 (vtermrs--install-compiled-module)
+                 (message "vtermrs: Module compiled and installed successfully"))
+             (with-current-buffer buffer
+               (goto-char (point-max))
+               (insert "\n\nCompilation FAILED.\n"))
+             (message "vtermrs: Compilation failed. See *vtermrs-compile* buffer"))))))))
+
+(defun vtermrs--install-compiled-module ()
+  "Install compiled module to `vtermrs-install-dir'."
+  (let* ((ext (vtermrs--module-extension))
+         (src (expand-file-name (concat "target/release/libemacs_vtermrs" ext) vtermrs--source-dir))
+         (dest (expand-file-name (concat "vtermrs-module" ext) vtermrs-install-dir)))
+    (when (file-exists-p src)
+      (make-directory vtermrs-install-dir t)
+      (copy-file src dest t)
+      (set-file-modes dest #o755))))
+
+(defun vtermrs--prompt-install-module ()
+  "Prompt user to download or compile the vtermrs module."
+  (let ((choice (read-char-choice
+                 "vtermrs module not found. [d]ownload prebuilt, [c]ompile from source, [q]uit? "
+                 '(?d ?c ?q))))
+    (pcase choice
+      (?d (vtermrs-download-module))
+      (?c (vtermrs--compile-module))
+      (?q (error "vtermrs: Module installation cancelled")))))
+
+;;;###autoload
+(defun vtermrs-download-module ()
+  "Download prebuilt vtermrs module from GitHub releases."
+  (interactive)
+  (let* ((url (vtermrs--download-url "vtermrs-module"))
+         (dest (expand-file-name (concat "vtermrs-module" (vtermrs--module-extension))
+                                 vtermrs-install-dir)))
+    (message "vtermrs: Downloading module from %s..." url)
+    (condition-case err
+        (progn
+          (vtermrs--download-file url dest)
+          (message "vtermrs: Module downloaded to %s" dest))
+      (error
+       (message "vtermrs: Download failed: %s" (error-message-string err))
+       (when (yes-or-no-p "Download failed. Try compiling from source? ")
+         (vtermrs--compile-module))))))
+
+;;;###autoload
+(defun vtermrs-compile-module ()
+  "Compile vtermrs module from source."
+  (interactive)
+  (vtermrs--compile-module))
+
 (defun vtermrs--load-module ()
-  "Load the vtermrs dynamic module."
+  "Load the vtermrs dynamic module.
+If module is not found, prompt user to download or compile it."
   (unless vtermrs--module-loaded
     (let ((module-path (vtermrs--find-module)))
       (unless module-path
-        (error "vtermrs: Cannot find dynamic module. Run `cargo build` first"))
+        (vtermrs--prompt-install-module)
+        (setq module-path (vtermrs--find-module)))
+      (unless module-path
+        (error "vtermrs: Cannot find dynamic module after installation attempt"))
       (message "vtermrs: Loading module from %s" module-path)
       (module-load module-path)
       (setq vtermrs--module-loaded t))))
 
 ;; Load module immediately
 (vtermrs--load-module)
+
+;;; ============================================================
+;;; Server Binary Installation
+;;; ============================================================
+
+(defun vtermrs--server-binary-name ()
+  "Return the server binary name for current OS."
+  (if (eq system-type 'windows-nt)
+      "vtermrs.exe"
+    "vtermrs"))
+
+(defun vtermrs--find-server-binary (&optional remote)
+  "Find vtermrs server binary.
+If REMOTE is non-nil, search on the remote host via TRAMP."
+  (let* ((binary-name (vtermrs--server-binary-name))
+         (search-paths (list
+                        (expand-file-name binary-name vtermrs-server-install-dir)
+                        (expand-file-name (concat ".local/bin/" binary-name) "~")
+                        (expand-file-name (concat ".config/bin/" binary-name) "~")
+                        (expand-file-name (concat "bin/" binary-name) "~"))))
+    (if remote
+        ;; Search on remote host
+        (let ((tramp-prefix (file-remote-p default-directory)))
+          (cl-find-if (lambda (path)
+                        (file-exists-p (concat tramp-prefix path)))
+                      search-paths))
+      ;; Search locally, also check PATH
+      (or (cl-find-if #'file-exists-p search-paths)
+          (executable-find "vtermrs")))))
+
+(defun vtermrs--remote-system-info ()
+  "Get system info from remote host via TRAMP.
+Returns (OS . ARCH) or nil if detection fails."
+  (when (vtermrs--tramp-remote-p)
+    (let* ((tramp-prefix (file-remote-p default-directory))
+           (uname-s (string-trim
+                     (shell-command-to-string
+                      (format "TERM=dumb %s uname -s 2>/dev/null" 
+                              (if tramp-prefix (concat "ssh " (vtermrs--tramp-get-host)) "")))))
+           (uname-m (string-trim
+                     (shell-command-to-string
+                      (format "TERM=dumb %s uname -m 2>/dev/null"
+                              (if tramp-prefix (concat "ssh " (vtermrs--tramp-get-host)) "")))))
+           (os (pcase uname-s
+                 ("Darwin" "macos")
+                 ("Linux" "linux")
+                 (_ nil)))
+           (arch (pcase uname-m
+                   ((or "x86_64" "amd64") "x86_64")
+                   ((or "aarch64" "arm64") "aarch64")
+                   (_ nil))))
+      (when (and os arch)
+        (cons os arch)))))
+
+(defun vtermrs--server-download-url (&optional remote)
+  "Return download URL for vtermrs server binary.
+If REMOTE is non-nil, detect remote system info."
+  (let* ((info (if remote
+                   (vtermrs--remote-system-info)
+                 (vtermrs--system-info)))
+         (os (car info))
+         (arch (cdr info)))
+    (unless (and os arch)
+      (error "Cannot detect system type%s" (if remote " on remote host" "")))
+    (format "https://github.com/%s/releases/download/v%s/vtermrs-%s-%s"
+            vtermrs-github-repo
+            vtermrs-version
+            os
+            arch)))
+
+;;;###autoload
+(defun vtermrs-install-server (&optional remote-dir)
+  "Download and install vtermrs server binary.
+If called from a TRAMP buffer or with REMOTE-DIR, install on remote host.
+Otherwise, install locally."
+  (interactive
+   (list (when (vtermrs--tramp-remote-p)
+           (read-directory-name "Install directory on remote: "
+                                (concat (file-remote-p default-directory)
+                                        (expand-file-name ".local/bin" "~"))))))
+  (let* ((remote (or remote-dir (vtermrs--tramp-remote-p)))
+         (install-dir (cond
+                       (remote-dir remote-dir)
+                       (remote (concat (file-remote-p default-directory)
+                                       (expand-file-name ".local/bin" "~")))
+                       (t vtermrs-server-install-dir)))
+         (binary-name (vtermrs--server-binary-name))
+         (dest (expand-file-name binary-name install-dir))
+         (url (vtermrs--server-download-url remote)))
+    (message "vtermrs: Downloading server from %s..." url)
+    (condition-case err
+        (if remote
+            ;; Remote installation via curl/wget
+            (vtermrs--install-server-remote url dest)
+          ;; Local installation
+          (vtermrs--download-file url dest)
+          (set-file-modes dest #o755)
+          (message "vtermrs: Server installed to %s" dest))
+      (error
+       (message "vtermrs: Server installation failed: %s" (error-message-string err))))))
+
+(defun vtermrs--install-server-remote (url dest)
+  "Install server binary on remote host.
+Downloads URL to DEST using curl or wget on the remote host."
+  (let* ((tramp-prefix (file-remote-p dest))
+         (local-path (file-remote-p dest 'localname))
+         (dir (file-name-directory local-path))
+         (host (vtermrs--tramp-get-host))
+         (user (vtermrs--tramp-get-user))
+         (ssh-target (if user (format "%s@%s" user host) host)))
+    ;; Create directory
+    (make-directory (file-name-directory dest) t)
+    ;; Download using curl or wget
+    (let* ((cmd (format "ssh %s 'mkdir -p %s && curl -fsSL -o %s %s && chmod +x %s'"
+                        ssh-target dir local-path url local-path))
+           (result (shell-command-to-string cmd)))
+      (if (file-exists-p dest)
+          (message "vtermrs: Server installed to %s" dest)
+        ;; Try wget if curl failed
+        (let ((cmd2 (format "ssh %s 'wget -q -O %s %s && chmod +x %s'"
+                            ssh-target local-path url local-path)))
+          (shell-command-to-string cmd2)
+          (if (file-exists-p dest)
+              (message "vtermrs: Server installed to %s" dest)
+            (error "Failed to download server binary")))))))
+
+;;;###autoload
+(defun vtermrs-start-server ()
+  "Start vtermrs server locally.
+Downloads and installs the server if not found."
+  (interactive)
+  (let ((binary (vtermrs--find-server-binary)))
+    (unless binary
+      (if (yes-or-no-p "vtermrs server not found. Download and install? ")
+          (progn
+            (vtermrs-install-server)
+            (setq binary (vtermrs--find-server-binary)))
+        (error "vtermrs server not available")))
+    (when binary
+      (let ((proc (start-process "vtermrs-server" nil binary "-d")))
+        (set-process-query-on-exit-flag proc nil)
+        (sleep-for 0.5)
+        (if (vtermrs--session-server-running-p)
+            (message "vtermrs: Server started")
+          (message "vtermrs: Server may have failed to start"))))))
+
+;;;###autoload
+(defun vtermrs-start-remote-server ()
+  "Start vtermrs server on remote host.
+Downloads and installs the server if not found."
+  (interactive)
+  (unless (vtermrs--tramp-remote-p)
+    (user-error "Not in a TRAMP remote directory"))
+  (let* ((binary (vtermrs--find-server-binary t))
+         (host (vtermrs--tramp-get-host))
+         (user (vtermrs--tramp-get-user))
+         (ssh-target (if user (format "%s@%s" user host) host)))
+    (unless binary
+      (if (yes-or-no-p (format "vtermrs server not found on %s. Download and install? " host))
+          (progn
+            (vtermrs-install-server)
+            (setq binary (vtermrs--find-server-binary t)))
+        (error "vtermrs server not available on %s" host)))
+    (when binary
+      ;; Start server on remote host
+      (let ((cmd (format "ssh %s 'nohup %s -d >/dev/null 2>&1 &'" ssh-target binary)))
+        (shell-command cmd)
+        (sleep-for 1)
+        (if (vtermrs--tramp-check-remote-server)
+            (message "vtermrs: Server started on %s" host)
+          (message "vtermrs: Server may have failed to start on %s" host))))))
 
 ;;; ============================================================
 ;;; Module Function Declarations
@@ -268,8 +593,34 @@ Possible values:
   :type 'string
   :group 'vtermrs)
 
+(defcustom vtermrs-tramp-enable t
+  "Enable TRAMP integration for remote vtermrs servers.
+When non-nil and `default-directory' is a TRAMP path, vtermrs will
+attempt to connect to a vtermrs server on the remote host via SSH tunnel."
+  :type 'boolean
+  :group 'vtermrs)
+
+(defcustom vtermrs-tramp-fallback-to-direct t
+  "Fall back to Direct mode if remote vtermrs server is unavailable.
+When non-nil, if the remote vtermrs server cannot be reached,
+vtermrs will start a Direct mode terminal on the remote host instead."
+  :type 'boolean
+  :group 'vtermrs)
+
+(defcustom vtermrs-tramp-tunnel-port-range '(10000 . 20000)
+  "Port range for SSH tunnel local ports.
+A cons cell (MIN . MAX) specifying the range of ports to try."
+  :type '(cons integer integer)
+  :group 'vtermrs)
+
 (defvar vtermrs-exit-functions nil
   "Hook run when vtermrs process exits.")
+
+(defvar-local vtermrs--tramp-tunnel-process nil
+  "SSH tunnel process for remote vtermrs server connection.")
+
+(defvar-local vtermrs--tramp-tunnel-port nil
+  "Local port for SSH tunnel to remote vtermrs server.")
 
 ;;; ============================================================
 ;;; Faces
@@ -353,6 +704,12 @@ Format: \"vtermrs-<uuid>\".")
 
 (defvar vtermrs--session-list nil
   "Cached list of available sessions from vtermrs server.")
+
+(defvar-local vtermrs--server-process nil
+  "Network process connected to vtermrs server for Server mode.")
+
+(defvar-local vtermrs--server-mode nil
+  "Non-nil when buffer is in Server mode (PTY owned by server).")
 
 (defvar-local vtermrs--last-activity-time nil
   "Time of last process activity (for detecting running commands).")
@@ -659,22 +1016,83 @@ Returns non-nil if successful."
 ;;; Key Handling
 ;;; ============================================================
 
+(defun vtermrs--key-to-bytes (key &optional shift meta ctrl)
+  "Convert KEY with modifiers to terminal byte sequence.
+Returns a string suitable for sending to the terminal."
+  (let ((result nil))
+    (cond
+     ;; Special keys
+     ((string= key "RET") (setq result "\r"))
+     ((string= key "TAB") (setq result "\t"))
+     ((string= key "ESC") (setq result "\e"))
+     ((string= key "DEL") (setq result "\177"))
+     ((string= key "backspace") (setq result "\177"))
+     ((string= key "SPC") (setq result " "))
+     ;; Arrow keys
+     ((string= key "up") (setq result "\e[A"))
+     ((string= key "down") (setq result "\e[B"))
+     ((string= key "right") (setq result "\e[C"))
+     ((string= key "left") (setq result "\e[D"))
+     ((string= key "home") (setq result "\e[H"))
+     ((string= key "end") (setq result "\e[F"))
+     ((string= key "prior") (setq result "\e[5~"))  ; Page Up
+     ((string= key "next") (setq result "\e[6~"))   ; Page Down
+     ((string= key "insert") (setq result "\e[2~"))
+     ((string= key "delete") (setq result "\e[3~"))
+     ;; Function keys
+     ((string-match "^f\\([0-9]+\\)$" key)
+      (let ((n (string-to-number (match-string 1 key))))
+        (setq result (pcase n
+                       (1 "\eOP") (2 "\eOQ") (3 "\eOR") (4 "\eOS")
+                       (5 "\e[15~") (6 "\e[17~") (7 "\e[18~") (8 "\e[19~")
+                       (9 "\e[20~") (10 "\e[21~") (11 "\e[23~") (12 "\e[24~")
+                       (_ nil)))))
+     ;; Single character
+     ((= (length key) 1)
+      (let ((char (aref key 0)))
+        (cond
+         ;; Ctrl modifier
+         (ctrl
+          (if (and (>= char ?a) (<= char ?z))
+              (setq result (string (- char 96)))  ; Ctrl-a = 1, etc.
+            (if (and (>= char ?A) (<= char ?Z))
+                (setq result (string (- char 64))))))
+         ;; Meta modifier
+         (meta
+          (setq result (concat "\e" key)))
+         ;; Plain character
+         (t
+          (setq result key)))))
+     ;; Multi-character key name - try to use as-is
+     (t
+      (setq result key)))
+    result))
+
 (defun vtermrs-send-key (key &optional shift meta ctrl)
   "Send KEY to the terminal."
   (interactive "sKey: ")
-  (when vtermrs--term
-    (let ((inhibit-read-only t))
-      (let ((output (vtermrs--update vtermrs--term key shift meta ctrl)))
-        (when (and output (stringp output) vtermrs--process)
-          (process-send-string vtermrs--process output)))
-      (when vtermrs--process
-        (accept-process-output vtermrs--process 0 nil t))
-      (vtermrs--schedule-render))))
+  (if vtermrs--server-mode
+      ;; Server mode: send key directly to server (no local VT processing)
+      (let ((key-bytes (vtermrs--key-to-bytes key shift meta ctrl)))
+        (when key-bytes
+          (vtermrs--server-send-input key-bytes)))
+    ;; Direct mode: process through local VT backend
+    (when vtermrs--term
+      (let ((inhibit-read-only t))
+        (let ((output (vtermrs--update vtermrs--term key shift meta ctrl)))
+          (when (and output (stringp output))
+            (when vtermrs--process
+              (process-send-string vtermrs--process output))))
+        (when vtermrs--process
+          (accept-process-output vtermrs--process 0 nil t))
+        (vtermrs--schedule-render)))))
 
 (defun vtermrs-send-string (string)
   "Send STRING to the terminal."
-  (when vtermrs--process
-    (process-send-string vtermrs--process string)))
+  (if vtermrs--server-mode
+      (vtermrs--server-send-input string)
+    (when vtermrs--process
+      (process-send-string vtermrs--process string))))
 
 (defun vtermrs-send-return ()
   "Send return key."
@@ -1023,6 +1441,138 @@ Returns the backend symbol or nil if session management is disabled."
     (vtermrs--detect-session-backend)))
 
 ;;; ============================================================
+;;; TRAMP Integration
+;;; ============================================================
+
+(defun vtermrs--tramp-remote-p ()
+  "Check if `default-directory' is a TRAMP remote path."
+  (and vtermrs-tramp-enable
+       (file-remote-p default-directory)))
+
+(defun vtermrs--tramp-get-host ()
+  "Get the remote host from `default-directory'.
+Returns nil if not a TRAMP path."
+  (when (vtermrs--tramp-remote-p)
+    (let ((vec (tramp-dissect-file-name default-directory)))
+      (tramp-file-name-host vec))))
+
+(defun vtermrs--tramp-get-user ()
+  "Get the remote user from `default-directory'.
+Returns nil if not a TRAMP path or no user specified."
+  (when (vtermrs--tramp-remote-p)
+    (let ((vec (tramp-dissect-file-name default-directory)))
+      (tramp-file-name-user vec))))
+
+(defun vtermrs--tramp-get-method ()
+  "Get the TRAMP method from `default-directory'.
+Returns nil if not a TRAMP path."
+  (when (vtermrs--tramp-remote-p)
+    (let ((vec (tramp-dissect-file-name default-directory)))
+      (tramp-file-name-method vec))))
+
+(defun vtermrs--tramp-find-free-port ()
+  "Find a free local port for SSH tunnel."
+  (let ((min-port (car vtermrs-tramp-tunnel-port-range))
+        (max-port (cdr vtermrs-tramp-tunnel-port-range)))
+    (cl-loop for port from min-port to max-port
+             when (condition-case nil
+                      (let ((proc (make-network-process
+                                   :name "vtermrs-port-test"
+                                   :host "127.0.0.1"
+                                   :service port
+                                   :server t
+                                   :family 'ipv4)))
+                        (delete-process proc)
+                        t)
+                    (error nil))
+             return port)))
+
+(defun vtermrs--tramp-remote-socket-path ()
+  "Get the vtermrs socket path on the remote host."
+  (let* ((user (or (vtermrs--tramp-get-user) (getenv "USER") "unknown"))
+         (remote-user (if (vtermrs--tramp-remote-p)
+                          ;; Get remote username via TRAMP
+                          (let ((default-directory (file-remote-p default-directory)))
+                            (string-trim (shell-command-to-string "whoami")))
+                        user)))
+    (format "/tmp/vtermrs-%s.sock" remote-user)))
+
+(defun vtermrs--tramp-check-remote-server ()
+  "Check if vtermrs server is running on the remote host.
+Returns t if the server socket exists on the remote host."
+  (when (vtermrs--tramp-remote-p)
+    (let ((remote-socket (vtermrs--tramp-remote-socket-path)))
+      (file-exists-p (concat (file-remote-p default-directory) remote-socket)))))
+
+(defun vtermrs--tramp-start-tunnel ()
+  "Start SSH tunnel to remote vtermrs server.
+Returns the local port number on success, nil on failure."
+  (when (vtermrs--tramp-remote-p)
+    (let* ((host (vtermrs--tramp-get-host))
+           (user (vtermrs--tramp-get-user))
+           (method (vtermrs--tramp-get-method))
+           (local-port (vtermrs--tramp-find-free-port))
+           (remote-socket (vtermrs--tramp-remote-socket-path)))
+      (when local-port
+        (let* ((ssh-target (if user (format "%s@%s" user host) host))
+               (ssh-args (list "-N" "-L"
+                               (format "%d:%s" local-port remote-socket)
+                               ssh-target))
+               (proc (apply #'start-process
+                            "vtermrs-ssh-tunnel"
+                            nil
+                            "ssh"
+                            ssh-args)))
+          (when (process-live-p proc)
+            ;; Wait a bit for tunnel to establish
+            (sleep-for 0.5)
+            (if (process-live-p proc)
+                (progn
+                  (setq vtermrs--tramp-tunnel-process proc)
+                  (setq vtermrs--tramp-tunnel-port local-port)
+                  local-port)
+              nil)))))))
+
+(defun vtermrs--tramp-stop-tunnel ()
+  "Stop the SSH tunnel for remote vtermrs server."
+  (when (and vtermrs--tramp-tunnel-process
+             (process-live-p vtermrs--tramp-tunnel-process))
+    (delete-process vtermrs--tramp-tunnel-process))
+  (setq vtermrs--tramp-tunnel-process nil)
+  (setq vtermrs--tramp-tunnel-port nil))
+
+(defun vtermrs--tramp-tunnel-socket-path ()
+  "Get the local socket path for the SSH tunnel.
+This is a TCP connection to localhost:port, not a Unix socket."
+  (when vtermrs--tramp-tunnel-port
+    (format "127.0.0.1:%d" vtermrs--tramp-tunnel-port)))
+
+(defun vtermrs--tramp-server-send-message (message)
+  "Send MESSAGE to remote vtermrs server via SSH tunnel.
+Returns parsed JSON response or nil on error."
+  (unless vtermrs--tramp-tunnel-port
+    (error "SSH tunnel not established"))
+  (with-temp-buffer
+    (let ((proc (make-network-process
+                 :name "vtermrs-tramp-client"
+                 :buffer (current-buffer)
+                 :host "127.0.0.1"
+                 :service vtermrs--tramp-tunnel-port
+                 :family 'ipv4
+                 :coding 'utf-8-unix)))
+      (unwind-protect
+          (progn
+            (process-send-string proc (concat (json-encode message) "\n"))
+            (accept-process-output proc 5)
+            (goto-char (point-min))
+            (when (> (buffer-size) 0)
+              (condition-case nil
+                  (json-read)
+                (error nil))))
+        (when (process-live-p proc)
+          (delete-process proc))))))
+
+;;; ============================================================
 ;;; tmux Integration
 ;;; ============================================================
 
@@ -1124,9 +1674,10 @@ Returns a list of plists with session information."
 
 (defun vtermrs--session-socket-path ()
   "Get Unix socket path for vtermrs server."
-  (expand-file-name "vtermrs.sock" (or (getenv "XDG_RUNTIME_DIR") "/tmp")))
+  (let ((username (or (getenv "USER") "unknown")))
+    (expand-file-name (format "vtermrs-%s.sock" username) "/tmp")))
 
-(defun vtermrs--session-send (message)
+(defun vtermrs--session-server-send-message (message)
   "Send MESSAGE to vtermrs server and return response.
 MESSAGE should be a JSON-encodable alist.
 Returns parsed JSON response or nil on error."
@@ -1150,12 +1701,14 @@ Returns parsed JSON response or nil on error."
                 (json-read)))
           (delete-process proc))))))
 
+(defalias 'vtermrs--session-send 'vtermrs--session-server-send-message)
+
 (defun vtermrs--session-server-running-p ()
   "Check if vtermrs server is running.
 Returns t if the Unix socket exists."
   (file-exists-p (vtermrs--session-socket-path)))
 
-(defun vtermrs--session-list-sessions ()
+(defun vtermrs--session-server-list-sessions ()
   "List available sessions from vtermrs server."
   (condition-case err
       (let* ((response (vtermrs--session-server-send-message '((type . "List"))))
@@ -1171,6 +1724,9 @@ Returns t if the Unix socket exists."
      (message "vtermrs: Failed to list sessions: %s" (error-message-string err))
      nil)))
 
+;; Alias for backward compatibility
+(defalias 'vtermrs--session-list-sessions 'vtermrs--session-server-list-sessions)
+
 (defun vtermrs--session-server-kill-session (session-id)
   "Kill session SESSION-ID on vtermrs server."
   (condition-case err
@@ -1185,14 +1741,19 @@ Returns t if the Unix socket exists."
      nil)))
 
 (defun vtermrs--session-server-create-session (shell args cwd env rows cols)
-  "Create a new session on vtermrs server."
+  "Create a new session on vtermrs server.
+SHELL is the shell to run.
+ARGS is a list of arguments (can be nil for empty).
+CWD is the working directory.
+ENV is an alist of environment variables (can be nil for empty).
+ROWS and COLS are the terminal dimensions."
   (condition-case err
       (let ((response (vtermrs--session-server-send-message
                        `((type . "Create")
                          (shell . ,shell)
-                         (args . ,(vconcat args))
+                         (args . ,(or (vconcat args) []))
                          (cwd . ,cwd)
-                         (env . ,env)
+                         (env . ,(or env (make-hash-table)))
                          (rows . ,rows)
                          (cols . ,cols)))))
         (if (equal (cdr (assoc 'type response)) "Created")
@@ -1243,6 +1804,15 @@ Returns a list of plists with session information."
       ('zellij (vtermrs--zellij-list-sessions))
       (_ nil))))
 
+(defun vtermrs--server-create-session ()
+  "Create a new session on vtermrs server with default settings.
+Returns the session ID on success, nil on failure."
+  (let* ((shell (or vtermrs-shell (getenv "SHELL") "/bin/sh"))
+         (cwd (or default-directory (expand-file-name "~")))
+         (rows (max 24 (window-body-height)))
+         (cols (max 80 (window-body-width))))
+    (vtermrs--session-server-create-session shell nil cwd nil rows cols)))
+
 (defun vtermrs-create-session (&optional session-name)
   "Create a new session with optional SESSION-NAME.
 Uses the configured session backend."
@@ -1250,7 +1820,12 @@ Uses the configured session backend."
   (let ((backend (vtermrs--get-session-backend)))
     (pcase backend
       ('server
-       (message "vtermrs server session creation not yet implemented"))
+       (let ((session-id (vtermrs--server-create-session)))
+         (if session-id
+             (progn
+               (message "Created vtermrs server session: %s" session-id)
+               session-id)
+           (error "Failed to create vtermrs server session"))))
       ('tmux
        (let ((name (or session-name (vtermrs--tmux-session-name))))
          (if (vtermrs--tmux-create-session name)
@@ -1312,20 +1887,41 @@ Otherwise, auto-detect and attach to existing session or create new one."
         (progn
           (message "No session backend available, starting regular vtermrs")
           (vtermrs))
-      (let* ((sessions (vtermrs-list-all-sessions))
-             (session-id (or session-name
-                            (and sessions
-                                 (eq vtermrs-auto-reattach 'last)
-                                 (plist-get (car sessions) :id))
-                            (and sessions
-                                 (eq vtermrs-auto-reattach 'ask)
-                                 (completing-read "Session (empty for new): "
-                                                 (mapcar (lambda (s) (plist-get s :id))
-                                                        sessions)
-                                                 nil nil nil nil ""))
-                            (vtermrs-create-session))))
-        (vtermrs)
-        (vtermrs-attach-session session-id)))))
+      (pcase backend
+        ('server
+         ;; Server mode: Create session on server, then connect with Server mode buffer
+         (let* ((sessions (vtermrs-list-all-sessions))
+                (session-id (or session-name
+                               (and sessions
+                                    (eq vtermrs-auto-reattach 'last)
+                                    (plist-get (car sessions) :id))
+                               (and sessions
+                                    (eq vtermrs-auto-reattach 'ask)
+                                    (let ((choice (completing-read "Session (empty for new): "
+                                                                   (mapcar (lambda (s) (plist-get s :id))
+                                                                          sessions)
+                                                                   nil nil nil nil "")))
+                                      (if (string-empty-p choice) nil choice)))
+                               ;; Create new session on server
+                               (vtermrs--server-create-session))))
+           (when session-id
+             (vtermrs--server-mode-create session-id))))
+        (_
+         ;; tmux/zellij: Use Direct mode terminal + attach
+         (let* ((sessions (vtermrs-list-all-sessions))
+                (session-id (or session-name
+                               (and sessions
+                                    (eq vtermrs-auto-reattach 'last)
+                                    (plist-get (car sessions) :id))
+                               (and sessions
+                                    (eq vtermrs-auto-reattach 'ask)
+                                    (completing-read "Session (empty for new): "
+                                                    (mapcar (lambda (s) (plist-get s :id))
+                                                           sessions)
+                                                    nil nil nil nil ""))
+                               (vtermrs-create-session))))
+           (vtermrs)
+           (vtermrs-attach-session session-id)))))))
 
 (defun vtermrs-tmux ()
   "Start vtermrs with tmux session management."
@@ -1347,6 +1943,407 @@ Otherwise, auto-detect and attach to existing session or create new one."
   (let ((vtermrs-session-backend 'server)
         (vtermrs-enable-session-management t))
     (vtermrs-with-session)))
+
+(defun vtermrs-remote ()
+  "Start vtermrs on a remote host via TRAMP.
+If a vtermrs server is running on the remote host, connect to it.
+Otherwise, fall back to Direct mode if `vtermrs-tramp-fallback-to-direct' is non-nil."
+  (interactive)
+  (unless (vtermrs--tramp-remote-p)
+    (user-error "Not in a TRAMP remote directory"))
+  (if (vtermrs--tramp-check-remote-server)
+      ;; Remote server is running, connect via SSH tunnel
+      (vtermrs--tramp-with-session)
+    ;; No remote server
+    (if vtermrs-tramp-fallback-to-direct
+        (progn
+          (message "Remote vtermrs server not running, using Direct mode")
+          (vtermrs))
+      (user-error "Remote vtermrs server not running on %s"
+                  (vtermrs--tramp-get-host)))))
+
+(defun vtermrs--tramp-with-session (&optional session-name)
+  "Start vtermrs connected to remote server via SSH tunnel.
+SESSION-NAME optionally specifies which session to attach to."
+  (let ((local-port (vtermrs--tramp-start-tunnel)))
+    (unless local-port
+      (error "Failed to establish SSH tunnel to remote vtermrs server"))
+    ;; List remote sessions
+    (let* ((sessions (vtermrs--tramp-list-sessions))
+           (session-id (or session-name
+                          (and sessions
+                               (eq vtermrs-auto-reattach 'last)
+                               (plist-get (car sessions) :id))
+                          (and sessions
+                               (eq vtermrs-auto-reattach 'ask)
+                               (let ((choice (completing-read "Remote session (empty for new): "
+                                                              (mapcar (lambda (s) (plist-get s :id))
+                                                                     sessions)
+                                                              nil nil nil nil "")))
+                                 (if (string-empty-p choice) nil choice)))
+                          ;; Create new session on remote server
+                          (vtermrs--tramp-create-session))))
+      (when session-id
+        (vtermrs--tramp-mode-create session-id)))))
+
+(defun vtermrs--tramp-list-sessions ()
+  "List sessions on remote vtermrs server."
+  (condition-case err
+      (let* ((response (vtermrs--tramp-server-send-message '((type . "List"))))
+             (sessions (cdr (assoc 'sessions response))))
+        (mapcar (lambda (session)
+                  (list :id (cdr (assoc 'id session))
+                        :shell (cdr (assoc 'shell session))
+                        :cwd (cdr (assoc 'cwd session))
+                        :title (cdr (assoc 'title session))
+                        :alive (eq (cdr (assoc 'alive session)) t)))
+                sessions))
+    (error
+     (message "vtermrs: Failed to list remote sessions: %s" (error-message-string err))
+     nil)))
+
+(defun vtermrs--tramp-create-session ()
+  "Create a new session on remote vtermrs server."
+  (let* ((shell (or vtermrs-shell "/bin/sh"))
+         (cwd (or (file-remote-p default-directory 'localname)
+                  (expand-file-name "~")))
+         (rows (max 24 (window-body-height)))
+         (cols (max 80 (window-body-width))))
+    (condition-case err
+        (let ((response (vtermrs--tramp-server-send-message
+                         `((type . "Create")
+                           (shell . ,shell)
+                           (args . [])
+                           (cwd . ,cwd)
+                           (env . ,(make-hash-table))
+                           (rows . ,rows)
+                           (cols . ,cols)))))
+          (if (equal (cdr (assoc 'type response)) "Created")
+              (cdr (assoc 'session_id response))
+            (error "Server returned error: %s" (cdr (assoc 'message response)))))
+      (error
+       (message "vtermrs: Failed to create remote session: %s" (error-message-string err))
+       nil))))
+
+(defun vtermrs--tramp-mode-create (session-id)
+  "Create a TRAMP Server mode terminal buffer connected to remote SESSION-ID."
+  (let* ((host (vtermrs--tramp-get-host))
+         (buf-name (format "*vtermrs-remote:%s@%s*" session-id host))
+         (buf (get-buffer-create buf-name)))
+    (with-current-buffer buf
+      (vtermrs-mode)
+      (setq vtermrs--server-mode t)
+      (setq vtermrs--session-id session-id)
+      (setq vtermrs--term nil)
+      ;; Store tunnel info
+      (setq vtermrs--tramp-tunnel-port vtermrs--tramp-tunnel-port)
+      (setq vtermrs--tramp-tunnel-process vtermrs--tramp-tunnel-process)
+      ;; Connect to remote server via tunnel
+      (vtermrs--tramp-connect session-id))
+    (switch-to-buffer buf)
+    buf))
+
+(defun vtermrs--tramp-connect (session-id)
+  "Connect to remote vtermrs server for SESSION-ID via SSH tunnel."
+  (unless vtermrs--tramp-tunnel-port
+    (error "SSH tunnel not established"))
+  (let ((proc (make-network-process
+               :name (format "vtermrs-tramp-%s" session-id)
+               :buffer (current-buffer)
+               :host "127.0.0.1"
+               :service vtermrs--tramp-tunnel-port
+               :family 'ipv4
+               :coding 'utf-8-unix
+               :filter #'vtermrs--server-filter
+               :sentinel #'vtermrs--tramp-sentinel)))
+    (setq vtermrs--server-process proc)
+    (process-send-string proc
+                         (concat (json-encode `((type . "Attach")
+                                                (session_id . ,session-id)
+                                                (force . :json-false)))
+                                 "\n"))))
+
+(defun vtermrs--tramp-sentinel (proc event)
+  "Sentinel for TRAMP server connection.
+PROC is the network process, EVENT describes what happened."
+  (when-let ((buf (process-buffer proc)))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (message "vtermrs: Remote server connection %s" (string-trim event))
+        (setq vtermrs--server-process nil)
+        ;; Clean up SSH tunnel
+        (vtermrs--tramp-stop-tunnel)))))
+
+
+
+;;; ============================================================
+;;; Server Mode Implementation
+;;; ============================================================
+
+(defun vtermrs--server-mode-create (session-id)
+  "Create a Server mode terminal buffer connected to SESSION-ID.
+In Server mode, VT parsing happens on the server, so we don't need
+a local Rust term handle. The buffer receives pre-rendered Frame data."
+  (let* ((buf-name (format "*vtermrs-server:%s*" session-id))
+         (buf (get-buffer-create buf-name)))
+    (with-current-buffer buf
+      (vtermrs-mode)
+      (setq vtermrs--server-mode t)
+      (setq vtermrs--session-id session-id)
+      ;; Server mode doesn't need a local term handle - VT parsing is on server
+      (setq vtermrs--term nil)
+      (vtermrs--server-connect session-id))
+    (switch-to-buffer buf)
+    buf))
+
+(defun vtermrs--server-connect (session-id)
+  "Connect to vtermrs server for SESSION-ID and start receiving frames."
+  (let ((socket-path (vtermrs--session-socket-path)))
+    (unless (file-exists-p socket-path)
+      (error "vtermrs server not running"))
+    (let ((proc (make-network-process
+                 :name (format "vtermrs-server-%s" session-id)
+                 :buffer (current-buffer)
+                 :family 'local
+                 :service socket-path
+                 :coding 'utf-8-unix
+                 :filter #'vtermrs--server-filter
+                 :sentinel #'vtermrs--server-sentinel)))
+      (setq vtermrs--server-process proc)
+      (process-send-string proc
+                           (concat (json-encode `((type . "Attach")
+                                                  (session_id . ,session-id)
+                                                  (force . :json-false)))
+                                   "\n")))))
+
+(defun vtermrs--server-filter (proc output)
+  "Process filter for server connection.
+PROC is the network process, OUTPUT is the received data."
+  (when-let ((buf (process-buffer proc)))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (let ((lines (split-string output "\n" t)))
+          (dolist (line lines)
+            (condition-case err
+                (let ((msg (json-read-from-string line)))
+                  (vtermrs--server-handle-message msg))
+              (error
+               (message "vtermrs: Failed to parse server message: %s" 
+                        (error-message-string err))))))))))
+
+(defun vtermrs--server-handle-message (msg)
+  "Handle a message MSG from the vtermrs server."
+  (let ((type (cdr (assoc 'type msg))))
+    (pcase type
+      ("Attached"
+       (message "vtermrs: Attached to session %s" (cdr (assoc 'session_id msg))))
+      ("Output"
+       (let ((data (cdr (assoc 'data msg))))
+         (when (and vtermrs--term data)
+           (let ((bytes (apply #'unibyte-string (append data nil))))
+             (vtermrs--write-input vtermrs--term bytes)
+             (let ((inhibit-read-only t))
+               (vtermrs--update vtermrs--term nil))))))
+      ("Frame"
+       (vtermrs--server-render-frame (cdr (assoc 'frame msg))
+                                     (cdr (assoc 'events msg))))
+      ("SessionExit"
+       (message "vtermrs: Session exited")
+       (when vtermrs--server-process
+         (delete-process vtermrs--server-process)
+         (setq vtermrs--server-process nil)))
+      ("Error"
+       (message "vtermrs: Server error [%s]: %s"
+                (cdr (assoc 'code msg))
+                (cdr (assoc 'message msg))))
+      (_
+       nil))))
+
+(defun vtermrs--server-color-to-face-spec (color type)
+  "Convert server COLOR to Emacs face spec.
+TYPE is either :foreground or :background."
+  (let ((color-type (cdr (assoc 'type color))))
+    (pcase color-type
+      ("Rgb"
+       (let ((r (cdr (assoc 'r color)))
+             (g (cdr (assoc 'g color)))
+             (b (cdr (assoc 'b color))))
+         (list type (format "#%02x%02x%02x" r g b))))
+      ("Indexed"
+       (let ((index (cdr (assoc 'index color))))
+         (list type (vtermrs--indexed-color-to-hex index))))
+      (_ nil))))
+
+(defun vtermrs--indexed-color-to-hex (index)
+  "Convert terminal color INDEX to hex color string."
+  (cond
+   ;; Standard 16 colors
+   ((< index 8)
+    (nth index '("#000000" "#cd0000" "#00cd00" "#cdcd00"
+                 "#0000ee" "#cd00cd" "#00cdcd" "#e5e5e5")))
+   ((< index 16)
+    (nth (- index 8) '("#7f7f7f" "#ff0000" "#00ff00" "#ffff00"
+                       "#5c5cff" "#ff00ff" "#00ffff" "#ffffff")))
+   ;; 216 color cube (16-231)
+   ((< index 232)
+    (let* ((n (- index 16))
+           (b (% n 6))
+           (g (% (/ n 6) 6))
+           (r (/ n 36)))
+      (format "#%02x%02x%02x"
+              (if (= r 0) 0 (+ 55 (* r 40)))
+              (if (= g 0) 0 (+ 55 (* g 40)))
+              (if (= b 0) 0 (+ 55 (* b 40))))))
+   ;; Grayscale (232-255)
+   (t
+    (let ((gray (+ 8 (* (- index 232) 10))))
+      (format "#%02x%02x%02x" gray gray gray)))))
+
+(defun vtermrs--server-cell-to-face (cell)
+  "Convert server CELL to Emacs face properties."
+  (let ((fg (cdr (assoc 'fg cell)))
+        (bg (cdr (assoc 'bg cell)))
+        (attrs (cdr (assoc 'attrs cell)))
+        (face-props nil))
+    ;; Foreground color
+    (when-let ((fg-spec (vtermrs--server-color-to-face-spec fg :foreground)))
+      (push fg-spec face-props))
+    ;; Background color
+    (when-let ((bg-spec (vtermrs--server-color-to-face-spec bg :background)))
+      (push bg-spec face-props))
+    ;; Attributes
+    (when (eq (cdr (assoc 'bold attrs)) t)
+      (push '(:weight bold) face-props))
+    (when (eq (cdr (assoc 'italic attrs)) t)
+      (push '(:slant italic) face-props))
+    (when (eq (cdr (assoc 'underline attrs)) t)
+      (push '(:underline t) face-props))
+    (when (eq (cdr (assoc 'strikethrough attrs)) t)
+      (push '(:strike-through t) face-props))
+    (when (eq (cdr (assoc 'reverse attrs)) t)
+      ;; Swap fg/bg for reverse video
+      (let ((new-props nil))
+        (dolist (prop face-props)
+          (cond
+           ((eq (car prop) :foreground)
+            (push (cons :background (cdr prop)) new-props))
+           ((eq (car prop) :background)
+            (push (cons :foreground (cdr prop)) new-props))
+           (t (push prop new-props))))
+        (setq face-props new-props)))
+    (apply #'append face-props)))
+
+(defun vtermrs--server-render-row (row-cells)
+  "Render ROW-CELLS to a propertized string."
+  (let ((result "")
+        (current-text "")
+        (current-face nil)
+        (span-start 0))
+    (dolist (cell row-cells)
+      (let ((char (cdr (assoc 'char cell)))
+            (face (vtermrs--server-cell-to-face cell)))
+        ;; If face changed, flush current span
+        (when (and current-text (not (equal face current-face)))
+          (when (> (length current-text) 0)
+            (setq result (concat result
+                                 (if current-face
+                                     (propertize current-text 'face current-face)
+                                   current-text))))
+          (setq current-text "")
+          (setq current-face face))
+        ;; Accumulate character
+        (setq current-text (concat current-text (or char " ")))
+        (setq current-face face)))
+    ;; Flush remaining
+    (when (> (length current-text) 0)
+      (setq result (concat result
+                           (if current-face
+                               (propertize current-text 'face current-face)
+                             current-text))))
+    result))
+
+(defun vtermrs--server-render-frame (frame events)
+  "Render FRAME data and process EVENTS from server."
+  (when frame
+    (let ((rows (cdr (assoc 'rows frame)))
+          (cursor-row (cdr (assoc 'cursor_row frame)))
+          (cursor-col (cdr (assoc 'cursor_col frame)))
+          (cursor-visible (cdr (assoc 'cursor_visible frame)))
+          (title (cdr (assoc 'title frame)))
+          (num-rows (cdr (assoc 'num_rows frame)))
+          (num-cols (cdr (assoc 'num_cols frame)))
+          (inhibit-read-only t))
+      ;; Update title
+      (when title
+        (rename-buffer (format "*vtermrs:%s*" title) t))
+      ;; Render screen
+      (when rows
+        (erase-buffer)
+        (let ((row-idx 0))
+          (dolist (row rows)
+            (insert (vtermrs--server-render-row row))
+            (setq row-idx (1+ row-idx))
+            (when (< row-idx (length rows))
+              (insert "\n"))))
+        ;; Position cursor
+        (when (and cursor-row cursor-col cursor-visible)
+          (goto-char (point-min))
+          (forward-line cursor-row)
+          (move-to-column cursor-col)))))
+  ;; Process events
+  (when events
+    (dolist (event events)
+      (let ((event-type (cdr (assoc 'event_type event))))
+        (pcase event-type
+          ("Bell" (ding))
+          ("TitleChanged"
+           (let ((new-title (cdr (assoc 'title event))))
+             (when new-title
+               (rename-buffer (format "*vtermrs:%s*" new-title) t))))
+          ("DirectoryChanged"
+           (let ((path (cdr (assoc 'path event))))
+             (when path
+               (setq default-directory path))))
+          ("ClipboardSet"
+           (let ((data (cdr (assoc 'data event))))
+             (when data
+               (kill-new data)))))))))
+
+(defun vtermrs--server-sentinel (proc event)
+  "Sentinel for server connection.
+PROC is the network process, EVENT describes what happened."
+  (when-let ((buf (process-buffer proc)))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (message "vtermrs: Server connection %s" (string-trim event))
+        (setq vtermrs--server-process nil)))))
+
+(defun vtermrs--server-send-input (data)
+  "Send input DATA to the server.
+DATA can be a string or a list of bytes."
+  (when (and vtermrs--server-process vtermrs--session-id)
+    (let ((bytes (if (stringp data)
+                     ;; Convert string to list of byte values
+                     (mapcar #'identity (encode-coding-string data 'utf-8))
+                   ;; Already a list
+                   data)))
+      (process-send-string
+       vtermrs--server-process
+       (concat (json-encode `((type . "Input")
+                              (session_id . ,vtermrs--session-id)
+                              (data . ,(vconcat bytes))))
+               "\n")))))
+
+(defun vtermrs--server-send-resize (rows cols)
+  "Send resize request to server with ROWS and COLS."
+  (when (and vtermrs--server-process vtermrs--session-id)
+    (process-send-string
+     vtermrs--server-process
+     (concat (json-encode `((type . "Resize")
+                            (session_id . ,vtermrs--session-id)
+                            (rows . ,rows)
+                            (cols . ,cols)))
+             "\n"))))
 
 ;;; ============================================================
 ;;; Session List UI
@@ -1463,7 +2460,66 @@ Otherwise, auto-detect and attach to existing session or create new one."
 ;;;###autoload
 (defun vtermrs (&optional arg)
   "Create a new vtermrs terminal buffer.
-With prefix ARG, prompt for shell command."
+With prefix ARG, prompt for shell command.
+
+This function uses DWIM (Do What I Mean) logic:
+1. If in a TRAMP remote directory and remote vtermrs server is running,
+   connect to the remote server via SSH tunnel.
+2. If local vtermrs server is running, use Server mode.
+3. Otherwise, fall back to Direct mode (local PTY + Rust module).
+
+To force a specific mode, use:
+- `vtermrs-direct' for Direct mode only
+- `vtermrs-session-server' for Server mode only
+- `vtermrs-remote' for remote server only"
+  (interactive "P")
+  (cond
+   ;; Case 1: TRAMP remote directory
+   ((vtermrs--tramp-remote-p)
+    (if (vtermrs--tramp-check-remote-server)
+        ;; Remote server available - use it
+        (vtermrs--tramp-with-session)
+      ;; No remote server - fall back to Direct mode
+      (if vtermrs-tramp-fallback-to-direct
+          (progn
+            (message "vtermrs: Remote server not running, using Direct mode")
+            (vtermrs-direct arg))
+        (user-error "Remote vtermrs server not running on %s (set vtermrs-tramp-fallback-to-direct to t to use Direct mode)"
+                    (vtermrs--tramp-get-host)))))
+   ;; Case 2: Local vtermrs server running
+   ((vtermrs--session-server-running-p)
+    (vtermrs--dwim-server-mode))
+   ;; Case 3: Direct mode (default)
+   (t
+    (vtermrs-direct arg))))
+
+(defun vtermrs--dwim-server-mode ()
+  "Start vtermrs in Server mode with DWIM session selection.
+Reattaches to existing session or creates new one based on `vtermrs-auto-reattach'."
+  (let* ((sessions (vtermrs--session-server-list-sessions))
+         (session-id (cond
+                      ;; Reattach to last session
+                      ((and sessions (eq vtermrs-auto-reattach 'last))
+                       (plist-get (car sessions) :id))
+                      ;; Ask user
+                      ((and sessions (eq vtermrs-auto-reattach 'ask))
+                       (let ((choice (completing-read "Session (empty for new): "
+                                                      (mapcar (lambda (s) (plist-get s :id))
+                                                             sessions)
+                                                      nil nil nil nil "")))
+                         (if (string-empty-p choice) nil choice)))
+                      ;; Always create new
+                      (t nil))))
+    ;; Create new session if needed
+    (unless session-id
+      (setq session-id (vtermrs--server-create-session)))
+    (when session-id
+      (vtermrs--server-mode-create session-id))))
+
+(defun vtermrs-direct (&optional arg)
+  "Create a new vtermrs terminal in Direct mode (local PTY).
+With prefix ARG, prompt for shell command.
+This bypasses server detection and always uses the Rust module directly."
   (interactive "P")
   (let* ((shell (if arg
                     (read-string "Shell: " vtermrs-shell)
@@ -1483,7 +2539,7 @@ With prefix ARG, prompt for shell command."
            (stty-iutf8 (if (eq system-type 'berkeley-unix) "" "iutf8"))
            (shell-command (format "stty -nl sane %s erase ^? rows %d columns %d >/dev/null && exec %s"
                                   stty-iutf8 height width shell)))
-      (message "vtermrs: Creating terminal %dx%d" width height)
+      (message "vtermrs: Creating terminal %dx%d (Direct mode)" width height)
       (let ((term (vtermrs--new height width vtermrs-max-scrollback nil nil nil nil nil)))
         (setq vtermrs--term term)
         ;; Set up async channel for Emacs 28+ (before starting shell process)
@@ -1503,13 +2559,18 @@ With prefix ARG, prompt for shell command."
 
 (defun vtermrs--resize-to-window ()
   "Resize terminal to current window size."
-  (when (and vtermrs--term vtermrs--process (process-live-p vtermrs--process))
+  (when vtermrs--term
     (let ((height (max (window-body-height) 1))
           (width (max (window-body-width) 1)))
-      (set-process-window-size vtermrs--process height width)
-      (vtermrs--set-size vtermrs--term height width)
-      (let ((inhibit-read-only t))
-        (vtermrs--redraw-force vtermrs--term)))))
+      (if vtermrs--server-mode
+          (progn
+            (vtermrs--set-size vtermrs--term height width)
+            (vtermrs--server-send-resize height width))
+        (when (and vtermrs--process (process-live-p vtermrs--process))
+          (set-process-window-size vtermrs--process height width)
+          (vtermrs--set-size vtermrs--term height width)
+          (let ((inhibit-read-only t))
+            (vtermrs--redraw-force vtermrs--term)))))))
 
 (defun vtermrs--window-size-change (frame)
   "Handle window size changes in FRAME."
