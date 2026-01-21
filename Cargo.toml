@@ -51,6 +51,9 @@ termion = "4.0"
 daemonize = "0.5"
 nix = { version = "0.29", features = ["signal", "term"] }
 
+# SIMD-accelerated hashing
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
 # Backend Options (Optional features)
 vtparse = { version = "0.6", optional = true }
 alacritty_terminal = { version = "0.25", optional = true }

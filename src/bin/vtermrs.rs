@@ -30,6 +30,8 @@ use emacs_vtermrs::scrollback::RingScrollback;
 
 #[cfg(feature = "backend-alacritty")]
 use emacs_vtermrs::backend::alacritty::AlacrittyBackend;
+#[cfg(feature = "backend-ghostty")]
+use emacs_vtermrs::backend::ghostty::GhosttyBackend;
 #[cfg(feature = "backend-libvtermrs")]
 use emacs_vtermrs::backend::libvtermrs::LibvtermrsBackend;
 #[cfg(feature = "backend-wezterm")]
@@ -42,6 +44,8 @@ enum BackendType {
     Wezterm,
     #[cfg(feature = "backend-libvtermrs")]
     Libvtermrs,
+    #[cfg(feature = "backend-ghostty")]
+    Ghostty,
     #[cfg(feature = "backend-alacritty")]
     Alacritty,
 }
@@ -53,9 +57,16 @@ impl Default for BackendType {
         #[cfg(all(feature = "backend-libvtermrs", not(feature = "backend-wezterm")))]
         return BackendType::Libvtermrs;
         #[cfg(all(
-            feature = "backend-alacritty",
+            feature = "backend-ghostty",
             not(feature = "backend-wezterm"),
             not(feature = "backend-libvtermrs")
+        ))]
+        return BackendType::Ghostty;
+        #[cfg(all(
+            feature = "backend-alacritty",
+            not(feature = "backend-wezterm"),
+            not(feature = "backend-libvtermrs"),
+            not(feature = "backend-ghostty")
         ))]
         return BackendType::Alacritty;
     }
@@ -71,6 +82,8 @@ fn create_backend(
         BackendType::Wezterm => Ok(Box::new(WeztermBackend::new(rows, cols)?)),
         #[cfg(feature = "backend-libvtermrs")]
         BackendType::Libvtermrs => Ok(Box::new(LibvtermrsBackend::new(rows, cols)?)),
+        #[cfg(feature = "backend-ghostty")]
+        BackendType::Ghostty => Ok(Box::new(GhosttyBackend::new(rows, cols)?)),
         #[cfg(feature = "backend-alacritty")]
         BackendType::Alacritty => Ok(Box::new(AlacrittyBackend::new(rows, cols)?)),
     }
@@ -260,6 +273,47 @@ impl From<Cell> for SerializableCell {
             width: cell.width,
         }
     }
+}
+
+fn hash_row(cells: &[SerializableCell]) -> u64 {
+    use xxhash_rust::xxh3::xxh3_64;
+
+    let mut buf = Vec::with_capacity(cells.len() * 16);
+    for cell in cells {
+        let c = cell.char as u32;
+        buf.extend_from_slice(&c.to_le_bytes());
+        buf.push(cell.width);
+        match &cell.fg {
+            SerializableColor::Default => buf.push(0),
+            SerializableColor::Indexed { index } => {
+                buf.push(1);
+                buf.push(*index);
+            }
+            SerializableColor::Rgb { r, g, b } => {
+                buf.push(2);
+                buf.extend_from_slice(&[*r, *g, *b]);
+            }
+        }
+        match &cell.bg {
+            SerializableColor::Default => buf.push(0),
+            SerializableColor::Indexed { index } => {
+                buf.push(1);
+                buf.push(*index);
+            }
+            SerializableColor::Rgb { r, g, b } => {
+                buf.push(2);
+                buf.extend_from_slice(&[*r, *g, *b]);
+            }
+        }
+        let attrs_byte = (cell.attrs.bold as u8)
+            | ((cell.attrs.italic as u8) << 1)
+            | ((cell.attrs.underline as u8) << 2)
+            | ((cell.attrs.blink as u8) << 3)
+            | ((cell.attrs.reverse as u8) << 4)
+            | ((cell.attrs.strikethrough as u8) << 5);
+        buf.push(attrs_byte);
+    }
+    xxh3_64(&buf)
 }
 
 /// Row with hash for diff detection
@@ -540,23 +594,17 @@ impl Session {
     }
 
     fn get_frame(&self, force_full: bool) -> FrameData {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-
         let backend = self.backend.read();
         let cursor = backend.get_cursor();
 
-        let mut changed_rows = Vec::new();
+        let mut changed_rows = Vec::with_capacity(self.rows as usize);
 
         for row_idx in 0..self.rows {
             let cells: Vec<SerializableCell> = (0..self.cols)
                 .map(|col| backend.get_screen_cell(row_idx, col).into())
                 .collect();
 
-            let mut hasher = DefaultHasher::new();
-            cells.hash(&mut hasher);
-            let new_hash = hasher.finish();
-
+            let new_hash = hash_row(&cells);
             let old_hash = self.row_hashes.get(row_idx as usize);
 
             if force_full || new_hash != old_hash {
