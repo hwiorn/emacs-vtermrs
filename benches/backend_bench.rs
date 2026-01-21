@@ -931,6 +931,12 @@ fn main() {
     let run_keyboard_test = args.iter().any(|a| a == "--keyboard" || a == "-k");
     let run_cell_compare = args.iter().any(|a| a == "--cells" || a == "-c");
     let run_interceptor = args.iter().any(|a| a == "--interceptor" || a == "-i");
+    let run_server = args.iter().any(|a| a == "--server" || a == "-s");
+
+    if run_server {
+        bench_server_serialization();
+        return;
+    }
 
     if run_interceptor {
         println!("=== OSC Interceptor Benchmarks ===\n");
@@ -1165,4 +1171,359 @@ fn main() {
     {
         println!("No backends enabled. Run with --features backend-libvterm, --features backend-libvtermrs, --features backend-ghostty, --features backend-wezterm, or --features backend-alacritty");
     }
+}
+
+#[path = "../src/frame_protocol.rs"]
+mod frame_protocol;
+
+fn bench_server_serialization() {
+    use frame_protocol::{
+        BinaryCell, BinaryCellAttrs, BinaryColor, BinaryFrameData, BinaryRowData, BinaryTermEvent,
+    };
+    use serde::{Deserialize, Serialize};
+    use xxhash_rust::xxh3::xxh3_64;
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct JsonCellAttrs {
+        #[serde(rename = "B", skip_serializing_if = "is_false")]
+        bold: bool,
+        #[serde(rename = "I", skip_serializing_if = "is_false")]
+        italic: bool,
+        #[serde(rename = "U", skip_serializing_if = "is_false")]
+        underline: bool,
+    }
+
+    fn is_false(b: &bool) -> bool {
+        !*b
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[serde(tag = "t")]
+    enum JsonColor {
+        #[serde(rename = "D")]
+        Default,
+        #[serde(rename = "I")]
+        Indexed {
+            #[serde(rename = "i")]
+            index: u8,
+        },
+        #[serde(rename = "R")]
+        Rgb { r: u8, g: u8, b: u8 },
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct JsonCell {
+        #[serde(rename = "c")]
+        char: char,
+        #[serde(rename = "f")]
+        fg: JsonColor,
+        #[serde(rename = "b")]
+        bg: JsonColor,
+        #[serde(rename = "a")]
+        attrs: JsonCellAttrs,
+        #[serde(rename = "w")]
+        width: u8,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct JsonRowData {
+        #[serde(rename = "i")]
+        index: u16,
+        #[serde(rename = "h")]
+        hash: u64,
+        #[serde(rename = "c")]
+        cells: Vec<JsonCell>,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct JsonFrameData {
+        #[serde(rename = "r")]
+        rows: Vec<JsonRowData>,
+        #[serde(rename = "cr")]
+        cursor_row: u16,
+        #[serde(rename = "cc")]
+        cursor_col: u16,
+        #[serde(rename = "cv")]
+        cursor_visible: bool,
+        #[serde(rename = "nr")]
+        num_rows: u16,
+        #[serde(rename = "nc")]
+        num_cols: u16,
+        #[serde(rename = "full")]
+        is_full_frame: bool,
+    }
+
+    println!("=== Server Serialization Benchmarks ===\n");
+
+    let rows: u16 = 24;
+    let cols: u16 = 80;
+
+    let json_rows: Vec<JsonRowData> = (0..rows)
+        .map(|row_idx| {
+            let cells: Vec<JsonCell> = (0..cols)
+                .map(|col| JsonCell {
+                    char: if col % 10 == 0 { 'X' } else { ' ' },
+                    fg: if col % 5 == 0 {
+                        JsonColor::Rgb {
+                            r: 255,
+                            g: 128,
+                            b: 64,
+                        }
+                    } else {
+                        JsonColor::Default
+                    },
+                    bg: JsonColor::Default,
+                    attrs: JsonCellAttrs {
+                        bold: col % 7 == 0,
+                        italic: false,
+                        underline: false,
+                    },
+                    width: 1,
+                })
+                .collect();
+            JsonRowData {
+                index: row_idx,
+                hash: row_idx as u64 * 12345,
+                cells,
+            }
+        })
+        .collect();
+
+    let json_frame = JsonFrameData {
+        rows: json_rows,
+        cursor_row: 0,
+        cursor_col: 0,
+        cursor_visible: true,
+        num_rows: rows,
+        num_cols: cols,
+        is_full_frame: true,
+    };
+
+    let binary_rows: Vec<BinaryRowData> = (0..rows)
+        .map(|row_idx| {
+            let cells: Vec<BinaryCell> = (0..cols)
+                .map(|col| BinaryCell {
+                    char_code: if col % 10 == 0 {
+                        'X' as u32
+                    } else {
+                        ' ' as u32
+                    },
+                    fg: if col % 5 == 0 {
+                        BinaryColor::Rgb(255, 128, 64)
+                    } else {
+                        BinaryColor::Default
+                    },
+                    bg: BinaryColor::Default,
+                    attrs: BinaryCellAttrs {
+                        bold: col % 7 == 0,
+                        italic: false,
+                        underline: false,
+                        blink: false,
+                        reverse: false,
+                        strikethrough: false,
+                    },
+                    width: 1,
+                })
+                .collect();
+            BinaryRowData {
+                index: row_idx,
+                hash: row_idx as u64 * 12345,
+                cells,
+            }
+        })
+        .collect();
+
+    let binary_frame = BinaryFrameData {
+        rows: binary_rows,
+        cursor_row: 0,
+        cursor_col: 0,
+        cursor_visible: true,
+        title: None,
+        directory: None,
+        num_rows: rows,
+        num_cols: cols,
+        is_full_frame: true,
+        events: vec![],
+    };
+
+    println!("--- Full Frame Serialization (24x80 = 1920 cells) ---");
+
+    let iterations = 1000;
+
+    let start = Instant::now();
+    let mut json_size = 0;
+    for _ in 0..iterations {
+        let json = serde_json::to_string(&json_frame).unwrap();
+        json_size = json.len();
+    }
+    let json_elapsed = start.elapsed();
+
+    let start = Instant::now();
+    let mut rkyv_size = 0;
+    for _ in 0..iterations {
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&binary_frame).unwrap();
+        rkyv_size = bytes.len();
+    }
+    let rkyv_elapsed = start.elapsed();
+
+    println!(
+        "JSON:  {} iterations in {:?} ({:.2} ops/sec), size: {} bytes",
+        iterations,
+        json_elapsed,
+        iterations as f64 / json_elapsed.as_secs_f64(),
+        json_size
+    );
+    println!(
+        "rkyv:  {} iterations in {:?} ({:.2} ops/sec), size: {} bytes",
+        iterations,
+        rkyv_elapsed,
+        iterations as f64 / rkyv_elapsed.as_secs_f64(),
+        rkyv_size
+    );
+    println!(
+        "Speedup: {:.1}x faster, {:.1}% smaller",
+        json_elapsed.as_secs_f64() / rkyv_elapsed.as_secs_f64(),
+        (1.0 - rkyv_size as f64 / json_size as f64) * 100.0
+    );
+    println!();
+
+    println!("--- Row Hash Calculation (xxh3) ---");
+
+    let row_data: Vec<u8> = (0..cols)
+        .flat_map(|col| {
+            let mut buf = Vec::with_capacity(16);
+            buf.extend_from_slice(&(col as u32).to_le_bytes());
+            buf.push(1);
+            buf.push(0);
+            buf.push(0);
+            buf
+        })
+        .collect();
+
+    let hash_iterations = 100_000;
+    let start = Instant::now();
+    for _ in 0..hash_iterations {
+        let _ = xxh3_64(&row_data);
+    }
+    let elapsed = start.elapsed();
+
+    println!(
+        "xxh3:  {} iterations in {:?} ({:.2}M ops/sec)",
+        hash_iterations,
+        elapsed,
+        hash_iterations as f64 / 1_000_000.0 / elapsed.as_secs_f64()
+    );
+    println!();
+
+    println!("--- Diff Frame (5 changed rows out of 24) ---");
+
+    let diff_json_rows: Vec<JsonRowData> = (0..5)
+        .map(|i| {
+            let row_idx = i * 5;
+            let cells: Vec<JsonCell> = (0..cols)
+                .map(|col| JsonCell {
+                    char: 'A',
+                    fg: JsonColor::Default,
+                    bg: JsonColor::Default,
+                    attrs: JsonCellAttrs {
+                        bold: false,
+                        italic: false,
+                        underline: false,
+                    },
+                    width: 1,
+                })
+                .collect();
+            JsonRowData {
+                index: row_idx,
+                hash: row_idx as u64 * 12345,
+                cells,
+            }
+        })
+        .collect();
+
+    let diff_json_frame = JsonFrameData {
+        rows: diff_json_rows,
+        cursor_row: 0,
+        cursor_col: 0,
+        cursor_visible: true,
+        num_rows: rows,
+        num_cols: cols,
+        is_full_frame: false,
+    };
+
+    let diff_binary_rows: Vec<BinaryRowData> = (0..5)
+        .map(|i| {
+            let row_idx = i * 5;
+            let cells: Vec<BinaryCell> = (0..cols)
+                .map(|_| BinaryCell {
+                    char_code: 'A' as u32,
+                    fg: BinaryColor::Default,
+                    bg: BinaryColor::Default,
+                    attrs: BinaryCellAttrs {
+                        bold: false,
+                        italic: false,
+                        underline: false,
+                        blink: false,
+                        reverse: false,
+                        strikethrough: false,
+                    },
+                    width: 1,
+                })
+                .collect();
+            BinaryRowData {
+                index: row_idx,
+                hash: row_idx as u64 * 12345,
+                cells,
+            }
+        })
+        .collect();
+
+    let diff_binary_frame = BinaryFrameData {
+        rows: diff_binary_rows,
+        cursor_row: 0,
+        cursor_col: 0,
+        cursor_visible: true,
+        title: None,
+        directory: None,
+        num_rows: rows,
+        num_cols: cols,
+        is_full_frame: false,
+        events: vec![],
+    };
+
+    let start = Instant::now();
+    let mut diff_json_size = 0;
+    for _ in 0..iterations {
+        let json = serde_json::to_string(&diff_json_frame).unwrap();
+        diff_json_size = json.len();
+    }
+    let diff_json_elapsed = start.elapsed();
+
+    let start = Instant::now();
+    let mut diff_rkyv_size = 0;
+    for _ in 0..iterations {
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&diff_binary_frame).unwrap();
+        diff_rkyv_size = bytes.len();
+    }
+    let diff_rkyv_elapsed = start.elapsed();
+
+    println!(
+        "JSON:  {} iterations in {:?} ({:.2} ops/sec), size: {} bytes",
+        iterations,
+        diff_json_elapsed,
+        iterations as f64 / diff_json_elapsed.as_secs_f64(),
+        diff_json_size
+    );
+    println!(
+        "rkyv:  {} iterations in {:?} ({:.2} ops/sec), size: {} bytes",
+        iterations,
+        diff_rkyv_elapsed,
+        iterations as f64 / diff_rkyv_elapsed.as_secs_f64(),
+        diff_rkyv_size
+    );
+    println!(
+        "Speedup: {:.1}x faster, {:.1}% smaller",
+        diff_json_elapsed.as_secs_f64() / diff_rkyv_elapsed.as_secs_f64(),
+        (1.0 - diff_rkyv_size as f64 / diff_json_size as f64) * 100.0
+    );
 }

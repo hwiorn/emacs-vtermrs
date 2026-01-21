@@ -23,6 +23,10 @@ enum ClientMessage {
         session_id: String,
         force: bool,
     },
+    AttachBinary {
+        session_id: String,
+        force: bool,
+    },
     Detach {
         session_id: String,
     },
@@ -494,5 +498,44 @@ fn test_server_multiple_clients() {
             assert_eq!(sessions[0].attached_clients, 2);
         }
         _ => panic!("Expected Sessions response"),
+    }
+}
+
+#[test]
+fn test_server_attach_binary() {
+    let server = TestServer::start();
+    let mut client = server.connect();
+
+    let create_response = client.send(&ClientMessage::Create {
+        name: Some("binary-test".to_string()),
+        shell: "/bin/sh".to_string(),
+        args: vec![],
+        cwd: "/tmp".to_string(),
+        env: HashMap::new(),
+        rows: 24,
+        cols: 80,
+    });
+
+    let session_id = match create_response {
+        ServerMessage::Created { session_id } => session_id,
+        _ => panic!("Expected Created response"),
+    };
+
+    let attach_response = client.send(&ClientMessage::AttachBinary {
+        session_id: session_id.clone(),
+        force: false,
+    });
+
+    match attach_response {
+        ServerMessage::Attached {
+            session_id: attached_id,
+            rows,
+            cols,
+        } => {
+            assert_eq!(attached_id, session_id);
+            assert_eq!(rows, 24);
+            assert_eq!(cols, 80);
+        }
+        _ => panic!("Expected Attached response, got {:?}", attach_response),
     }
 }

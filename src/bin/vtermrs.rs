@@ -11,7 +11,7 @@
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use crossbeam_channel::{bounded, Receiver, Sender};
+use crossbeam_channel::{bounded, Sender};
 use portable_pty::{CommandBuilder, PtySize};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -25,6 +25,9 @@ use std::time::Duration;
 
 use emacs_vtermrs::backend::{Cell, CellAttrs, Color, VtBackend};
 use emacs_vtermrs::event::TermEvent;
+use emacs_vtermrs::frame_protocol::{
+    BinaryCell, BinaryColor, BinaryFrameData, BinaryRowData, BinaryTermEvent,
+};
 use emacs_vtermrs::osc_interceptor::OscInterceptor;
 use emacs_vtermrs::scrollback::RingScrollback;
 
@@ -167,6 +170,10 @@ enum ClientMessage {
         backend: Option<BackendType>,
     },
     Attach {
+        session_id: String,
+        force: bool,
+    },
+    AttachBinary {
         session_id: String,
         force: bool,
     },
@@ -316,6 +323,46 @@ fn hash_row(cells: &[SerializableCell]) -> u64 {
     xxh3_64(&buf)
 }
 
+fn hash_binary_row(cells: &[BinaryCell]) -> u64 {
+    use xxhash_rust::xxh3::xxh3_64;
+
+    let mut buf = Vec::with_capacity(cells.len() * 16);
+    for cell in cells {
+        buf.extend_from_slice(&cell.char_code.to_le_bytes());
+        buf.push(cell.width);
+        match &cell.fg {
+            BinaryColor::Default => buf.push(0),
+            BinaryColor::Indexed(i) => {
+                buf.push(1);
+                buf.push(*i);
+            }
+            BinaryColor::Rgb(r, g, b) => {
+                buf.push(2);
+                buf.extend_from_slice(&[*r, *g, *b]);
+            }
+        }
+        match &cell.bg {
+            BinaryColor::Default => buf.push(0),
+            BinaryColor::Indexed(i) => {
+                buf.push(1);
+                buf.push(*i);
+            }
+            BinaryColor::Rgb(r, g, b) => {
+                buf.push(2);
+                buf.extend_from_slice(&[*r, *g, *b]);
+            }
+        }
+        let attrs_byte = (cell.attrs.bold as u8)
+            | ((cell.attrs.italic as u8) << 1)
+            | ((cell.attrs.underline as u8) << 2)
+            | ((cell.attrs.blink as u8) << 3)
+            | ((cell.attrs.reverse as u8) << 4)
+            | ((cell.attrs.strikethrough as u8) << 5);
+        buf.push(attrs_byte);
+    }
+    xxh3_64(&buf)
+}
+
 /// Row with hash for diff detection
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RowData {
@@ -412,8 +459,10 @@ struct SessionInfo {
 enum ClientMode {
     /// Raw PTY output (for CLI clients)
     Raw,
-    /// Rendered frame data (for Emacs clients)
+    /// Rendered frame data as JSON (for Emacs clients, legacy)
     Frame,
+    /// Rendered frame data as rkyv binary (for Emacs clients, fast)
+    FrameBinary,
 }
 
 struct AttachedClient {
@@ -421,6 +470,7 @@ struct AttachedClient {
     mode: ClientMode,
 }
 
+#[allow(dead_code)]
 enum PtyCommand {
     Write(Vec<u8>),
     Resize { rows: u16, cols: u16 },
@@ -482,6 +532,7 @@ struct Session {
     #[allow(dead_code)]
     pty_cmd_tx: Sender<PtyCommand>,
     shutdown: Arc<AtomicBool>,
+    #[allow(dead_code)]
     backend_type: BackendType,
 }
 
@@ -651,6 +702,62 @@ impl Session {
         result
     }
 
+    fn get_binary_frame(&self, force_full: bool) -> BinaryFrameData {
+        let backend = self.backend.read();
+        let cursor = backend.get_cursor();
+
+        let mut changed_rows = Vec::with_capacity(self.rows as usize);
+
+        for row_idx in 0..self.rows {
+            let cells: Vec<BinaryCell> = (0..self.cols)
+                .map(|col| backend.get_screen_cell(row_idx, col).into())
+                .collect();
+
+            let new_hash = hash_binary_row(&cells);
+            let old_hash = self.row_hashes.get(row_idx as usize);
+
+            if force_full || new_hash != old_hash {
+                self.row_hashes.set(row_idx as usize, new_hash);
+                changed_rows.push(BinaryRowData {
+                    index: row_idx,
+                    hash: new_hash,
+                    cells,
+                });
+            }
+        }
+
+        let events: Vec<BinaryTermEvent> = {
+            let mut pending = self.pending_events.lock();
+            pending
+                .drain(..)
+                .filter_map(|e| match e {
+                    TermEvent::Bell => Some(BinaryTermEvent::Bell),
+                    TermEvent::TitleChanged(title) => Some(BinaryTermEvent::TitleChanged(title)),
+                    TermEvent::DirectoryChanged(path) => {
+                        Some(BinaryTermEvent::DirectoryChanged(path))
+                    }
+                    TermEvent::ClipboardSet { data, .. } => {
+                        Some(BinaryTermEvent::ClipboardSet(data))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+
+        BinaryFrameData {
+            rows: changed_rows,
+            cursor_row: cursor.row,
+            cursor_col: cursor.col,
+            cursor_visible: true,
+            title: backend.get_title(),
+            directory: backend.get_directory(),
+            num_rows: self.rows,
+            num_cols: self.cols,
+            is_full_frame: force_full,
+            events,
+        }
+    }
+
     fn to_info(&mut self) -> SessionInfo {
         SessionInfo {
             id: self.id.clone(),
@@ -774,19 +881,27 @@ impl Server {
                             );
                         }
 
-                        if let Some(msg) = frame_msg {
+                        if should_send_frame {
                             last_frame_time = now;
-                            broadcast_to_session(
-                                &sessions,
-                                &session_id,
-                                &msg,
-                                Some(ClientMode::Frame),
-                            );
+                            if let Some(msg) = frame_msg {
+                                broadcast_to_session(
+                                    &sessions,
+                                    &session_id,
+                                    &msg,
+                                    Some(ClientMode::Frame),
+                                );
+                            }
+                            let sessions_lock = sessions.read();
+                            if let Some(session) = sessions_lock.get(&session_id) {
+                                let binary_frame = session.get_binary_frame(false);
+                                drop(sessions_lock);
+                                broadcast_binary_frame(&sessions, &session_id, &binary_frame);
+                            }
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         if !coalesce_buf.is_empty() {
-                            let frame_msg = {
+                            let (frame_msg, binary_frame) = {
                                 let sessions_lock = sessions.read();
                                 if let Some(session) = sessions_lock.get(&session_id) {
                                     if let Err(e) = session.process_pty_output(&coalesce_buf) {
@@ -804,9 +919,10 @@ impl Server {
 
                                     let f = session.get_frame(false);
                                     let events = session.drain_events();
-                                    Some(ServerMessage::Frame { frame: f, events })
+                                    let bf = session.get_binary_frame(false);
+                                    (Some(ServerMessage::Frame { frame: f, events }), Some(bf))
                                 } else {
-                                    None
+                                    (None, None)
                                 }
                             };
 
@@ -820,6 +936,9 @@ impl Server {
                                     &msg,
                                     Some(ClientMode::Frame),
                                 );
+                            }
+                            if let Some(bf) = binary_frame {
+                                broadcast_binary_frame(&sessions, &session_id, &bf);
                             }
                         }
                         thread::sleep(Duration::from_millis(1));
@@ -939,6 +1058,54 @@ impl Server {
         None
     }
 
+    fn handle_attach(
+        &self,
+        session_id: &str,
+        writer: &Arc<Mutex<UnixStream>>,
+        client_mode: &mut ClientMode,
+        attached_session: &mut Option<String>,
+        binary_mode: bool,
+    ) -> Result<ServerMessage> {
+        let actual_id = self
+            .find_session_id(session_id)
+            .ok_or_else(|| anyhow::anyhow!("Session '{}' not found", session_id))?;
+
+        let mut sessions = self.sessions.write();
+        if let Some(session) = sessions.get_mut(&actual_id) {
+            session.last_attached = Some(chrono::Utc::now());
+            *client_mode = if binary_mode {
+                ClientMode::FrameBinary
+            } else {
+                ClientMode::Frame
+            };
+            session.attached_clients.push(AttachedClient {
+                writer: Arc::clone(writer),
+                mode: *client_mode,
+            });
+            *attached_session = Some(actual_id.clone());
+
+            let rows = session.rows;
+            let cols = session.cols;
+
+            drop(sessions);
+
+            eprintln!(
+                "[vtermrs] Attached to session: {} (binary: {})",
+                actual_id, binary_mode
+            );
+            Ok(ServerMessage::Attached {
+                session_id: actual_id,
+                rows,
+                cols,
+            })
+        } else {
+            Ok(ServerMessage::Error {
+                code: "SESSION_NOT_FOUND".to_string(),
+                message: format!("Session {} does not exist", session_id),
+            })
+        }
+    }
+
     fn handle_message(
         &self,
         msg: ClientMessage,
@@ -998,36 +1165,10 @@ impl Server {
                 Ok(ServerMessage::Created { session_id })
             }
             ClientMessage::Attach { session_id, .. } => {
-                let actual_id = self
-                    .find_session_id(&session_id)
-                    .ok_or_else(|| anyhow::anyhow!("Session '{}' not found", session_id))?;
-
-                let mut sessions = self.sessions.write();
-                if let Some(session) = sessions.get_mut(&actual_id) {
-                    session.last_attached = Some(chrono::Utc::now());
-                    session.attached_clients.push(AttachedClient {
-                        writer: Arc::clone(writer),
-                        mode: *client_mode,
-                    });
-                    *attached_session = Some(actual_id.clone());
-
-                    let rows = session.rows;
-                    let cols = session.cols;
-
-                    drop(sessions);
-
-                    eprintln!("[vtermrs] Attached to session: {}", actual_id);
-                    Ok(ServerMessage::Attached {
-                        session_id: actual_id,
-                        rows,
-                        cols,
-                    })
-                } else {
-                    Ok(ServerMessage::Error {
-                        code: "SESSION_NOT_FOUND".to_string(),
-                        message: format!("Session {} does not exist", session_id),
-                    })
-                }
+                self.handle_attach(&session_id, writer, client_mode, attached_session, false)
+            }
+            ClientMessage::AttachBinary { session_id, .. } => {
+                self.handle_attach(&session_id, writer, client_mode, attached_session, true)
             }
             ClientMessage::Detach { session_id } => {
                 let mut sessions = self.sessions.write();
@@ -1152,6 +1293,16 @@ fn send_message(writer: &Arc<Mutex<UnixStream>>, msg: &ServerMessage) -> Result<
     Ok(())
 }
 
+fn send_binary_frame(writer: &Arc<Mutex<UnixStream>>, frame: &BinaryFrameData) -> Result<()> {
+    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(frame)?;
+    let len = bytes.len() as u32;
+    let mut stream = writer.lock().unwrap();
+    stream.write_all(&len.to_le_bytes())?;
+    stream.write_all(&bytes)?;
+    stream.flush()?;
+    Ok(())
+}
+
 fn broadcast_to_session(
     sessions: &Sessions,
     session_id: &str,
@@ -1182,6 +1333,43 @@ fn broadcast_to_session(
         }
     }
 
+    remove_failed_clients(sessions, session_id, &clients, &failed_indices);
+}
+
+fn broadcast_binary_frame(sessions: &Sessions, session_id: &str, frame: &BinaryFrameData) {
+    let clients: Vec<AttachedClient> = {
+        let sessions_lock = sessions.read();
+        if let Some(session) = sessions_lock.get(session_id) {
+            session
+                .attached_clients
+                .iter()
+                .filter(|c| c.mode == ClientMode::FrameBinary)
+                .map(|c| AttachedClient {
+                    writer: Arc::clone(&c.writer),
+                    mode: c.mode,
+                })
+                .collect()
+        } else {
+            return;
+        }
+    };
+
+    let mut failed_indices = Vec::new();
+    for (idx, client) in clients.iter().enumerate() {
+        if send_binary_frame(&client.writer, frame).is_err() {
+            failed_indices.push(idx);
+        }
+    }
+
+    remove_failed_clients(sessions, session_id, &clients, &failed_indices);
+}
+
+fn remove_failed_clients(
+    sessions: &Sessions,
+    session_id: &str,
+    clients: &[AttachedClient],
+    failed_indices: &[usize],
+) {
     if !failed_indices.is_empty() {
         let mut sessions_lock = sessions.write();
         if let Some(session) = sessions_lock.get_mut(session_id) {

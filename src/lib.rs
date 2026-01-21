@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 pub mod backend;
 pub mod event;
+pub mod frame_protocol;
 mod image_storage;
 mod io;
 pub mod osc_interceptor;
@@ -633,6 +634,195 @@ fn insert_strings<'a>(env: &'a Env, objects: Value<'a>) -> Result<Value<'a>> {
         }
     }
     Ok(env.intern("nil")?)
+}
+
+#[defun(name = "vtermrs--parse-binary-frame")]
+fn parse_binary_frame<'a>(env: &'a Env, data: Value<'a>) -> Result<Value<'a>> {
+    use crate::frame_protocol::ArchivedBinaryFrameData;
+    use rkyv::rend::{u16_le, u64_le};
+
+    let bytes: Vec<u8> = if data.is_not_nil() {
+        let unibyte = env.call("string-as-unibyte", [data])?;
+        let s = unibyte.into_rust::<String>()?;
+        s.into_bytes()
+    } else {
+        return Ok(env.intern("nil")?);
+    };
+
+    let archived = match rkyv::access::<ArchivedBinaryFrameData, rkyv::rancor::Error>(&bytes) {
+        Ok(a) => a,
+        Err(_) => return Ok(env.intern("nil")?),
+    };
+
+    let mut rows_list = Vec::new();
+    for row in archived.rows.iter() {
+        let mut cells_list = Vec::new();
+        for cell in row.cells.iter() {
+            let char_code: u32 = cell.char_code.into();
+            let ch = char::from_u32(char_code).unwrap_or(' ');
+            let fg = archived_color_to_lisp(env, &cell.fg)?;
+            let bg = archived_color_to_lisp(env, &cell.bg)?;
+
+            let attrs = env.call(
+                "list",
+                [
+                    env.intern(":bold")?,
+                    (cell.attrs.bold).into_lisp(env)?,
+                    env.intern(":italic")?,
+                    (cell.attrs.italic).into_lisp(env)?,
+                    env.intern(":underline")?,
+                    (cell.attrs.underline).into_lisp(env)?,
+                    env.intern(":reverse")?,
+                    (cell.attrs.reverse).into_lisp(env)?,
+                    env.intern(":strike")?,
+                    (cell.attrs.strikethrough).into_lisp(env)?,
+                ],
+            )?;
+
+            let cell_plist = env.call(
+                "list",
+                [
+                    env.intern(":char")?,
+                    ch.to_string().into_lisp(env)?,
+                    env.intern(":fg")?,
+                    fg,
+                    env.intern(":bg")?,
+                    bg,
+                    env.intern(":attrs")?,
+                    attrs,
+                    env.intern(":width")?,
+                    (cell.width as i64).into_lisp(env)?,
+                ],
+            )?;
+            cells_list.push(cell_plist);
+        }
+
+        let cells_vec = env.call("vector", cells_list.as_slice())?;
+        let index: u16 = u16_le::from(row.index).into();
+        let hash: u64 = u64_le::from(row.hash).into();
+        let row_plist = env.call(
+            "list",
+            [
+                env.intern(":index")?,
+                (index as i64).into_lisp(env)?,
+                env.intern(":hash")?,
+                (hash as i64).into_lisp(env)?,
+                env.intern(":cells")?,
+                cells_vec,
+            ],
+        )?;
+        rows_list.push(row_plist);
+    }
+
+    let mut events_list = Vec::new();
+    for event in archived.events.iter() {
+        use crate::frame_protocol::ArchivedBinaryTermEvent;
+        let event_plist = match event {
+            ArchivedBinaryTermEvent::Bell => {
+                env.call("list", [env.intern(":type")?, env.intern("bell")?])?
+            }
+            ArchivedBinaryTermEvent::TitleChanged(title) => env.call(
+                "list",
+                [
+                    env.intern(":type")?,
+                    env.intern("title-changed")?,
+                    env.intern(":title")?,
+                    title.as_str().into_lisp(env)?,
+                ],
+            )?,
+            ArchivedBinaryTermEvent::DirectoryChanged(path) => env.call(
+                "list",
+                [
+                    env.intern(":type")?,
+                    env.intern("directory-changed")?,
+                    env.intern(":path")?,
+                    path.as_str().into_lisp(env)?,
+                ],
+            )?,
+            ArchivedBinaryTermEvent::ClipboardSet(data) => env.call(
+                "list",
+                [
+                    env.intern(":type")?,
+                    env.intern("clipboard-set")?,
+                    env.intern(":data")?,
+                    data.as_str().into_lisp(env)?,
+                ],
+            )?,
+        };
+        events_list.push(event_plist);
+    }
+
+    let title = if let Some(t) = archived.title.as_ref() {
+        t.as_str().into_lisp(env)?
+    } else {
+        env.intern("nil")?
+    };
+
+    let directory = if let Some(d) = archived.directory.as_ref() {
+        d.as_str().into_lisp(env)?
+    } else {
+        env.intern("nil")?
+    };
+
+    let rows_vec = env.call("vector", rows_list.as_slice())?;
+    let events_vec = env.call("vector", events_list.as_slice())?;
+
+    let cursor_row: u16 = u16_le::from(archived.cursor_row).into();
+    let cursor_col: u16 = u16_le::from(archived.cursor_col).into();
+    let num_rows: u16 = u16_le::from(archived.num_rows).into();
+    let num_cols: u16 = u16_le::from(archived.num_cols).into();
+
+    let result1 = env.call(
+        "list",
+        [
+            env.intern(":rows")?,
+            rows_vec,
+            env.intern(":cursor-row")?,
+            (cursor_row as i64).into_lisp(env)?,
+            env.intern(":cursor-col")?,
+            (cursor_col as i64).into_lisp(env)?,
+            env.intern(":cursor-visible")?,
+            archived.cursor_visible.into_lisp(env)?,
+            env.intern(":title")?,
+            title,
+            env.intern(":directory")?,
+            directory,
+        ],
+    )?;
+
+    let result2 = env.call(
+        "list",
+        [
+            env.intern(":num-rows")?,
+            (num_rows as i64).into_lisp(env)?,
+            env.intern(":num-cols")?,
+            (num_cols as i64).into_lisp(env)?,
+            env.intern(":full-frame")?,
+            archived.is_full_frame.into_lisp(env)?,
+            env.intern(":events")?,
+            events_vec,
+        ],
+    )?;
+
+    env.call("append", [result1, result2])
+}
+
+fn archived_color_to_lisp<'a>(
+    env: &'a Env,
+    color: &crate::frame_protocol::ArchivedBinaryColor,
+) -> Result<Value<'a>> {
+    use crate::frame_protocol::ArchivedBinaryColor;
+    match color {
+        ArchivedBinaryColor::Default => env.intern("nil"),
+        ArchivedBinaryColor::Indexed(i) => env.call(
+            "list",
+            [env.intern(":indexed")?, (*i as i64).into_lisp(env)?],
+        ),
+        ArchivedBinaryColor::Rgb(r, g, b) => {
+            let hex = format!("#{:02x}{:02x}{:02x}", r, g, b);
+            hex.into_lisp(env)
+        }
+    }
 }
 
 #[defun]
