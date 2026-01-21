@@ -10,24 +10,71 @@
 //!   vtermrs new          # Create new session and attach
 
 use anyhow::{bail, Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+use crossbeam_channel::{bounded, Receiver, Sender};
 use portable_pty::{CommandBuilder, PtySize};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-// Import from the library crate
-use emacs_vtermrs::backend::wezterm::WeztermBackend;
 use emacs_vtermrs::backend::{Cell, CellAttrs, Color, VtBackend};
 use emacs_vtermrs::event::TermEvent;
 use emacs_vtermrs::osc_interceptor::OscInterceptor;
 use emacs_vtermrs::scrollback::RingScrollback;
+
+#[cfg(feature = "backend-alacritty")]
+use emacs_vtermrs::backend::alacritty::AlacrittyBackend;
+#[cfg(feature = "backend-libvtermrs")]
+use emacs_vtermrs::backend::libvtermrs::LibvtermrsBackend;
+#[cfg(feature = "backend-wezterm")]
+use emacs_vtermrs::backend::wezterm::WeztermBackend;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum BackendType {
+    #[cfg(feature = "backend-wezterm")]
+    Wezterm,
+    #[cfg(feature = "backend-libvtermrs")]
+    Libvtermrs,
+    #[cfg(feature = "backend-alacritty")]
+    Alacritty,
+}
+
+impl Default for BackendType {
+    fn default() -> Self {
+        #[cfg(feature = "backend-wezterm")]
+        return BackendType::Wezterm;
+        #[cfg(all(feature = "backend-libvtermrs", not(feature = "backend-wezterm")))]
+        return BackendType::Libvtermrs;
+        #[cfg(all(
+            feature = "backend-alacritty",
+            not(feature = "backend-wezterm"),
+            not(feature = "backend-libvtermrs")
+        ))]
+        return BackendType::Alacritty;
+    }
+}
+
+fn create_backend(
+    backend_type: BackendType,
+    rows: u16,
+    cols: u16,
+) -> Result<Box<dyn VtBackend + Send>> {
+    match backend_type {
+        #[cfg(feature = "backend-wezterm")]
+        BackendType::Wezterm => Ok(Box::new(WeztermBackend::new(rows, cols)?)),
+        #[cfg(feature = "backend-libvtermrs")]
+        BackendType::Libvtermrs => Ok(Box::new(LibvtermrsBackend::new(rows, cols)?)),
+        #[cfg(feature = "backend-alacritty")]
+        BackendType::Alacritty => Ok(Box::new(AlacrittyBackend::new(rows, cols)?)),
+    }
+}
 
 #[derive(Parser)]
 #[command(name = "vtermrs")]
@@ -37,6 +84,10 @@ struct Cli {
     /// Run server in daemon mode (background)
     #[arg(short = 'd', long = "daemon")]
     daemon: bool,
+
+    /// VT backend to use
+    #[arg(short = 'b', long = "backend", value_enum, default_value_t = BackendType::default())]
+    backend: BackendType,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -99,6 +150,8 @@ enum ClientMessage {
         env: HashMap<String, String>,
         rows: u16,
         cols: u16,
+        #[serde(default)]
+        backend: Option<BackendType>,
     },
     Attach {
         session_id: String,
@@ -314,6 +367,45 @@ struct AttachedClient {
     mode: ClientMode,
 }
 
+enum PtyCommand {
+    Write(Vec<u8>),
+    Resize { rows: u16, cols: u16 },
+    Shutdown,
+}
+
+struct RowHashCache {
+    hashes: Vec<AtomicU64>,
+}
+
+impl RowHashCache {
+    fn new(rows: usize) -> Self {
+        let mut hashes = Vec::with_capacity(rows);
+        for _ in 0..rows {
+            hashes.push(AtomicU64::new(0));
+        }
+        Self { hashes }
+    }
+
+    fn get(&self, row: usize) -> u64 {
+        self.hashes
+            .get(row)
+            .map(|h| h.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    fn set(&self, row: usize, hash: u64) {
+        if let Some(h) = self.hashes.get(row) {
+            h.store(hash, Ordering::Relaxed);
+        }
+    }
+
+    fn clear_all(&self) {
+        for h in &self.hashes {
+            h.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
 struct Session {
     id: String,
     name: Option<String>,
@@ -321,18 +413,22 @@ struct Session {
     cwd: String,
     created: chrono::DateTime<chrono::Utc>,
     last_attached: Option<chrono::DateTime<chrono::Utc>>,
-    pty_pair: portable_pty::PtyPair,
-    pty_writer: Box<dyn Write + Send>,
+    pty_master: Arc<Mutex<Box<dyn portable_pty::MasterPty + Send>>>,
+    pty_writer: Arc<parking_lot::Mutex<Box<dyn Write + Send>>>,
     child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
     rows: u16,
     cols: u16,
     attached_clients: Vec<AttachedClient>,
-    backend: Arc<Mutex<WeztermBackend>>,
-    interceptor: Arc<Mutex<OscInterceptor>>,
+    backend: Arc<parking_lot::RwLock<Box<dyn VtBackend + Send>>>,
+    interceptor: Arc<parking_lot::Mutex<OscInterceptor>>,
     #[allow(dead_code)]
-    scrollback: Arc<Mutex<RingScrollback>>,
-    pending_events: Arc<Mutex<Vec<TermEvent>>>,
-    row_hashes: Vec<u64>,
+    scrollback: Arc<parking_lot::Mutex<RingScrollback>>,
+    pending_events: Arc<parking_lot::Mutex<Vec<TermEvent>>>,
+    row_hashes: Arc<RowHashCache>,
+    #[allow(dead_code)]
+    pty_cmd_tx: Sender<PtyCommand>,
+    shutdown: Arc<AtomicBool>,
+    backend_type: BackendType,
 }
 
 impl Session {
@@ -345,6 +441,7 @@ impl Session {
         env: HashMap<String, String>,
         rows: u16,
         cols: u16,
+        backend_type: BackendType,
     ) -> Result<Self> {
         let pty_system = portable_pty::native_pty_system();
         let pty_pair = pty_system
@@ -368,14 +465,13 @@ impl Session {
             .spawn_command(cmd)
             .context("Failed to spawn shell")?;
 
+        let backend = create_backend(backend_type, rows, cols)?;
+        let (pty_cmd_tx, _pty_cmd_rx) = bounded::<PtyCommand>(256);
+
         let pty_writer = pty_pair
             .master
             .take_writer()
             .context("Failed to get PTY writer")?;
-
-        // Initialize VT backend
-        let backend =
-            WeztermBackend::new(rows, cols).context("Failed to create wezterm backend")?;
 
         Ok(Self {
             id,
@@ -384,17 +480,20 @@ impl Session {
             cwd,
             created: chrono::Utc::now(),
             last_attached: None,
-            pty_pair,
-            pty_writer,
+            pty_master: Arc::new(Mutex::new(pty_pair.master)),
+            pty_writer: Arc::new(parking_lot::Mutex::new(pty_writer)),
             child: Some(child),
             rows,
             cols,
             attached_clients: Vec::new(),
-            backend: Arc::new(Mutex::new(backend)),
-            interceptor: Arc::new(Mutex::new(OscInterceptor::new())),
-            scrollback: Arc::new(Mutex::new(RingScrollback::new(10000))),
-            pending_events: Arc::new(Mutex::new(Vec::new())),
-            row_hashes: vec![0; rows as usize],
+            backend: Arc::new(parking_lot::RwLock::new(backend)),
+            interceptor: Arc::new(parking_lot::Mutex::new(OscInterceptor::new())),
+            scrollback: Arc::new(parking_lot::Mutex::new(RingScrollback::new(10000))),
+            pending_events: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            row_hashes: Arc::new(RowHashCache::new(rows as usize)),
+            pty_cmd_tx,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            backend_type,
         })
     }
 
@@ -413,8 +512,9 @@ impl Session {
     fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
         self.rows = rows;
         self.cols = cols;
-        self.pty_pair
-            .master
+        self.pty_master
+            .lock()
+            .unwrap()
             .resize(PtySize {
                 rows,
                 cols,
@@ -423,30 +523,27 @@ impl Session {
             })
             .context("Failed to resize PTY")?;
 
-        self.backend.lock().unwrap().resize(rows, cols)?;
-        self.row_hashes.resize(rows as usize, 0);
-        self.row_hashes.fill(0);
+        self.backend.write().resize(rows, cols)?;
+        self.row_hashes.clear_all();
 
         Ok(())
     }
 
-    fn process_pty_output(&mut self, data: &[u8]) -> Result<()> {
-        // Process through OSC interceptor first
-        let filtered = self.interceptor.lock().unwrap().process(data);
+    fn process_pty_output(&self, data: &[u8]) -> Result<()> {
+        let filtered = self.interceptor.lock().process(data);
 
-        // Then through VT backend
         if !filtered.is_empty() {
-            self.backend.lock().unwrap().process_input(&filtered)?;
+            self.backend.write().process_input(&filtered)?;
         }
 
         Ok(())
     }
 
-    fn get_frame(&mut self, force_full: bool) -> FrameData {
+    fn get_frame(&self, force_full: bool) -> FrameData {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
 
-        let backend = self.backend.lock().unwrap();
+        let backend = self.backend.read();
         let cursor = backend.get_cursor();
 
         let mut changed_rows = Vec::new();
@@ -460,12 +557,10 @@ impl Session {
             cells.hash(&mut hasher);
             let new_hash = hasher.finish();
 
-            let old_hash = self.row_hashes.get(row_idx as usize).copied().unwrap_or(0);
+            let old_hash = self.row_hashes.get(row_idx as usize);
 
             if force_full || new_hash != old_hash {
-                if let Some(h) = self.row_hashes.get_mut(row_idx as usize) {
-                    *h = new_hash;
-                }
+                self.row_hashes.set(row_idx as usize, new_hash);
                 changed_rows.push(RowData {
                     index: row_idx,
                     hash: new_hash,
@@ -488,7 +583,7 @@ impl Session {
     }
 
     fn drain_events(&self) -> Vec<SerializableTermEvent> {
-        let mut events = self.pending_events.lock().unwrap();
+        let mut events = self.pending_events.lock();
         let result: Vec<SerializableTermEvent> = events
             .drain(..)
             .filter_map(|e| match e {
@@ -522,39 +617,40 @@ impl Session {
     }
 }
 
-type Sessions = Arc<Mutex<HashMap<String, Session>>>;
+type Sessions = Arc<parking_lot::RwLock<HashMap<String, Session>>>;
 
 struct Server {
     sessions: Sessions,
     socket_path: PathBuf,
-    next_id: Arc<Mutex<u64>>,
+    next_id: AtomicU64,
+    default_backend: BackendType,
 }
 
 impl Server {
-    fn new(socket_path: PathBuf) -> Self {
+    fn new(socket_path: PathBuf, default_backend: BackendType) -> Self {
         Self {
-            sessions: Arc::new(Mutex::new(HashMap::new())),
+            sessions: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             socket_path,
-            next_id: Arc::new(Mutex::new(0)),
+            next_id: AtomicU64::new(0),
+            default_backend,
         }
     }
 
     fn generate_id(&self) -> String {
-        let mut id = self.next_id.lock().unwrap();
-        let result = format!("{}", *id);
-        *id += 1;
-        result
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        format!("{}", id)
     }
 
     fn start_pty_reader(&self, session_id: String) {
         let sessions = Arc::clone(&self.sessions);
 
         thread::spawn(move || {
-            let mut pty_reader = {
-                let mut sessions_lock = sessions.lock().unwrap();
-                if let Some(session) = sessions_lock.get_mut(&session_id) {
-                    match session.pty_pair.master.try_clone_reader() {
-                        Ok(r) => r,
+            let (pty_reader, shutdown_flag) = {
+                let sessions_lock = sessions.read();
+                if let Some(session) = sessions_lock.get(&session_id) {
+                    let master = session.pty_master.lock().unwrap();
+                    match master.try_clone_reader() {
+                        Ok(r) => (r, Arc::clone(&session.shutdown)),
                         Err(_) => return,
                     }
                 } else {
@@ -562,12 +658,17 @@ impl Server {
                 }
             };
 
+            let mut pty_reader = pty_reader;
             let mut buf = [0u8; 8192];
             let mut coalesce_buf = Vec::with_capacity(32768);
             let mut last_frame_time = std::time::Instant::now();
             const FRAME_INTERVAL: Duration = Duration::from_micros(6944); // ~144fps
 
             loop {
+                if shutdown_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+
                 match pty_reader.read(&mut buf) {
                     Ok(0) => {
                         broadcast_to_session(
@@ -590,8 +691,8 @@ impl Server {
                             || coalesce_buf.len() >= 16384;
 
                         let (raw_msg, frame_msg) = {
-                            let mut sessions_lock = sessions.lock().unwrap();
-                            if let Some(session) = sessions_lock.get_mut(&session_id) {
+                            let sessions_lock = sessions.read();
+                            if let Some(session) = sessions_lock.get(&session_id) {
                                 if let Err(e) = session.process_pty_output(&coalesce_buf) {
                                     eprintln!("[vtermrs] Error processing PTY output: {}", e);
                                 }
@@ -638,8 +739,8 @@ impl Server {
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         if !coalesce_buf.is_empty() {
                             let frame_msg = {
-                                let mut sessions_lock = sessions.lock().unwrap();
-                                if let Some(session) = sessions_lock.get_mut(&session_id) {
+                                let sessions_lock = sessions.read();
+                                if let Some(session) = sessions_lock.get(&session_id) {
                                     if let Err(e) = session.process_pty_output(&coalesce_buf) {
                                         eprintln!("[vtermrs] Error processing PTY output: {}", e);
                                     }
@@ -692,7 +793,7 @@ impl Server {
     }
 
     fn cleanup_dead_sessions(&self) {
-        let mut sessions = self.sessions.lock().unwrap();
+        let mut sessions = self.sessions.write();
         let dead_ids: Vec<String> = sessions
             .iter_mut()
             .filter_map(|(id, s)| {
@@ -706,6 +807,9 @@ impl Server {
 
         for id in dead_ids {
             eprintln!("[vtermrs] Cleaning up dead session: {}", id);
+            if let Some(session) = sessions.get(&id) {
+                session.shutdown.store(true, Ordering::Relaxed);
+            }
             sessions.remove(&id);
         }
     }
@@ -721,7 +825,7 @@ impl Server {
         let writer = Arc::new(Mutex::new(stream));
         let mut line = String::new();
         let mut attached_session: Option<String> = None;
-        let mut client_mode = ClientMode::Raw; // Default to raw for CLI
+        let mut client_mode = ClientMode::Raw;
 
         loop {
             line.clear();
@@ -758,7 +862,7 @@ impl Server {
         }
 
         if let Some(session_id) = attached_session {
-            let mut sessions = self.sessions.lock().unwrap();
+            let mut sessions = self.sessions.write();
             if let Some(session) = sessions.get_mut(&session_id) {
                 session
                     .attached_clients
@@ -772,7 +876,7 @@ impl Server {
     }
 
     fn find_session_id(&self, id_or_name: &str) -> Option<String> {
-        let sessions = self.sessions.lock().unwrap();
+        let sessions = self.sessions.read();
 
         if sessions.contains_key(id_or_name) {
             return Some(id_or_name.to_string());
@@ -804,9 +908,11 @@ impl Server {
                 env,
                 rows,
                 cols,
+                backend,
             } => {
+                let backend_type = backend.unwrap_or(self.default_backend);
                 if let Some(ref n) = name {
-                    let sessions = self.sessions.lock().unwrap();
+                    let sessions = self.sessions.read();
                     for session in sessions.values() {
                         if session.name.as_deref() == Some(n) {
                             return Ok(ServerMessage::Error {
@@ -818,17 +924,29 @@ impl Server {
                 }
 
                 let session_id = self.generate_id();
-                let session =
-                    Session::new(session_id.clone(), name, shell, args, cwd, env, rows, cols)?;
+                let session = Session::new(
+                    session_id.clone(),
+                    name,
+                    shell,
+                    args,
+                    cwd,
+                    env,
+                    rows,
+                    cols,
+                    backend_type,
+                )?;
 
                 {
-                    let mut sessions = self.sessions.lock().unwrap();
+                    let mut sessions = self.sessions.write();
                     sessions.insert(session_id.clone(), session);
                 }
 
                 self.start_pty_reader(session_id.clone());
 
-                eprintln!("[vtermrs] Created session: {}", session_id);
+                eprintln!(
+                    "[vtermrs] Created session: {} (backend: {:?})",
+                    session_id, backend_type
+                );
                 Ok(ServerMessage::Created { session_id })
             }
             ClientMessage::Attach { session_id, .. } => {
@@ -836,7 +954,7 @@ impl Server {
                     .find_session_id(&session_id)
                     .ok_or_else(|| anyhow::anyhow!("Session '{}' not found", session_id))?;
 
-                let mut sessions = self.sessions.lock().unwrap();
+                let mut sessions = self.sessions.write();
                 if let Some(session) = sessions.get_mut(&actual_id) {
                     session.last_attached = Some(chrono::Utc::now());
                     session.attached_clients.push(AttachedClient {
@@ -864,7 +982,7 @@ impl Server {
                 }
             }
             ClientMessage::Detach { session_id } => {
-                let mut sessions = self.sessions.lock().unwrap();
+                let mut sessions = self.sessions.write();
                 if let Some(session) = sessions.get_mut(&session_id) {
                     session
                         .attached_clients
@@ -875,7 +993,7 @@ impl Server {
                 Ok(ServerMessage::Ok)
             }
             ClientMessage::List => {
-                let mut sessions = self.sessions.lock().unwrap();
+                let mut sessions = self.sessions.write();
                 let session_list: Vec<SessionInfo> =
                     sessions.values_mut().map(|s| s.to_info()).collect();
 
@@ -886,9 +1004,12 @@ impl Server {
             ClientMessage::Kill { session_id } => {
                 let actual_id = self.find_session_id(&session_id);
 
-                let mut sessions = self.sessions.lock().unwrap();
+                let mut sessions = self.sessions.write();
                 let id_to_remove = actual_id.unwrap_or(session_id.clone());
 
+                if let Some(session) = sessions.get(&id_to_remove) {
+                    session.shutdown.store(true, Ordering::Relaxed);
+                }
                 if sessions.remove(&id_to_remove).is_some() {
                     eprintln!("[vtermrs] Killed session: {}", id_to_remove);
                     Ok(ServerMessage::Ok)
@@ -900,10 +1021,12 @@ impl Server {
                 }
             }
             ClientMessage::Input { session_id, data } => {
-                let mut sessions = self.sessions.lock().unwrap();
-                if let Some(session) = sessions.get_mut(&session_id) {
-                    session.pty_writer.write_all(&data)?;
-                    session.pty_writer.flush()?;
+                let sessions = self.sessions.read();
+                if let Some(session) = sessions.get(&session_id) {
+                    let mut writer = session.pty_writer.lock();
+                    if writer.write_all(&data).is_ok() {
+                        let _ = writer.flush();
+                    }
                     Ok(ServerMessage::Ok)
                 } else {
                     Ok(ServerMessage::Error {
@@ -917,7 +1040,7 @@ impl Server {
                 rows,
                 cols,
             } => {
-                let mut sessions = self.sessions.lock().unwrap();
+                let mut sessions = self.sessions.write();
                 if let Some(session) = sessions.get_mut(&session_id) {
                     session.resize(rows, cols)?;
                     Ok(ServerMessage::Ok)
@@ -940,6 +1063,7 @@ impl Server {
             UnixListener::bind(&self.socket_path).context("Failed to bind Unix socket")?;
 
         eprintln!("[vtermrs] Listening on: {}", self.socket_path.display());
+        eprintln!("[vtermrs] Default backend: {:?}", self.default_backend);
         eprintln!("[vtermrs] Server started successfully");
 
         for stream in listener.incoming() {
@@ -947,13 +1071,14 @@ impl Server {
                 Ok(stream) => {
                     let sessions = Arc::clone(&self.sessions);
                     let socket_path = self.socket_path.clone();
-                    let next_id = Arc::clone(&self.next_id);
+                    let default_backend = self.default_backend;
 
                     thread::spawn(move || {
                         let server = Server {
                             sessions,
                             socket_path,
-                            next_id,
+                            next_id: AtomicU64::new(0),
+                            default_backend,
                         };
                         if let Err(e) = server.handle_client(stream) {
                             eprintln!("[vtermrs] Client error: {}", e);
@@ -986,7 +1111,7 @@ fn broadcast_to_session(
     target_mode: Option<ClientMode>,
 ) {
     let clients: Vec<AttachedClient> = {
-        let sessions_lock = sessions.lock().unwrap();
+        let sessions_lock = sessions.read();
         if let Some(session) = sessions_lock.get(session_id) {
             session
                 .attached_clients
@@ -1010,9 +1135,8 @@ fn broadcast_to_session(
     }
 
     if !failed_indices.is_empty() {
-        let mut sessions_lock = sessions.lock().unwrap();
+        let mut sessions_lock = sessions.write();
         if let Some(session) = sessions_lock.get_mut(session_id) {
-            // Remove failed clients by comparing Arc pointers
             let failed_writers: Vec<_> = failed_indices
                 .iter()
                 .filter_map(|&idx| clients.get(idx).map(|c| Arc::clone(&c.writer)))
@@ -1064,7 +1188,7 @@ fn server_is_running(socket_path: &PathBuf) -> bool {
     }
 }
 
-fn ensure_server_running(socket_path: &PathBuf) -> Result<()> {
+fn ensure_server_running(socket_path: &PathBuf, backend: BackendType) -> Result<()> {
     if server_is_running(socket_path) {
         return Ok(());
     }
@@ -1088,7 +1212,7 @@ fn ensure_server_running(socket_path: &PathBuf) -> Result<()> {
                 }
             }
 
-            let server = Server::new(socket_path_clone);
+            let server = Server::new(socket_path_clone, backend);
             let _ = server.run();
             std::process::exit(0);
         }
@@ -1140,8 +1264,8 @@ fn get_default_shell() -> String {
     std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string())
 }
 
-fn cmd_list(socket_path: &PathBuf) -> Result<()> {
-    ensure_server_running(socket_path)?;
+fn cmd_list(socket_path: &PathBuf, backend: BackendType) -> Result<()> {
+    ensure_server_running(socket_path, backend)?;
 
     let mut client = Client::new(socket_path)?;
     let response = client.send(&ClientMessage::List)?;
@@ -1184,8 +1308,8 @@ fn cmd_list(socket_path: &PathBuf) -> Result<()> {
     Ok(())
 }
 
-fn cmd_kill(socket_path: &PathBuf, session_id: &str) -> Result<()> {
-    ensure_server_running(socket_path)?;
+fn cmd_kill(socket_path: &PathBuf, session_id: &str, backend: BackendType) -> Result<()> {
+    ensure_server_running(socket_path, backend)?;
 
     let mut client = Client::new(socket_path)?;
     let response = client.send(&ClientMessage::Kill {
@@ -1211,8 +1335,9 @@ fn cmd_new(
     shell: Option<String>,
     cwd: Option<String>,
     detached: bool,
+    backend: BackendType,
 ) -> Result<()> {
-    ensure_server_running(socket_path)?;
+    ensure_server_running(socket_path, backend)?;
 
     let shell = shell.unwrap_or_else(get_default_shell);
     let cwd = cwd.unwrap_or_else(|| {
@@ -1232,6 +1357,7 @@ fn cmd_new(
         env: std::env::vars().collect(),
         rows,
         cols,
+        backend: Some(backend),
     })?;
 
     match response {
@@ -1241,7 +1367,7 @@ fn cmd_new(
                 println!("Created session: {}", display);
             } else {
                 drop(client);
-                cmd_attach(socket_path, Some(session_id), true)?;
+                cmd_attach(socket_path, Some(session_id), true, backend)?;
             }
         }
         ServerMessage::Error { code, message } => {
@@ -1253,8 +1379,13 @@ fn cmd_new(
     Ok(())
 }
 
-fn cmd_attach(socket_path: &PathBuf, session_id: Option<String>, force: bool) -> Result<()> {
-    ensure_server_running(socket_path)?;
+fn cmd_attach(
+    socket_path: &PathBuf,
+    session_id: Option<String>,
+    force: bool,
+    backend: BackendType,
+) -> Result<()> {
+    ensure_server_running(socket_path, backend)?;
 
     let session_id = match session_id {
         Some(id) => id,
@@ -1533,8 +1664,8 @@ extern "C" fn handle_sigwinch(_: i32) {
     RESIZE_FLAG.store(true, Ordering::SeqCst);
 }
 
-fn run_server_foreground(socket_path: PathBuf) -> Result<()> {
-    let server = Server::new(socket_path.clone());
+fn run_server_foreground(socket_path: PathBuf, backend: BackendType) -> Result<()> {
+    let server = Server::new(socket_path.clone(), backend);
 
     let socket_path_clone = socket_path.clone();
     ctrlc::set_handler(move || {
@@ -1546,7 +1677,7 @@ fn run_server_foreground(socket_path: PathBuf) -> Result<()> {
     server.run()
 }
 
-fn run_server_daemon(socket_path: PathBuf) -> Result<()> {
+fn run_server_daemon(socket_path: PathBuf, backend: BackendType) -> Result<()> {
     if server_is_running(&socket_path) {
         println!("Server is already running at {}", socket_path.display());
         return Ok(());
@@ -1558,7 +1689,7 @@ fn run_server_daemon(socket_path: PathBuf) -> Result<()> {
 
     match daemonize.start() {
         Ok(_) => {
-            let server = Server::new(socket_path);
+            let server = Server::new(socket_path, backend);
             server.run()
         }
         Err(e) => bail!("Failed to daemonize: {}", e),
@@ -1572,22 +1703,25 @@ fn main() -> Result<()> {
 
     let cli = Cli::parse();
     let socket_path = get_socket_path();
+    let backend = cli.backend;
 
     if cli.daemon {
-        return run_server_daemon(socket_path);
+        return run_server_daemon(socket_path, backend);
     }
 
     match cli.command {
-        Some(Commands::List) => cmd_list(&socket_path),
-        Some(Commands::Attach { session, force }) => cmd_attach(&socket_path, session, force),
+        Some(Commands::List) => cmd_list(&socket_path, backend),
+        Some(Commands::Attach { session, force }) => {
+            cmd_attach(&socket_path, session, force, backend)
+        }
         Some(Commands::New {
             name,
             shell,
             cwd,
             detached,
-        }) => cmd_new(&socket_path, name, shell, cwd, detached),
-        Some(Commands::Kill { session }) => cmd_kill(&socket_path, &session),
-        Some(Commands::Server) => run_server_foreground(socket_path),
-        None => cmd_new(&socket_path, None, None, None, false),
+        }) => cmd_new(&socket_path, name, shell, cwd, detached, backend),
+        Some(Commands::Kill { session }) => cmd_kill(&socket_path, &session, backend),
+        Some(Commands::Server) => run_server_foreground(socket_path, backend),
+        None => cmd_new(&socket_path, None, None, None, false, backend),
     }
 }
