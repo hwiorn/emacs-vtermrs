@@ -15,6 +15,7 @@ use libvterm_rs::{
 };
 
 use crate::event::{EventSender, TermEvent};
+use crate::scrollback::ScrollbackLine;
 use parking_lot::RwLock;
 use std::os::raw::{c_int, c_void};
 
@@ -22,6 +23,8 @@ use std::os::raw::{c_int, c_void};
 struct CallbackContext {
     state: RwLock<BackendState>,
     event_tx: RwLock<Option<EventSender>>,
+    vterm_state: *mut VTermState,
+    cols: u16,
 }
 
 #[cfg(feature = "backend-libvtermrs")]
@@ -29,6 +32,7 @@ struct BackendState {
     damage: DamageRegion,
     cursor: CursorPos,
     is_invalidated: bool,
+    scrollback: Vec<ScrollbackLine>,
 }
 
 #[cfg(feature = "backend-libvtermrs")]
@@ -159,7 +163,7 @@ impl LibvtermrsBackend {
     }
 
     /// Generate escape sequence for a key with modifiers
-    fn key_to_bytes(key: TermKey, mods: Modifiers) -> Vec<u8> {
+    fn key_to_bytes(key: TermKey, mods: Modifiers, app_cursor: bool) -> Vec<u8> {
         let mut result = Vec::new();
         let alt = mods.contains(Modifiers::ALT);
 
@@ -172,10 +176,16 @@ impl LibvtermrsBackend {
             TermKey::Tab => result.push(0x09),
             TermKey::Backspace => result.push(0x7f),
             TermKey::Escape => result.push(0x1b),
+            TermKey::Up if app_cursor => result.extend_from_slice(b"\x1bOA"),
+            TermKey::Down if app_cursor => result.extend_from_slice(b"\x1bOB"),
+            TermKey::Right if app_cursor => result.extend_from_slice(b"\x1bOC"),
+            TermKey::Left if app_cursor => result.extend_from_slice(b"\x1bOD"),
             TermKey::Up => result.extend_from_slice(b"\x1b[A"),
             TermKey::Down => result.extend_from_slice(b"\x1b[B"),
             TermKey::Right => result.extend_from_slice(b"\x1b[C"),
             TermKey::Left => result.extend_from_slice(b"\x1b[D"),
+            TermKey::Home if app_cursor => result.extend_from_slice(b"\x1bOH"),
+            TermKey::End if app_cursor => result.extend_from_slice(b"\x1bOF"),
             TermKey::Home => result.extend_from_slice(b"\x1b[H"),
             TermKey::End => result.extend_from_slice(b"\x1b[F"),
             TermKey::PageUp => result.extend_from_slice(b"\x1b[5~"),
@@ -240,6 +250,8 @@ impl LibvtermrsBackend {
 #[cfg(feature = "backend-libvtermrs")]
 unsafe extern "C" fn damage_callback(rect: VTermRect, user: *mut c_void) -> c_int {
     if user.is_null() {
+        #[cfg(debug_assertions)]
+        eprintln!("[libvtermrs] damage_callback: user is null");
         return 0;
     }
     let ctx = unsafe { &*(user as *const CallbackContext) };
@@ -247,6 +259,12 @@ unsafe extern "C" fn damage_callback(rect: VTermRect, user: *mut c_void) -> c_in
 
     let start = rect.start_row as u16;
     let end = rect.end_row as u16;
+
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "[libvtermrs] damage_callback: rows {}-{}, was_invalidated={}",
+        start, end, guard.is_invalidated
+    );
 
     if guard.damage.end_row > guard.damage.start_row {
         guard.damage.start_row = guard.damage.start_row.min(start);
@@ -284,6 +302,185 @@ unsafe extern "C" fn movecursor_callback(
 }
 
 #[cfg(feature = "backend-libvtermrs")]
+unsafe extern "C" fn sb_pushline_callback(
+    cols: c_int,
+    cells: *const VTermScreenCell,
+    user: *mut c_void,
+) -> c_int {
+    if user.is_null() || cells.is_null() {
+        return 0;
+    }
+    let ctx = unsafe { &*(user as *const CallbackContext) };
+    let cells_slice = unsafe { std::slice::from_raw_parts(cells, cols as usize) };
+
+    let line = scrollback_line_from_libvtermrs_cells(cells_slice, ctx.vterm_state);
+
+    if let Some(ref tx) = *ctx.event_tx.read() {
+        let _ = tx.send(TermEvent::ScrollbackPush(line.clone()));
+    }
+
+    ctx.state.write().scrollback.push(line);
+    1
+}
+
+#[cfg(feature = "backend-libvtermrs")]
+unsafe extern "C" fn sb_popline_callback(
+    cols: c_int,
+    cells: *mut VTermScreenCell,
+    user: *mut c_void,
+) -> c_int {
+    if user.is_null() || cells.is_null() {
+        return 0;
+    }
+    let ctx = unsafe { &*(user as *const CallbackContext) };
+    let mut guard = ctx.state.write();
+
+    if let Some(line) = guard.scrollback.pop() {
+        scrollback_line_to_libvtermrs_cells(&line, cells, cols as usize);
+        1
+    } else {
+        0
+    }
+}
+
+#[cfg(feature = "backend-libvtermrs")]
+unsafe extern "C" fn sb_clear_callback(user: *mut c_void) -> c_int {
+    if user.is_null() {
+        return 0;
+    }
+    let ctx = unsafe { &*(user as *const CallbackContext) };
+    ctx.state.write().scrollback.clear();
+    1
+}
+
+#[cfg(feature = "backend-libvtermrs")]
+fn scrollback_line_from_libvtermrs_cells(
+    cells: &[VTermScreenCell],
+    vterm_state: *mut VTermState,
+) -> ScrollbackLine {
+    use libvterm_rs::vterm_state_get_default_colors;
+
+    let mut default_fg = VTermColor::default();
+    let mut default_bg = VTermColor::default();
+    if !vterm_state.is_null() {
+        unsafe {
+            vterm_state_get_default_colors(vterm_state, &mut default_fg, &mut default_bg);
+        }
+    }
+
+    let converted: Vec<Cell> = cells
+        .iter()
+        .map(|c| {
+            let mut chars = ['\0'; 6];
+            let mut char_count = 0;
+            while char_count < 6 && c.chars[char_count] != 0 {
+                if let Some(ch) = char::from_u32(c.chars[char_count]) {
+                    chars[char_count] = ch;
+                }
+                char_count += 1;
+            }
+
+            let fg = convert_libvtermrs_color(&c.fg, &default_fg, true);
+            let bg = convert_libvtermrs_color(&c.bg, &default_bg, false);
+
+            Cell {
+                chars,
+                char_count: char_count as u8,
+                width: (c.width as u8).max(1),
+                fg,
+                bg,
+                attrs: convert_libvtermrs_attrs(&c.attrs),
+                underline_style: UnderlineStyle::None,
+                underline_color: None,
+            }
+        })
+        .collect();
+
+    ScrollbackLine {
+        cells: converted,
+        wrapped: false,
+    }
+}
+
+#[cfg(feature = "backend-libvtermrs")]
+fn convert_libvtermrs_color(color: &VTermColor, default_color: &VTermColor, is_fg: bool) -> Color {
+    if color.is_default_fg() || color.is_default_bg() {
+        return Color::Default;
+    }
+    if color.is_indexed() {
+        if let Some(idx) = color.get_index() {
+            return Color::Indexed(idx);
+        }
+    }
+    if let Some((r, g, b)) = color.get_rgb() {
+        return Color::Rgb(r, g, b);
+    }
+    Color::Default
+}
+
+#[cfg(feature = "backend-libvtermrs")]
+fn convert_libvtermrs_attrs(attrs: &libvterm_rs::VTermScreenCellAttrs) -> CellAttrs {
+    let mut cell_attrs = CellAttrs::empty();
+    if attrs.bold() {
+        cell_attrs |= CellAttrs::BOLD;
+    }
+    if attrs.italic() {
+        cell_attrs |= CellAttrs::ITALIC;
+    }
+    if attrs.underline() > 0 {
+        cell_attrs |= CellAttrs::UNDERLINE;
+    }
+    if attrs.strike() {
+        cell_attrs |= CellAttrs::STRIKE;
+    }
+    if attrs.reverse() {
+        cell_attrs |= CellAttrs::REVERSE;
+    }
+    if attrs.blink() {
+        cell_attrs |= CellAttrs::BLINK;
+    }
+    cell_attrs
+}
+
+#[cfg(feature = "backend-libvtermrs")]
+fn scrollback_line_to_libvtermrs_cells(
+    line: &ScrollbackLine,
+    cells: *mut VTermScreenCell,
+    cols: usize,
+) {
+    unsafe {
+        for i in 0..cols.min(line.cells.len()) {
+            let cell = &line.cells[i];
+            let out = &mut *cells.add(i);
+
+            for j in 0..6 {
+                out.chars[j] = cell.chars[j] as u32;
+            }
+            out.width = cell.width as i8;
+            out.fg = color_to_libvtermrs(&cell.fg);
+            out.bg = color_to_libvtermrs(&cell.bg);
+        }
+
+        for i in line.cells.len()..cols {
+            let out = &mut *cells.add(i);
+            for j in 0..6 {
+                out.chars[j] = 0;
+            }
+            out.width = 1;
+        }
+    }
+}
+
+#[cfg(feature = "backend-libvtermrs")]
+fn color_to_libvtermrs(color: &Color) -> VTermColor {
+    match color {
+        Color::Default => VTermColor::default(),
+        Color::Indexed(idx) => VTermColor::indexed(*idx),
+        Color::Rgb(r, g, b) => VTermColor::rgb(*r, *g, *b),
+    }
+}
+
+#[cfg(feature = "backend-libvtermrs")]
 impl VtBackend for LibvtermrsBackend {
     fn new(rows: u16, cols: u16) -> Result<Self> {
         let vt = VTerm::new(rows as c_int, cols as c_int);
@@ -302,8 +499,11 @@ impl VtBackend for LibvtermrsBackend {
                 damage: DamageRegion::default(),
                 cursor: CursorPos { row: 0, col: 0 },
                 is_invalidated: true,
+                scrollback: Vec::new(),
             }),
             event_tx: RwLock::new(None),
+            vterm_state: state,
+            cols,
         });
         let ctx_ptr = Box::into_raw(ctx);
 
@@ -314,9 +514,9 @@ impl VtBackend for LibvtermrsBackend {
             settermprop: None,
             bell: None,
             resize: None,
-            sb_pushline: None,
-            sb_popline: None,
-            sb_clear: None,
+            sb_pushline: Some(sb_pushline_callback),
+            sb_popline: Some(sb_popline_callback),
+            sb_clear: Some(sb_clear_callback),
         });
 
         unsafe {
@@ -336,12 +536,26 @@ impl VtBackend for LibvtermrsBackend {
     }
 
     fn process_input(&mut self, data: &[u8]) -> Result<()> {
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "[libvtermrs] process_input: {} bytes, is_invalidated_before={}",
+            data.len(),
+            self.is_invalidated()
+        );
+
         vterm_input_write(
             self.vt,
             data.as_ptr() as *const std::os::raw::c_char,
             data.len(),
         );
         vterm_screen_flush_damage(self.screen);
+
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "[libvtermrs] process_input: after flush, is_invalidated={}",
+            self.is_invalidated()
+        );
+
         Ok(())
     }
 
@@ -433,7 +647,8 @@ impl VtBackend for LibvtermrsBackend {
     }
 
     fn keyboard_key(&mut self, key: TermKey, mods: Modifiers) {
-        let bytes = Self::key_to_bytes(key, mods);
+        let app_cursor = unsafe { (*self.state).is_application_cursor_keys() };
+        let bytes = Self::key_to_bytes(key, mods, app_cursor);
         self.output_buffer.extend_from_slice(&bytes);
     }
 
@@ -483,11 +698,18 @@ impl VtBackend for LibvtermrsBackend {
 impl Drop for LibvtermrsBackend {
     fn drop(&mut self) {
         unsafe {
-            if !self.ctx.is_null() {
-                let _ = Box::from_raw(self.ctx);
+            // Clear callbacks first to prevent any potential use-after-free
+            // if vterm_free triggers any cleanup that invokes callbacks
+            if !self.screen.is_null() {
+                vterm_screen_set_callbacks(self.screen, std::ptr::null(), std::ptr::null_mut());
             }
+            // Now safe to drop vt (which owns screen and state)
             if !self.vt.is_null() {
                 libvterm_rs::vterm_free(self.vt);
+            }
+            // Finally drop the callback context
+            if !self.ctx.is_null() {
+                let _ = Box::from_raw(self.ctx);
             }
         }
     }
@@ -581,5 +803,106 @@ impl VtBackend for LibvtermrsBackend {
 
     fn get_cols(&self) -> u16 {
         self.cols
+    }
+}
+
+#[cfg(all(test, feature = "backend-libvtermrs"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_color_persistence_through_backend() {
+        let mut backend = LibvtermrsBackend::new(24, 80).unwrap();
+
+        backend.process_input(b"\x1b[31mRED\x1b[0m").unwrap();
+
+        let cell = backend.get_screen_cell(0, 0);
+        assert_eq!(cell.char(), 'R');
+        assert!(
+            matches!(cell.fg, Color::Indexed(1)),
+            "Expected red (indexed 1), got {:?}",
+            cell.fg
+        );
+
+        backend.process_input(b"\nNormal text").unwrap();
+
+        let cell = backend.get_screen_cell(0, 0);
+        assert_eq!(cell.char(), 'R');
+        assert!(
+            matches!(cell.fg, Color::Indexed(1)),
+            "Red cell should still be red after newline, got {:?}",
+            cell.fg
+        );
+    }
+
+    #[test]
+    fn test_color_after_scroll() {
+        let mut backend = LibvtermrsBackend::new(5, 80).unwrap();
+
+        backend.process_input(b"\x1b[32mGREEN\x1b[0m").unwrap();
+
+        let cell = backend.get_screen_cell(0, 0);
+        assert!(
+            matches!(cell.fg, Color::Indexed(2)),
+            "Expected green (indexed 2), got {:?}",
+            cell.fg
+        );
+
+        for i in 0..10 {
+            backend
+                .process_input(format!("\nLine {}", i).as_bytes())
+                .unwrap();
+        }
+
+        let _cell = backend.get_screen_cell(0, 0);
+    }
+
+    #[test]
+    fn test_default_color_detection() {
+        let mut backend = LibvtermrsBackend::new(24, 80).unwrap();
+
+        backend.process_input(b"Default").unwrap();
+
+        let cell = backend.get_screen_cell(0, 0);
+        assert_eq!(cell.char(), 'D');
+        assert!(
+            matches!(cell.fg, Color::Default),
+            "Expected default color, got {:?}",
+            cell.fg
+        );
+
+        backend.process_input(b"\x1b[31mRed").unwrap();
+
+        let cell = backend.get_screen_cell(0, 7);
+        assert_eq!(cell.char(), 'R');
+        assert!(
+            matches!(cell.fg, Color::Indexed(1)),
+            "Expected red, got {:?}",
+            cell.fg
+        );
+
+        backend.process_input(b"\x1b[0mNormal").unwrap();
+
+        let cell = backend.get_screen_cell(0, 10);
+        assert_eq!(cell.char(), 'N');
+        assert!(
+            matches!(cell.fg, Color::Default),
+            "Expected default after reset, got {:?}",
+            cell.fg
+        );
+
+        let cell = backend.get_screen_cell(0, 0);
+        assert!(
+            matches!(cell.fg, Color::Default),
+            "Original default should still be default, got {:?}",
+            cell.fg
+        );
+
+        let cell = backend.get_screen_cell(0, 7);
+        assert!(
+            matches!(cell.fg, Color::Indexed(1)),
+            "Red should still be red, got {:?}",
+            cell.fg
+        );
     }
 }
