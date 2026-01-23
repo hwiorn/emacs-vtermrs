@@ -24,8 +24,12 @@ pub struct ghostty_vt_cell_data_t {
     pub bg_b: u8,
     /// Style flags
     pub flags: u8,
-    /// Underline style (0=none, 1=single, 2=double, 3=curly, 4=dotted, 5=dashed)
-    pub underline_style: u8,
+    /// Color type flags:
+    /// bit 0: fg is default (1) or not (0)
+    /// bit 1: bg is default (1) or not (0)
+    /// bit 2: fg is palette index (1) or RGB (0) - if not default
+    /// bit 3: bg is palette index (1) or RGB (0) - if not default
+    pub color_flags: u8,
 }
 
 pub const PINNED_GHOSTTY_TAG: &str = "main (250877eff)";
@@ -100,6 +104,8 @@ unsafe extern "C" {
         rows: u16,
     ) -> ghostty_vt_bytes_t;
 
+    pub fn ghostty_vt_terminal_clear_damage(terminal: *mut core::ffi::c_void, rows: u16);
+
     pub fn ghostty_vt_terminal_take_viewport_scroll_delta(terminal: *mut core::ffi::c_void) -> i32;
 
     pub fn ghostty_vt_terminal_hyperlink_at(
@@ -115,6 +121,10 @@ unsafe extern "C" {
     ) -> ghostty_vt_bytes_t;
 
     pub fn ghostty_vt_bytes_free(bytes: ghostty_vt_bytes_t);
+
+    /// Free CellData array returned by get_cells_batch
+    /// MUST be used instead of ghostty_vt_bytes_free for CellData arrays
+    pub fn ghostty_vt_cells_free(bytes: ghostty_vt_bytes_t);
 
     // Scrollback API
     pub fn ghostty_vt_terminal_scrollback_len(terminal: *mut core::ffi::c_void) -> u32;

@@ -39,6 +39,7 @@ pub struct CellStyle {
     pub fg: Rgb,
     pub bg: Rgb,
     pub flags: u8,
+    pub color_flags: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -48,7 +49,7 @@ pub struct CellData {
     pub fg: Rgb,
     pub bg: Rgb,
     pub flags: u8,
-    pub underline_style: u8,
+    pub color_flags: u8,
 }
 
 impl Default for CellData {
@@ -63,7 +64,7 @@ impl Default for CellData {
             },
             bg: Rgb { r: 0, g: 0, b: 0 },
             flags: 0,
-            underline_style: 0,
+            color_flags: 0x03,
         }
     }
 }
@@ -230,6 +231,7 @@ impl Terminal {
                     b: chunk[5],
                 },
                 flags: chunk[6],
+                color_flags: chunk[7],
             });
         }
 
@@ -296,6 +298,10 @@ impl Terminal {
         }
         unsafe { ghostty_vt_sys::ghostty_vt_bytes_free(bytes) };
         Ok(out)
+    }
+
+    pub fn clear_damage(&mut self, rows: u16) {
+        unsafe { ghostty_vt_sys::ghostty_vt_terminal_clear_damage(self.ptr.as_ptr(), rows) }
     }
 
     pub fn take_viewport_scroll_delta(&mut self) -> i32 {
@@ -413,6 +419,7 @@ impl Terminal {
                     b: chunk[5],
                 },
                 flags: chunk[6],
+                color_flags: chunk[7],
             });
         }
 
@@ -448,7 +455,7 @@ impl Terminal {
                 b: raw.bg_b,
             },
             flags: raw.flags,
-            underline_style: raw.underline_style,
+            color_flags: raw.color_flags,
         }
     }
 
@@ -504,12 +511,12 @@ impl Terminal {
                         b: raw.bg_b,
                     },
                     flags: raw.flags,
-                    underline_style: raw.underline_style,
+                    color_flags: raw.color_flags,
                 }
             })
             .collect();
 
-        unsafe { ghostty_vt_sys::ghostty_vt_bytes_free(bytes) };
+        unsafe { ghostty_vt_sys::ghostty_vt_cells_free(bytes) };
         result
     }
 
@@ -559,6 +566,7 @@ impl Terminal {
                     b: chunk[5],
                 },
                 flags: chunk[6],
+                color_flags: chunk[7],
             });
         }
 
@@ -629,6 +637,7 @@ impl Terminal {
                         b: chunk[5],
                     },
                     flags: chunk[6],
+                    color_flags: chunk[7],
                 });
             }
             offset += styles_len;

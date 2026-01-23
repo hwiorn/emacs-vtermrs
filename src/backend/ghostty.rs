@@ -67,17 +67,36 @@ impl GhosttyBackend {
         );
     }
 
-    fn normalize_color(&self, r: u8, g: u8, b: u8, is_fg: bool) -> Color {
-        let default = if is_fg {
-            self.default_fg
-        } else {
-            self.default_bg
-        };
-        if (r, g, b) == default {
+    fn color_from_flags(&self, r: u8, g: u8, b: u8, color_flags: u8, is_fg: bool) -> Color {
+        let default_bit = if is_fg { 0x01 } else { 0x02 };
+
+        let color = if color_flags & default_bit != 0 {
             Color::Default
         } else {
             Color::Rgb(r, g, b)
+        };
+
+        // Debug: log color conversion for first few cells
+        static mut DEBUG_COUNT: u32 = 0;
+        unsafe {
+            if DEBUG_COUNT < 20 {
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open("/tmp/vtermrs-ghostty-color.log")
+                {
+                    use std::io::Write;
+                    let _ = writeln!(
+                        f,
+                        "[color_from_flags] is_fg={}, r={}, g={}, b={}, color_flags={:#04x}, default_bit={:#04x}, result={:?}",
+                        is_fg, r, g, b, color_flags, default_bit, color
+                    );
+                }
+                DEBUG_COUNT += 1;
+            }
         }
+
+        color
     }
 
     pub fn get_row_text(&self, row: u16) -> String {
@@ -116,8 +135,8 @@ impl GhosttyBackend {
 
     fn make_cell_from_style(&self, c: char, style: Option<&ghostty_vt::CellStyle>) -> Cell {
         let (fg, bg, attrs) = if let Some(s) = style {
-            let fg = self.normalize_color(s.fg.r, s.fg.g, s.fg.b, true);
-            let bg = self.normalize_color(s.bg.r, s.bg.g, s.bg.b, false);
+            let fg = self.color_from_flags(s.fg.r, s.fg.g, s.fg.b, s.color_flags, true);
+            let bg = self.color_from_flags(s.bg.r, s.bg.g, s.bg.b, s.color_flags, false);
 
             let mut attrs = CellAttrs::empty();
             if s.flags & 0x02 != 0 {
@@ -168,9 +187,20 @@ impl GhosttyBackend {
         cells_data
             .into_iter()
             .map(|cell_data| {
-                let fg = self.normalize_color(cell_data.fg.r, cell_data.fg.g, cell_data.fg.b, true);
-                let bg =
-                    self.normalize_color(cell_data.bg.r, cell_data.bg.g, cell_data.bg.b, false);
+                let fg = self.color_from_flags(
+                    cell_data.fg.r,
+                    cell_data.fg.g,
+                    cell_data.fg.b,
+                    cell_data.color_flags,
+                    true,
+                );
+                let bg = self.color_from_flags(
+                    cell_data.bg.r,
+                    cell_data.bg.g,
+                    cell_data.bg.b,
+                    cell_data.color_flags,
+                    false,
+                );
 
                 let mut attrs = CellAttrs::empty();
                 if cell_data.flags & 0x02 != 0 {
@@ -191,14 +221,7 @@ impl GhosttyBackend {
 
                 let mut chars = ['\0'; 6];
                 chars[0] = cell_data.char;
-                let underline_style = match cell_data.underline_style {
-                    1 => UnderlineStyle::Single,
-                    2 => UnderlineStyle::Double,
-                    3 => UnderlineStyle::Curly,
-                    4 => UnderlineStyle::Dotted,
-                    5 => UnderlineStyle::Dashed,
-                    _ => UnderlineStyle::None,
-                };
+
                 Cell {
                     chars,
                     char_count: 1,
@@ -206,7 +229,7 @@ impl GhosttyBackend {
                     fg,
                     bg,
                     attrs,
-                    underline_style,
+                    underline_style: UnderlineStyle::None,
                     underline_color: None,
                 }
             })
@@ -251,6 +274,20 @@ impl VtBackend for GhosttyBackend {
 
         let scrollback_delta = self.terminal.take_scrollback_delta();
         if scrollback_delta > 0 {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("/tmp/vtermrs-ghostty-scrollback.log")
+            {
+                use std::io::Write;
+                let _ = writeln!(
+                    f,
+                    "[scrollback] delta={}, scrollback_len={}",
+                    scrollback_delta,
+                    self.terminal.scrollback_len()
+                );
+            }
+
             for i in 0..scrollback_delta {
                 let sb_index = (scrollback_delta - 1 - i) as u32;
                 let text = self
@@ -295,8 +332,24 @@ impl VtBackend for GhosttyBackend {
 
         if let Ok(dirty) = self.terminal.take_dirty_viewport_rows(self.rows) {
             if !dirty.is_empty() {
-                self.dirty_rows = dirty;
-                self.is_invalidated = true;
+                // Filter out invalid row numbers
+                self.dirty_rows = dirty.into_iter().filter(|&r| r < self.rows).collect();
+                if !self.dirty_rows.is_empty() {
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open("/tmp/vtermrs-ghostty-dirty.log")
+                    {
+                        use std::io::Write;
+                        let cursor = self.terminal.cursor_position();
+                        let _ = writeln!(
+                            f,
+                            "[process_input] dirty_rows={:?}, cursor={:?}, rows={}",
+                            self.dirty_rows, cursor, self.rows
+                        );
+                    }
+                    self.is_invalidated = true;
+                }
             }
         }
 
@@ -310,8 +363,20 @@ impl VtBackend for GhosttyBackend {
 
         let cell_data = self.terminal.get_cell_at(row as u16, col);
 
-        let fg = self.normalize_color(cell_data.fg.r, cell_data.fg.g, cell_data.fg.b, true);
-        let bg = self.normalize_color(cell_data.bg.r, cell_data.bg.g, cell_data.bg.b, false);
+        let fg = self.color_from_flags(
+            cell_data.fg.r,
+            cell_data.fg.g,
+            cell_data.fg.b,
+            cell_data.color_flags,
+            true,
+        );
+        let bg = self.color_from_flags(
+            cell_data.bg.r,
+            cell_data.bg.g,
+            cell_data.bg.b,
+            cell_data.color_flags,
+            false,
+        );
 
         let mut attrs = CellAttrs::empty();
         if cell_data.flags & 0x02 != 0 {
@@ -332,14 +397,7 @@ impl VtBackend for GhosttyBackend {
 
         let mut chars = ['\0'; 6];
         chars[0] = cell_data.char;
-        let underline_style = match cell_data.underline_style {
-            1 => UnderlineStyle::Single,
-            2 => UnderlineStyle::Double,
-            3 => UnderlineStyle::Curly,
-            4 => UnderlineStyle::Dotted,
-            5 => UnderlineStyle::Dashed,
-            _ => UnderlineStyle::None,
-        };
+
         Cell {
             chars,
             char_count: 1,
@@ -347,7 +405,7 @@ impl VtBackend for GhosttyBackend {
             fg,
             bg,
             attrs,
-            underline_style,
+            underline_style: UnderlineStyle::None,
             underline_color: None,
         }
     }
@@ -376,13 +434,20 @@ impl VtBackend for GhosttyBackend {
     }
 
     fn get_cursor(&self) -> CursorPos {
-        self.terminal
+        let pos = self
+            .terminal
             .cursor_position()
             .map(|(col, row)| CursorPos {
                 row: row.saturating_sub(1),
                 col: col.saturating_sub(1),
             })
-            .unwrap_or(CursorPos { row: 0, col: 0 })
+            .unwrap_or(CursorPos { row: 0, col: 0 });
+
+        // Clamp cursor to valid range
+        CursorPos {
+            row: pos.row.min(self.rows.saturating_sub(1)),
+            col: pos.col.min(self.cols.saturating_sub(1)),
+        }
     }
 
     fn is_eol(&self, row: i32, col: u16) -> bool {
@@ -428,6 +493,23 @@ impl VtBackend for GhosttyBackend {
         let start = *self.dirty_rows.iter().min().unwrap_or(&0);
         let end = self.dirty_rows.iter().max().map(|&r| r + 1).unwrap_or(0);
 
+        // Clamp to valid range
+        let start = start.min(self.rows.saturating_sub(1));
+        let end = end.min(self.rows);
+
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/tmp/vtermrs-ghostty-debug.log")
+        {
+            use std::io::Write;
+            let _ = writeln!(
+                f,
+                "[get_damage] rows={}, dirty_rows={:?}, start={}, end={}",
+                self.rows, self.dirty_rows, start, end
+            );
+        }
+
         DamageRegion {
             start_row: start,
             end_row: end,
@@ -449,6 +531,10 @@ impl VtBackend for GhosttyBackend {
                 self.dirty_rows.len()
             );
         }
+
+        // Clear dirty flags in ghostty
+        self.terminal.clear_damage(self.rows);
+
         self.dirty_rows.clear();
         self.full_redraw = false;
     }
@@ -622,10 +708,20 @@ impl VtBackend for GhosttyBackend {
                 let mut result = Vec::with_capacity(row_cells.len());
 
                 for cell_data in row_cells.iter() {
-                    let fg =
-                        self.normalize_color(cell_data.fg.r, cell_data.fg.g, cell_data.fg.b, true);
-                    let bg =
-                        self.normalize_color(cell_data.bg.r, cell_data.bg.g, cell_data.bg.b, false);
+                    let fg = self.color_from_flags(
+                        cell_data.fg.r,
+                        cell_data.fg.g,
+                        cell_data.fg.b,
+                        cell_data.color_flags,
+                        true,
+                    );
+                    let bg = self.color_from_flags(
+                        cell_data.bg.r,
+                        cell_data.bg.g,
+                        cell_data.bg.b,
+                        cell_data.color_flags,
+                        false,
+                    );
 
                     let mut attrs = CellAttrs::empty();
                     if cell_data.flags & 0x02 != 0 {
@@ -647,15 +743,6 @@ impl VtBackend for GhosttyBackend {
                     let mut chars = ['\0'; 6];
                     chars[0] = cell_data.char;
 
-                    let underline_style = match cell_data.underline_style {
-                        1 => UnderlineStyle::Single,
-                        2 => UnderlineStyle::Double,
-                        3 => UnderlineStyle::Curly,
-                        4 => UnderlineStyle::Dotted,
-                        5 => UnderlineStyle::Dashed,
-                        _ => UnderlineStyle::None,
-                    };
-
                     result.push(Cell {
                         chars,
                         char_count: if cell_data.char == '\0' { 0 } else { 1 },
@@ -663,7 +750,7 @@ impl VtBackend for GhosttyBackend {
                         fg,
                         bg,
                         attrs,
-                        underline_style,
+                        underline_style: UnderlineStyle::None,
                         underline_color: None,
                     });
                 }
