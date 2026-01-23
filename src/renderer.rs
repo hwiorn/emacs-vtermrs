@@ -330,9 +330,8 @@ impl BatchRenderer {
             self.goto_line(env, insert_line)?;
 
             let lines_to_render = (new_lines as usize).min(sb_len);
-            for i in 0..lines_to_render {
-                let sb_index = lines_to_render - 1 - i;
-                if let Some(line) = scrollback.get(sb_index) {
+            for i in (0..lines_to_render).rev() {
+                if let Some(line) = scrollback.get(i) {
                     self.render_line_from_cells(env, &line.cells, cols)?;
                     env.call("insert", ["\n".into_lisp(env)?])?;
                 }
@@ -342,14 +341,18 @@ impl BatchRenderer {
             self.linenum += new_lines;
             self.sb_pending = 0;
 
-            // After pushing scrollback, the screen rows have shifted.
-            // We need to update the entire screen to ensure consistency and avoid duplication.
-            let adjusted_damage = DamageRegion {
-                start_row: 0,
-                end_row: height as u16,
-                is_full_redraw: false,
-            };
-            self.refresh_damaged_screen_rows(env, backend, &adjusted_damage, height, cols)?;
+            // After pushing scrollback, screen content has shifted down by new_lines.
+            // Only update the last line which may have changed (cursor line).
+            // The rest of the screen content is still valid at their new positions.
+            let cursor_row = backend.get_cursor().row;
+            if cursor_row < height as u16 {
+                let adjusted_damage = DamageRegion {
+                    start_row: cursor_row,
+                    end_row: (cursor_row + 1).min(height as u16),
+                    is_full_redraw: false,
+                };
+                self.refresh_damaged_screen_rows(env, backend, &adjusted_damage, height, cols)?;
+            }
 
             let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
             if win.is_not_nil() {
@@ -757,10 +760,39 @@ impl BatchRenderer {
 
         for row in start_row..end_row {
             let linenr = self.row_to_linenr(row);
+
+            // Check if linenr is within buffer bounds
+            let max_line: i64 = env
+                .call("line-number-at-pos", [env.call("point-max", [])?])?
+                .into_rust()?;
+            if linenr > max_line {
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open("/tmp/vtermrs-render-error.log")
+                {
+                    use std::io::Write;
+                    let _ = writeln!(
+                        f,
+                        "[ERROR] row={}, linenr={}, max_line={}, sb_current={}",
+                        row, linenr, max_line, self.sb_current
+                    );
+                }
+                continue;
+            }
+
             self.goto_line(env, linenr)?;
 
             let line_start: i64 = env.call("point", [])?.into_rust()?;
             let line_end: i64 = env.call("line-end-position", [])?.into_rust()?;
+            let point_max: i64 = env.call("point-max", [])?.into_rust()?;
+
+            // Clamp to buffer bounds
+            let line_end = line_end.min(point_max);
+
+            if line_start >= point_max {
+                continue;
+            }
 
             env.call(
                 "remove-text-properties",
@@ -784,6 +816,15 @@ impl BatchRenderer {
                 if face.is_not_nil() {
                     let start_pos = (row_start + start) as i64;
                     let end_pos = (row_start + end) as i64;
+
+                    // Clamp to buffer bounds
+                    let start_pos = start_pos.min(point_max);
+                    let end_pos = end_pos.min(point_max);
+
+                    if start_pos >= point_max || start_pos >= end_pos {
+                        continue;
+                    }
+
                     env.call(
                         "put-text-property",
                         [
@@ -1114,6 +1155,10 @@ impl BatchRenderer {
                     [overlay_start.into_lisp(env)?, overlay_end.into_lisp(env)?],
                 )?;
                 env.call("overlay-put", [overlay, env.intern("face")?, face])?;
+                env.call(
+                    "overlay-put",
+                    [overlay, "vtermrs".into_lisp(env)?, true.into_lisp(env)?],
+                )?;
             }
         }
 
@@ -1313,10 +1358,11 @@ impl BatchRenderer {
             Color::Indexed(idx) => {
                 let i = *idx as i32;
                 if i < 16 {
+                    // Must match vtermrs--color-palette in vtermrs.el
                     const COLORS: [&str; 16] = [
-                        "#000000", "#E00000", "#00E000", "#E0E000", "#0000E0", "#E000E0",
-                        "#00E0E0", "#E0E0E0", "#808080", "#FF0000", "#00FF00", "#FFFF00",
-                        "#0000FF", "#FF00FF", "#00FFFF", "#FFFFFF",
+                        "#2B2B2B", "#E00000", "#00E000", "#E0E000", "#0000E0", "#E000E0",
+                        "#00E0E0", "#F0F0F0", "#5F5F5F", "#FF5F5F", "#5FFF5F", "#FFFF5F",
+                        "#5F5FFF", "#FF5FFF", "#5FFFFF", "#FFFFFF",
                     ];
                     COLORS.get(i as usize).map(|s| s.to_string())
                 } else if i < 232 {
