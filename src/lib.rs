@@ -998,6 +998,15 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
     let height = backend.get_rows() as i64;
     let needs_render = backend.is_invalidated() || force_redraw;
 
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "[do_redraw_impl] force={}, is_invalidated={}, needs_render={}, scrollback_count={}",
+        force_redraw,
+        backend.is_invalidated(),
+        needs_render,
+        scrollback_count
+    );
+
     if needs_render {
         let mut damage = backend.get_damage();
         let mut renderer = term.renderer.lock();

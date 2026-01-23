@@ -420,17 +420,27 @@ impl VtBackend for AlacrittyBackend {
     }
 
     fn keyboard_key(&mut self, key: TermKey, modifiers: Modifiers) {
+        use alacritty_terminal::term::TermMode;
+
+        let app_cursor = self.term.read().mode().contains(TermMode::APP_CURSOR);
+
         let base_seq: &[u8] = match key {
             TermKey::Enter => b"\r",
             TermKey::Tab => b"\t",
             TermKey::Backspace => b"\x7f",
             TermKey::Escape => b"\x1b",
+            TermKey::Up if app_cursor => b"\x1bOA",
+            TermKey::Down if app_cursor => b"\x1bOB",
+            TermKey::Right if app_cursor => b"\x1bOC",
+            TermKey::Left if app_cursor => b"\x1bOD",
             TermKey::Up => b"\x1b[A",
             TermKey::Down => b"\x1b[B",
             TermKey::Right => b"\x1b[C",
             TermKey::Left => b"\x1b[D",
             TermKey::Insert => b"\x1b[2~",
             TermKey::Delete => b"\x1b[3~",
+            TermKey::Home if app_cursor => b"\x1bOH",
+            TermKey::End if app_cursor => b"\x1bOF",
             TermKey::Home => b"\x1b[H",
             TermKey::End => b"\x1b[F",
             TermKey::PageUp => b"\x1b[5~",

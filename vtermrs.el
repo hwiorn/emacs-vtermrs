@@ -1071,7 +1071,7 @@ Returns a string suitable for sending to the terminal."
 (defun vtermrs-send-key (key &optional shift meta ctrl)
   "Send KEY to the terminal."
   (interactive "sKey: ")
-  (if vtermrs--server-mode
+  (if (bound-and-true-p vtermrs--server-mode)
       ;; Server mode: send key directly to server (no local VT processing)
       (let ((key-bytes (vtermrs--key-to-bytes key shift meta ctrl)))
         (when key-bytes
@@ -1089,7 +1089,7 @@ Returns a string suitable for sending to the terminal."
 
 (defun vtermrs-send-string (string)
   "Send STRING to the terminal."
-  (if vtermrs--server-mode
+  (if (bound-and-true-p vtermrs--server-mode)
       (vtermrs--server-send-input string)
     (when vtermrs--process
       (process-send-string vtermrs--process string))))
@@ -2591,7 +2591,7 @@ This bypasses server detection and always uses the Rust module directly."
   (when vtermrs--term
     (let ((height (max (window-body-height) 1))
           (width (max (window-body-width) 1)))
-      (if vtermrs--server-mode
+      (if (bound-and-true-p vtermrs--server-mode)
           (progn
             (vtermrs--set-size vtermrs--term height width)
             (vtermrs--server-send-resize height width))
@@ -3183,9 +3183,9 @@ If STORE-P is non-nil, store the image data in the hash table."
                          ('wheel-right 7)
                          (_ 1)))
            (event-type (cond
-                        ((memq 'click modifiers) 0)
-                        ((memq 'drag modifiers) 2)
-                        ((memq 'down modifiers) 0)
+                        ((memq 'down modifiers) 0)   ; button press
+                        ((memq 'drag modifiers) 2)   ; motion while pressed
+                        ((memq 'click modifiers) 1)  ; button release
                         (t 1)))
            (shift (if (memq 'shift modifiers) t nil))
            (meta (if (memq 'meta modifiers) t nil))
