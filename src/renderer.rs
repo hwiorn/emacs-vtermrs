@@ -218,6 +218,161 @@ fn is_hangul_jamo(c: char) -> bool {
     matches!(c, '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' | '\u{A960}'..='\u{A97F}' | '\u{D7B0}'..='\u{D7FF}')
 }
 
+/// Unified cell span data for all rendering paths.
+#[derive(Debug, Clone)]
+struct CellSpan {
+    start: usize,
+    end: usize,
+    fg: Color,
+    bg: Color,
+    attrs: CellAttrs,
+    underline_style: UnderlineStyle,
+    underline_color: Option<Color>,
+}
+
+/// Unified cell-to-text conversion result.
+struct CellRenderResult {
+    /// NFC-normalized text
+    text: String,
+    /// Spans with adjusted byte positions (post-NFC)
+    spans: Vec<CellSpan>,
+}
+
+/// Convert cells to text and spans using unified logic.
+/// Handles Hangul jamo, wide characters, NFC normalization, and span position adjustment.
+fn cells_to_text_and_spans(cells: &[Cell], col_limit: Option<u16>) -> CellRenderResult {
+    let limit = col_limit.map(|c| c as usize).unwrap_or(cells.len());
+    let mut text = String::with_capacity(limit * 4);
+    let mut spans: Vec<CellSpan> = Vec::new();
+
+    let mut col = 0usize;
+    let mut span_start = 0usize;
+    let mut last_fg = Color::Default;
+    let mut last_bg = Color::Default;
+    let mut last_attrs = CellAttrs::empty();
+    let mut last_underline_style = UnderlineStyle::None;
+    let mut last_underline_color: Option<Color> = None;
+    let mut first_cell = true;
+
+    while col < cells.len() && col < limit {
+        let cell = &cells[col];
+        let is_jamo = cell.char_count > 0 && is_hangul_jamo(cell.chars[0]);
+
+        // Skip continuation cells (width=0), but keep jamo
+        if !is_jamo && cell.width == 0 {
+            col += 1;
+            continue;
+        }
+
+        // Check for span boundary (attribute change)
+        if !first_cell
+            && (cell.fg != last_fg
+                || cell.bg != last_bg
+                || cell.attrs != last_attrs
+                || cell.underline_style != last_underline_style
+                || cell.underline_color != last_underline_color)
+        {
+            if text.len() > span_start {
+                spans.push(CellSpan {
+                    start: span_start,
+                    end: text.len(),
+                    fg: last_fg.clone(),
+                    bg: last_bg.clone(),
+                    attrs: last_attrs,
+                    underline_style: last_underline_style,
+                    underline_color: last_underline_color.clone(),
+                });
+            }
+            span_start = text.len();
+        }
+
+        last_fg = cell.fg.clone();
+        last_bg = cell.bg.clone();
+        last_attrs = cell.attrs;
+        last_underline_style = cell.underline_style;
+        last_underline_color = cell.underline_color.clone();
+        first_cell = false;
+
+        // Push character(s)
+        if cell.char_count == 0 {
+            text.push(' ');
+        } else {
+            for i in 0..cell.char_count as usize {
+                if cell.chars[i] != '\0' {
+                    text.push(cell.chars[i]);
+                }
+            }
+        }
+
+        // Step by width (or 1 for jamo)
+        let step = if is_jamo {
+            1
+        } else {
+            cell.width.max(1) as usize
+        };
+        col += step;
+    }
+
+    // Final span
+    if text.len() > span_start && !first_cell {
+        spans.push(CellSpan {
+            start: span_start,
+            end: text.len(),
+            fg: last_fg,
+            bg: last_bg,
+            attrs: last_attrs,
+            underline_style: last_underline_style,
+            underline_color: last_underline_color,
+        });
+    }
+
+    // NFC normalization with span position adjustment
+    let normalized: String = text.nfc().collect();
+    if text == normalized {
+        return CellRenderResult {
+            text: normalized,
+            spans,
+        };
+    }
+
+    let (_, char_to_byte_norm, orig_byte_to_char) = build_nfc_position_maps(&text, &normalized);
+    let norm_char_count = char_to_byte_norm.len().saturating_sub(1);
+
+    let adjusted_spans = spans
+        .into_iter()
+        .filter_map(|span| {
+            let start_char = orig_byte_to_char.get(&span.start).copied()?;
+            let end_char = orig_byte_to_char.get(&span.end).copied()?;
+
+            if start_char >= norm_char_count || end_char > norm_char_count {
+                return None;
+            }
+
+            let new_start = char_to_byte_norm
+                .get(start_char.min(norm_char_count))
+                .copied()?;
+            let new_end = char_to_byte_norm
+                .get(end_char.min(norm_char_count))
+                .copied()?;
+
+            if new_start < new_end {
+                Some(CellSpan {
+                    start: new_start,
+                    end: new_end,
+                    ..span
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    CellRenderResult {
+        text: normalized,
+        spans: adjusted_spans,
+    }
+}
+
 impl BatchRenderer {
     pub fn new() -> Self {
         Self {
@@ -236,6 +391,13 @@ impl BatchRenderer {
 
     pub fn add_scrollback_pending(&mut self, count: i64) {
         self.sb_pending += count;
+    }
+
+    /// Adjust scrollback offset when Elisp performs virtual scroll operations
+    /// (trim or load) that change the buffer's scrollback line count.
+    pub fn adjust_scrollback_offset(&mut self, delta: i64) {
+        self.sb_current += delta;
+        self.linenum += delta;
     }
 
     pub fn handle_resize(&mut self, new_height: i64) {
@@ -342,17 +504,13 @@ impl BatchRenderer {
             self.sb_pending = 0;
 
             // After pushing scrollback, screen content has shifted down by new_lines.
-            // Only update the last line which may have changed (cursor line).
-            // The rest of the screen content is still valid at their new positions.
-            let cursor_row = backend.get_cursor().row;
-            if cursor_row < height as u16 {
-                let adjusted_damage = DamageRegion {
-                    start_row: cursor_row,
-                    end_row: (cursor_row + 1).min(height as u16),
-                    is_full_redraw: false,
-                };
-                self.refresh_damaged_screen_rows(env, backend, &adjusted_damage, height, cols)?;
-            }
+            // Redraw the full screen area to ensure all rows are correctly updated.
+            let full_damage = DamageRegion {
+                start_row: 0,
+                end_row: height as u16,
+                is_full_redraw: false,
+            };
+            self.refresh_damaged_screen_rows(env, backend, &full_damage, height, cols)?;
 
             let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
             if win.is_not_nil() {
@@ -1036,12 +1194,24 @@ impl BatchRenderer {
         self.goto_line(env, linenr)?;
 
         if cursor.col > 0 {
-            let line_end = env.call("line-end-position", [])?;
-            let current = env.call("point", [])?;
-            let available: i64 = env.call("-", [line_end, current])?.into_rust()?;
-            let move_cols = (cursor.col as i64).min(available);
-            if move_cols > 0 {
-                env.call("forward-char", [move_cols.into_lisp(env)?])?;
+            let line_end: i64 = env.call("line-end-position", [])?.into_rust()?;
+            let target_col = cursor.col as i64;
+            let mut accumulated: i64 = 0;
+            while accumulated < target_col {
+                let pos: i64 = env.call("point", [])?.into_rust()?;
+                if pos >= line_end {
+                    break;
+                }
+                let ch = env.call("char-after", [])?;
+                if !ch.is_not_nil() {
+                    break;
+                }
+                let w: i64 = env.call("char-width", [ch])?.into_rust()?;
+                if accumulated + w > target_col {
+                    break;
+                }
+                accumulated += w;
+                env.call("forward-char", [1i64.into_lisp(env)?])?;
             }
         }
 
@@ -1063,93 +1233,16 @@ impl BatchRenderer {
             return Ok(());
         }
 
-        // Phase 1: Build text and collect spans in Rust (no funcalls)
-        let mut text = String::with_capacity(cols as usize * 4);
-        let mut spans: Vec<(usize, usize, Color, Color, CellAttrs)> = Vec::new();
-
-        let mut col = 0usize;
-        let mut byte_pos = 0usize;
-        let mut span_start = 0usize;
-        let mut last_fg = row_cells[0].fg.clone();
-        let mut last_bg = row_cells[0].bg.clone();
-        let mut last_attrs = row_cells[0].attrs;
-        let mut first_cell = true;
-
-        let mut skip_next = false;
-        while col < row_cells.len() && col < cols as usize {
-            let cell = &row_cells[col];
-
-            // Skip continuation cells: width=0 only
-            if cell.width == 0 {
-                col += 1;
-                continue;
-            }
-
-            // If previous was wide char, check if this is a continuation cell
-            if skip_next {
-                skip_next = false;
-                // Only skip if this looks like a true continuation cell (char_count=0 or null char)
-                if cell.char_count == 0 || (cell.char_count == 1 && cell.chars[0] == '\0') {
-                    col += 1;
-                    continue;
-                }
-                // Otherwise, it's a real character (including space) - don't skip
-            }
-
-            if !first_cell && (cell.fg != last_fg || cell.bg != last_bg || cell.attrs != last_attrs)
-            {
-                if byte_pos > span_start {
-                    spans.push((
-                        span_start,
-                        byte_pos,
-                        last_fg.clone(),
-                        last_bg.clone(),
-                        last_attrs,
-                    ));
-                }
-                span_start = byte_pos;
-            }
-
-            last_fg = cell.fg.clone();
-            last_bg = cell.bg.clone();
-            last_attrs = cell.attrs;
-            first_cell = false;
-
-            if cell.char_count == 0 {
-                text.push(' ');
-            } else {
-                for i in 0..cell.char_count as usize {
-                    if cell.chars[i] != '\0' {
-                        text.push(cell.chars[i]);
-                        if i == 0 {
-                            use unicode_width::UnicodeWidthChar;
-                            if cell.chars[i].width().unwrap_or(1) > 1 {
-                                skip_next = true;
-                            }
-                        }
-                    }
-                }
-            }
-            byte_pos = text.len();
-
-            col += 1;
-        }
-
-        if byte_pos > span_start {
-            spans.push((span_start, byte_pos, last_fg, last_bg, last_attrs));
-        }
-
-        let normalized_text: String = text.nfc().collect();
+        let result = cells_to_text_and_spans(row_cells, Some(cols));
 
         let start_pos: i64 = env.call("point", [])?.into_rust()?;
-        env.call("insert", [normalized_text.as_str().into_lisp(env)?])?;
+        env.call("insert", [result.text.as_str().into_lisp(env)?])?;
 
-        // Phase 4: Create overlays for non-default spans
-        for (span_start, span_end, fg, bg, attrs) in spans {
-            let face = self.build_face(env, &fg, &bg, &attrs)?;
+        for span in &result.spans {
+            let face = self.build_face(env, &span.fg, &span.bg, &span.attrs)?;
             if face.is_not_nil() {
-                let overlay_start = start_pos + span_start as i64;
-                let overlay_end = start_pos + span_end as i64;
+                let overlay_start = start_pos + span.start as i64;
+                let overlay_end = start_pos + span.end as i64;
                 let overlay = env.call(
                     "make-overlay",
                     [overlay_start.into_lisp(env)?, overlay_end.into_lisp(env)?],
@@ -1398,86 +1491,35 @@ impl BatchRenderer {
     }
 
     pub fn render_cells_to_hash_static(cells: &[Cell]) -> RowHash {
-        let mut content = String::with_capacity(cells.len());
-        let mut spans: Vec<(usize, usize, String)> = Vec::new();
+        let result = cells_to_text_and_spans(cells, None);
 
-        let mut col = 0usize;
-        let mut span_start = 0usize;
-        let mut last_fg = Color::Default;
-        let mut last_bg = Color::Default;
-        let mut last_attrs = CellAttrs::empty();
-        let mut last_underline_style = UnderlineStyle::None;
-        let mut last_underline_color: Option<Color> = None;
-        let mut first_cell = true;
+        let trimmed_len = result.text.trim_end().len();
+        let content_trimmed = result.text[..trimmed_len].to_string();
 
-        while col < cells.len() {
-            let cell = &cells[col];
-
-            let is_jamo = cell.char_count > 0 && is_hangul_jamo(cell.chars[0]);
-
-            if !is_jamo && cell.width == 0 {
-                col += 1;
-                continue;
-            }
-
-            if !first_cell
-                && (cell.fg != last_fg
-                    || cell.bg != last_bg
-                    || cell.attrs != last_attrs
-                    || cell.underline_style != last_underline_style
-                    || cell.underline_color != last_underline_color)
-            {
+        let spans: Vec<(usize, usize, String)> = result
+            .spans
+            .iter()
+            .filter_map(|span| {
                 let face_str = Self::build_face_string_with_underline(
-                    &last_fg,
-                    &last_bg,
-                    &last_attrs,
-                    &last_underline_style,
-                    &last_underline_color,
+                    &span.fg,
+                    &span.bg,
+                    &span.attrs,
+                    &span.underline_style,
+                    &span.underline_color,
                 );
-                if !face_str.is_empty() && content.len() > span_start {
-                    spans.push((span_start, content.len(), face_str));
-                }
-                span_start = content.len();
-            }
-
-            last_fg = cell.fg.clone();
-            last_bg = cell.bg.clone();
-            last_attrs = cell.attrs;
-            last_underline_style = cell.underline_style;
-            last_underline_color = cell.underline_color.clone();
-            first_cell = false;
-
-            if cell.char_count == 0 {
-                content.push(' ');
-            } else {
-                for i in 0..cell.char_count as usize {
-                    if cell.chars[i] != '\0' {
-                        content.push(cell.chars[i]);
+                if face_str.is_empty() || span.start >= trimmed_len {
+                    None
+                } else {
+                    let end = span.end.min(trimmed_len);
+                    if span.start < end {
+                        Some((span.start, end, face_str))
+                    } else {
+                        None
                     }
                 }
-            }
+            })
+            .collect();
 
-            let step = if is_jamo {
-                1
-            } else {
-                cell.width.max(1) as usize
-            };
-            col += step;
-        }
-
-        let face_str = Self::build_face_string_with_underline(
-            &last_fg,
-            &last_bg,
-            &last_attrs,
-            &last_underline_style,
-            &last_underline_color,
-        );
-        if !face_str.is_empty() && content.len() > span_start {
-            spans.push((span_start, content.len(), face_str));
-        }
-
-        let normalized_content: String = content.nfc().collect();
-        let content_trimmed = normalized_content.trim_end().to_string();
         let hash = Self::simple_hash(&content_trimmed);
 
         RowHash {
@@ -1491,90 +1533,36 @@ impl BatchRenderer {
         &self,
         cells: &[Cell],
     ) -> (String, Vec<(usize, usize, String)>) {
-        let mut content = String::with_capacity(cells.len());
-        let mut spans: Vec<(usize, usize, String)> = Vec::new();
+        let result = cells_to_text_and_spans(cells, None);
 
-        let mut col = 0usize;
-        let mut span_start = 0usize;
-        let mut last_fg = Color::Default;
-        let mut last_bg = Color::Default;
-        let mut last_attrs = CellAttrs::empty();
-        let mut last_underline_style = UnderlineStyle::None;
-        let mut last_underline_color: Option<Color> = None;
-        let mut first_cell = true;
+        let trimmed_len = result.text.trim_end().len();
+        let content_trimmed = result.text[..trimmed_len].to_string();
 
-        while col < cells.len() {
-            let cell = &cells[col];
-
-            // If the cell contains Hangul Jamo, force step to 1 to collect all jamos.
-            // Otherwise, use the cell's width (skipping continuation cells).
-            let is_jamo = cell.char_count > 0 && is_hangul_jamo(cell.chars[0]);
-
-            if !is_jamo && cell.width == 0 {
-                col += 1;
-                continue;
-            }
-
-            if !first_cell
-                && (cell.fg != last_fg
-                    || cell.bg != last_bg
-                    || cell.attrs != last_attrs
-                    || cell.underline_style != last_underline_style
-                    || cell.underline_color != last_underline_color)
-            {
+        let spans: Vec<(usize, usize, String)> = result
+            .spans
+            .iter()
+            .filter_map(|span| {
                 let face_str = Self::build_face_string_with_underline(
-                    &last_fg,
-                    &last_bg,
-                    &last_attrs,
-                    &last_underline_style,
-                    &last_underline_color,
+                    &span.fg,
+                    &span.bg,
+                    &span.attrs,
+                    &span.underline_style,
+                    &span.underline_color,
                 );
-                if !face_str.is_empty() && content.len() > span_start {
-                    spans.push((span_start, content.len(), face_str));
-                }
-                span_start = content.len();
-            }
-
-            last_fg = cell.fg.clone();
-            last_bg = cell.bg.clone();
-            last_attrs = cell.attrs;
-            last_underline_style = cell.underline_style;
-            last_underline_color = cell.underline_color.clone();
-            first_cell = false;
-
-            if cell.char_count == 0 {
-                content.push(' ');
-            } else {
-                for i in 0..cell.char_count as usize {
-                    if cell.chars[i] != '\0' {
-                        content.push(cell.chars[i]);
+                if face_str.is_empty() || span.start >= trimmed_len {
+                    None
+                } else {
+                    let end = span.end.min(trimmed_len);
+                    if span.start < end {
+                        Some((span.start, end, face_str))
+                    } else {
+                        None
                     }
                 }
-            }
+            })
+            .collect();
 
-            let step = if is_jamo {
-                1
-            } else {
-                cell.width.max(1) as usize
-            };
-            col += step;
-        }
-
-        let face_str = Self::build_face_string_with_underline(
-            &last_fg,
-            &last_bg,
-            &last_attrs,
-            &last_underline_style,
-            &last_underline_color,
-        );
-        if !face_str.is_empty() && content.len() > span_start {
-            spans.push((span_start, content.len(), face_str));
-        }
-
-        // Final NFC normalization to handle any remaining NFD characters from backends
-        let normalized_content: String = content.nfc().collect();
-
-        (normalized_content.trim_end().to_string(), spans)
+        (content_trimmed, spans)
     }
 
     pub fn prerender_frame(&self, backend: &dyn VtBackend) -> PrerenderedFrame {
@@ -1929,34 +1917,48 @@ impl BatchRenderer {
         new_spans: &[(usize, usize, String)],
         text_ops: &[TextOp],
     ) -> Vec<OverlayOp> {
-        let adjusted_old: Vec<(usize, usize, String)> = old_spans
-            .iter()
-            .map(|(start, end, face)| {
-                let new_start = Self::adjust_position_after_text_ops(*start, text_ops);
-                let new_end = Self::adjust_position_after_text_ops(*end, text_ops);
-                (new_start, new_end, face.clone())
-            })
-            .filter(|(start, end, _)| start < end)
-            .collect();
-
         let mut ops = Vec::new();
 
-        for (start, end, face) in &adjusted_old {
+        // For each old span, check if it survives text ops and still matches a new span.
+        // Remove ops use ORIGINAL (pre-text-op) positions since overlays are removed
+        // before text operations are applied.
+        for (orig_start, orig_end, face) in old_spans {
+            let adj_start = Self::adjust_position_after_text_ops(*orig_start, text_ops);
+            let adj_end = Self::adjust_position_after_text_ops(*orig_end, text_ops);
+
+            // Skip spans collapsed/destroyed by text ops
+            if adj_start >= adj_end {
+                continue;
+            }
+
             let still_exists = new_spans
                 .iter()
-                .any(|(ns, ne, nf)| ns == start && ne == end && nf == face);
+                .any(|(ns, ne, nf)| *ns == adj_start && *ne == adj_end && nf == face);
             if !still_exists {
                 ops.push(OverlayOp::Remove {
-                    start: *start,
-                    end: *end,
+                    start: *orig_start,
+                    end: *orig_end,
                 });
             }
         }
 
+        // Build adjusted old spans for comparison on the Add side
+        let adjusted_old: Vec<(usize, usize, &String)> = old_spans
+            .iter()
+            .map(|(start, end, face)| {
+                let adj_start = Self::adjust_position_after_text_ops(*start, text_ops);
+                let adj_end = Self::adjust_position_after_text_ops(*end, text_ops);
+                (adj_start, adj_end, face)
+            })
+            .filter(|(start, end, _)| start < end)
+            .collect();
+
+        // Add ops use post-text-op positions since overlays are added
+        // after text operations are applied.
         for (start, end, face) in new_spans {
             let already_exists = adjusted_old
                 .iter()
-                .any(|(os, oe, of)| os == start && oe == end && of == face);
+                .any(|(os, oe, of)| *os == *start && *oe == *end && **of == *face);
             if !already_exists {
                 ops.push(OverlayOp::Add {
                     start: *start,
@@ -2079,8 +2081,20 @@ impl BatchRenderer {
             self.goto_line(env, linenr)?;
             let line_start: i64 = env.call("point", [])?.into_rust()?;
 
-            let mut offset_adjustment: isize = 0;
+            // Phase 1: Remove overlays at original (pre-text-op) positions
+            for op in &char_diff.overlay_ops {
+                if let OverlayOp::Remove { start, end } = op {
+                    let span_start = line_start + *start as i64;
+                    let span_end = line_start + *end as i64;
+                    env.call(
+                        "remove-overlays",
+                        [span_start.into_lisp(env)?, span_end.into_lisp(env)?],
+                    )?;
+                }
+            }
 
+            // Phase 2: Apply text operations
+            let mut offset_adjustment: isize = 0;
             for op in &char_diff.text_ops {
                 match op {
                     TextOp::Delete { start, end } => {
@@ -2104,28 +2118,19 @@ impl BatchRenderer {
                 }
             }
 
+            // Phase 3: Add overlays at new (post-text-op) positions
             for op in &char_diff.overlay_ops {
-                match op {
-                    OverlayOp::Remove { start, end } => {
+                if let OverlayOp::Add { start, end, face } = op {
+                    if !face.is_empty() {
                         let span_start = line_start + *start as i64;
                         let span_end = line_start + *end as i64;
-                        env.call(
-                            "remove-overlays",
-                            [span_start.into_lisp(env)?, span_end.into_lisp(env)?],
-                        )?;
-                    }
-                    OverlayOp::Add { start, end, face } => {
-                        if !face.is_empty() {
-                            let span_start = line_start + *start as i64;
-                            let span_end = line_start + *end as i64;
-                            let face_val = self.parse_face_string(env, face)?;
-                            if face_val.is_not_nil() {
-                                let overlay = env.call(
-                                    "make-overlay",
-                                    [span_start.into_lisp(env)?, span_end.into_lisp(env)?],
-                                )?;
-                                env.call("overlay-put", [overlay, env.intern("face")?, face_val])?;
-                            }
+                        let face_val = self.parse_face_string(env, face)?;
+                        if face_val.is_not_nil() {
+                            let overlay = env.call(
+                                "make-overlay",
+                                [span_start.into_lisp(env)?, span_end.into_lisp(env)?],
+                            )?;
+                            env.call("overlay-put", [overlay, env.intern("face")?, face_val])?;
                         }
                     }
                 }

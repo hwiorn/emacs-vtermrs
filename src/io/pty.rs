@@ -11,6 +11,16 @@ pub struct Pty {
 
 impl Pty {
     pub fn spawn(cols: u16, rows: u16, cmd: &str, args: &[&str]) -> Result<Self> {
+        Self::spawn_with_term(cols, rows, cmd, args, "xterm-256color")
+    }
+
+    pub fn spawn_with_term(
+        cols: u16,
+        rows: u16,
+        cmd: &str,
+        args: &[&str],
+        term_name: &str,
+    ) -> Result<Self> {
         let pty_system = NativePtySystem::default();
 
         let pair = pty_system.openpty(PtySize {
@@ -23,8 +33,7 @@ impl Pty {
         let mut cmd_builder = CommandBuilder::new(cmd);
         cmd_builder.args(args);
 
-        // Set environment variables if needed
-        cmd_builder.env("TERM", "xterm-256color");
+        cmd_builder.env("TERM", term_name);
 
         let child = pair.slave.spawn_command(cmd_builder)?;
 

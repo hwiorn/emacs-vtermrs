@@ -70,6 +70,11 @@ Used for both local and remote installations."
   :type '(repeat string)
   :group 'vtermrs)
 
+(defcustom vtermrs-term-name "xterm-256color"
+  "Value for the TERM environment variable in the terminal process."
+  :type 'string
+  :group 'vtermrs)
+
 (defun vtermrs--system-info ()
   "Return system info as (OS . ARCH) for download selection."
   (let ((os (pcase system-type
@@ -726,6 +731,8 @@ Format: \"vtermrs-<uuid>\".")
 (defvar-local vtermrs--sb-scroll-guard 80)
 (defvar-local vtermrs--sb-pending-op nil) ; (:action load/trim :arg N)
 (defvar-local vtermrs--sb-debounce-timer nil)
+(defvar-local vtermrs--render-in-progress nil
+  "Non-nil when a render cycle is in progress, prevents virtual scroll interference.")
 
 ;;; ============================================================
 ;;; Color Support
@@ -832,12 +839,15 @@ Returns non-nil if successful."
 
 (defun vtermrs--run-virtual-scroll-op ()
   "Execute pending virtual scrollback op (load/trim)."
-  (let ((op vtermrs--sb-pending-op))
-    (setq vtermrs--sb-pending-op nil)
-    (pcase op
-      (`(:action load :arg ,n) (vtermrs--load-scrollback-chunk n))
-      (`(:action trim :arg ,n) (vtermrs--trim-old-lines n))
-      (_ nil))))
+  (if vtermrs--render-in-progress
+      ;; Reschedule if a render is in progress to avoid race conditions
+      (vtermrs--schedule-virtual-scroll)
+    (let ((op vtermrs--sb-pending-op))
+      (setq vtermrs--sb-pending-op nil)
+      (pcase op
+        (`(:action load :arg ,n) (vtermrs--load-scrollback-chunk n))
+        (`(:action trim :arg ,n) (vtermrs--trim-old-lines n))
+        (_ nil)))))
 
 (defun vtermrs--sb-total-lines ()
   (count-lines (point-min) (point-max)))
@@ -875,7 +885,10 @@ Returns non-nil if successful."
                         (overlay-put ov 'face face)
                         (overlay-put ov 'vtermrs t)))))))))
           (setq vtermrs--sb-window-start start)
-          (setq vtermrs--sb-window-limit (min sb-len (+ vtermrs--sb-window-limit (length lines)))))
+          (setq vtermrs--sb-window-limit (min sb-len (+ vtermrs--sb-window-limit (length lines))))
+          ;; Sync scrollback state with Rust side
+          (when vtermrs--term
+            (vtermrs--sync-scrollback-offset vtermrs--term (length lines))))
         (let ((win (get-buffer-window (current-buffer))))
           (when win
             (set-window-start win (point-min))
@@ -892,10 +905,14 @@ Returns non-nil if successful."
         (forward-line n)
         (let ((del-start (point-min))
               (del-end (point)))
+          ;; Remove overlays BEFORE deleting the region to avoid stale references
+          (remove-overlays del-start del-end 'vtermrs t)
           (delete-region del-start del-end)
-          (remove-overlays del-start del-end)
           (setq vtermrs--sb-window-start (+ vtermrs--sb-window-start n))
-          (setq vtermrs--sb-window-limit (max vtermrs--sb-window-start (- vtermrs--sb-window-limit n))))))))
+          (setq vtermrs--sb-window-limit (max vtermrs--sb-window-start (- vtermrs--sb-window-limit n)))
+          ;; Sync scrollback state with Rust side
+          (when vtermrs--term
+            (vtermrs--sync-scrollback-offset vtermrs--term (- n))))))))
 
 (defun vtermrs--setup-virtual-scrollback ()
   "Initialize virtual scrollback window tracking."
@@ -926,7 +943,8 @@ Returns non-nil if successful."
              (buffer-live-p (current-buffer)))
     (setq vtermrs--render-pending nil
           vtermrs--last-render-time (float-time))
-    (let ((inhibit-read-only t))
+    (let ((inhibit-read-only t)
+          (vtermrs--render-in-progress t))
       ;; Poll and handle intercepted events (clipboard, mouse mode, etc.)
       (let ((events (vtermrs--poll-events vtermrs--term)))
         (vtermrs--handle-events events))
@@ -2574,13 +2592,16 @@ This bypasses server detection and always uses the Rust module directly."
         ;; Set up async channel for Emacs 28+ (before starting shell process)
         (when (vtermrs--setup-async-channel)
           (message "vtermrs: Using async channel for event notification"))
-        (let ((proc (make-process
-                     :name "vtermrs"
-                     :buffer buf
-                     :command (list "/bin/sh" "-c" shell-command)
-                     :filter #'vtermrs--filter
-                     :sentinel #'vtermrs--sentinel
-                     :connection-type 'pty)))
+        (let* ((process-environment
+                (append (list (format "TERM=%s" vtermrs-term-name))
+                        process-environment))
+               (proc (make-process
+                      :name "vtermrs"
+                      :buffer buf
+                      :command (list "/bin/sh" "-c" shell-command)
+                      :filter #'vtermrs--filter
+                      :sentinel #'vtermrs--sentinel
+                      :connection-type 'pty)))
           (setq vtermrs--process proc)
           (set-process-query-on-exit-flag proc nil)
           (set-process-window-size proc height width))))

@@ -1165,6 +1165,41 @@ fn get_scrollback_len<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<
     (len as i64).into_lisp(env)
 }
 
+/// Adjust Rust renderer's scrollback offset when Elisp performs virtual scroll
+/// operations (load/trim) that change the buffer's scrollback line count.
+/// delta > 0 means lines were added (load), delta < 0 means lines were removed (trim).
+#[defun]
+fn sync_scrollback_offset<'a>(
+    env: &'a Env,
+    term_handle: Value<'a>,
+    delta: i64,
+) -> Result<Value<'a>> {
+    let ptr = term_handle.get_user_ptr()?;
+    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+    match handle_enum {
+        TermHandleEnum::Libvterm(handle) => {
+            handle.read().renderer.lock().adjust_scrollback_offset(delta);
+        }
+        #[cfg(feature = "backend-ghostty")]
+        TermHandleEnum::Ghostty(handle) => {
+            handle.read().renderer.lock().adjust_scrollback_offset(delta);
+        }
+        #[cfg(feature = "backend-wezterm")]
+        TermHandleEnum::Wezterm(handle) => {
+            handle.read().renderer.lock().adjust_scrollback_offset(delta);
+        }
+        #[cfg(feature = "backend-libvtermrs")]
+        TermHandleEnum::Libvtermrs(handle) => {
+            handle.read().renderer.lock().adjust_scrollback_offset(delta);
+        }
+        #[cfg(feature = "backend-alacritty")]
+        TermHandleEnum::Alacritty(handle) => {
+            handle.read().renderer.lock().adjust_scrollback_offset(delta);
+        }
+    }
+    env.intern("nil")
+}
+
 #[defun]
 fn redraw<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
     let ptr = term_handle.get_user_ptr()?;
