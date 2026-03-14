@@ -9,6 +9,17 @@ use similar::{ChangeTag, TextDiff};
 
 use unicode_normalization::UnicodeNormalization;
 
+/// Convert a byte offset in a string to its character offset.
+/// For ASCII strings, byte == char so this is identity.
+fn byte_to_char_pos(text: &str, byte_pos: usize) -> usize {
+    if byte_pos == 0 {
+        return 0;
+    }
+    text.get(..byte_pos)
+        .map(|s| s.chars().count())
+        .unwrap_or_else(|| text.chars().count())
+}
+
 /// Pre-rendered frame data for efficient Elisp application
 #[derive(Debug, Clone)]
 pub struct PrerenderedFrame {
@@ -484,42 +495,26 @@ impl BatchRenderer {
         height: i64,
         cols: u16,
     ) -> Result<()> {
-        if self.sb_pending > 0 {
-            let new_lines = self.sb_pending;
-            let sb_len = scrollback.len();
-
-            let insert_line = self.sb_current + 1;
-            self.goto_line(env, insert_line)?;
-
-            let lines_to_render = (new_lines as usize).min(sb_len);
-            for i in (0..lines_to_render).rev() {
-                if let Some(line) = scrollback.get(i) {
-                    self.render_line_from_cells(env, &line.cells, cols)?;
-                    env.call("insert", ["\n".into_lisp(env)?])?;
-                }
-            }
-
-            self.sb_current += new_lines;
-            self.linenum += new_lines;
-            self.sb_pending = 0;
-
-            // After pushing scrollback, screen content has shifted down by new_lines.
-            // Redraw the full screen area to ensure all rows are correctly updated.
-            let full_damage = DamageRegion {
-                start_row: 0,
-                end_row: height as u16,
-                is_full_redraw: false,
-            };
-            self.refresh_damaged_screen_rows(env, backend, &full_damage, height, cols)?;
-
-            let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
-            if win.is_not_nil() {
-                let screen_start_line = self.sb_current + 1;
-                self.goto_line(env, screen_start_line)?;
-                let screen_start_pos = env.call("point", [])?;
-                env.call("set-window-start", [win, screen_start_pos])?;
-            }
+        if self.sb_pending <= 0 {
+            return Ok(());
         }
+        self.sb_pending = 0;
+
+        // Fast path: only update the screen rows in-place (O(height), not O(scrollback)).
+        // Scrollback lines in the buffer may become stale, but they're off-screen.
+        // A full rebuild (via refresh_screen_with_scrollback) will sync them when
+        // the user triggers a force-redraw or the next full-damage event.
+        self.refresh_screen_lines(env, backend, height, cols)?;
+
+        // Ensure window shows the screen area
+        let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
+        if win.is_not_nil() {
+            let screen_start = self.sb_current + 1;
+            self.goto_line(env, screen_start)?;
+            let pos = env.call("point", [])?;
+            env.call("set-window-start", [win, pos])?;
+        }
+
         Ok(())
     }
 
@@ -578,8 +573,9 @@ impl BatchRenderer {
                 env.call("set-window-start", [win, screen_start_pos])?;
             }
         } else {
-            // Normal screen partial update: use text-property (4x faster)
-            self.refresh_damaged_rows_text_property(env, backend, damage, cols)?;
+            // Normal screen partial update: use overlay-based rendering
+            // (must match initial render which uses overlays via render_line_from_cells)
+            self.refresh_damaged_screen_rows(env, backend, damage, height, cols)?;
         }
 
         Ok(())
@@ -601,19 +597,6 @@ impl BatchRenderer {
             (damage.start_row, damage.end_row.min(height as u16))
         };
 
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/vtermrs-render.log")
-        {
-            use std::io::Write;
-            let _ = writeln!(
-                f,
-                "[refresh_damaged_screen_rows] updating rows {}-{} (full_redraw={})",
-                start_row, end_row, damage.is_full_redraw
-            );
-        }
-
         let all_rows = backend.get_screen_rows_batch(start_row, end_row);
 
         for (idx, cells) in all_rows.iter().enumerate() {
@@ -623,17 +606,18 @@ impl BatchRenderer {
 
             let line_start = env.call("line-beginning-position", [])?;
             let line_end = env.call("line-end-position", [])?;
-            env.call("delete-region", [line_start, line_end])?;
 
+            // Remove overlays BEFORE deleting text (positions invalid after delete)
             env.call(
                 "remove-overlays",
                 [
                     line_start,
                     line_end,
-                    "vtermrs".into_lisp(env)?,
+                    env.intern("vtermrs")?,
                     true.into_lisp(env)?,
                 ],
             )?;
+            env.call("delete-region", [line_start, line_end])?;
 
             self.render_line_from_cells(env, cells, cols)?;
         }
@@ -667,17 +651,18 @@ impl BatchRenderer {
 
             let line_start = env.call("line-beginning-position", [])?;
             let line_end = env.call("line-end-position", [])?;
-            env.call("delete-region", [line_start, line_end])?;
 
+            // Remove overlays BEFORE deleting text (positions invalid after delete)
             env.call(
                 "remove-overlays",
                 [
                     line_start,
                     line_end,
-                    "vtermrs".into_lisp(env)?,
+                    env.intern("vtermrs")?,
                     true.into_lisp(env)?,
                 ],
             )?;
+            env.call("delete-region", [line_start, line_end])?;
 
             self.render_line_from_cells(env, cells, cols)?;
         }
@@ -706,23 +691,6 @@ impl BatchRenderer {
 
         if end_row <= start_row {
             return Ok(());
-        }
-
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/vtermrs-render.log")
-        {
-            use std::io::Write;
-            let _ = writeln!(
-                f,
-                "[refresh_damaged_rows] rows {}-{}, sb_current={}, linenr range {}-{}",
-                start_row,
-                end_row,
-                self.sb_current,
-                self.row_to_linenr(start_row as i32),
-                self.row_to_linenr(end_row as i32 - 1)
-            );
         }
 
         let all_rows = backend.get_screen_rows_batch(start_row, end_row);
@@ -773,12 +741,35 @@ impl BatchRenderer {
         env.call("remove-overlays", [])?;
         env.call("insert", [frame.text.as_str().into_lisp(env)?])?;
 
+        // Build byte-to-char map for multi-byte text (overlay positions are char-based)
+        let has_multibyte = frame.text.len() != frame.text.chars().count();
+        let byte_to_char: Option<std::collections::HashMap<usize, usize>> = if has_multibyte {
+            let mut map = std::collections::HashMap::new();
+            let mut char_idx = 0usize;
+            for (byte_idx, _) in frame.text.char_indices() {
+                map.insert(byte_idx, char_idx);
+                char_idx += 1;
+            }
+            map.insert(frame.text.len(), char_idx);
+            Some(map)
+        } else {
+            None
+        };
+
         for (start, end, face_str) in &frame.spans {
             if !face_str.is_empty() {
                 let face = self.parse_face_string(env, face_str)?;
                 if face.is_not_nil() {
-                    let overlay_start = (*start + 1) as i64;
-                    let overlay_end = (*end + 1) as i64;
+                    let (char_start, char_end) = if let Some(ref map) = byte_to_char {
+                        (
+                            *map.get(start).unwrap_or(start),
+                            *map.get(end).unwrap_or(end),
+                        )
+                    } else {
+                        (*start, *end)
+                    };
+                    let overlay_start = (char_start + 1) as i64;
+                    let overlay_end = (char_end + 1) as i64;
                     let overlay = env.call(
                         "make-overlay",
                         [overlay_start.into_lisp(env)?, overlay_end.into_lisp(env)?],
@@ -882,11 +873,22 @@ impl BatchRenderer {
         env.call("erase-buffer", [])?;
         env.call("insert", [normalized_text.as_str().into_lisp(env)?])?;
 
+        // Span positions are byte offsets; Emacs positions are character-based
+        let has_multibyte = normalized_text.len() != normalized_text.chars().count();
+
         for (start, end, fg, bg, attrs) in normalized_spans {
             let face = self.build_face(env, &fg, &bg, &attrs)?;
             if face.is_not_nil() {
-                let start_pos = (start + 1) as i64;
-                let end_pos = (end + 1) as i64;
+                let (cs, ce) = if has_multibyte {
+                    (
+                        byte_to_char_pos(&normalized_text, start),
+                        byte_to_char_pos(&normalized_text, end),
+                    )
+                } else {
+                    (start, end)
+                };
+                let start_pos = (cs + 1) as i64;
+                let end_pos = (ce + 1) as i64;
                 env.call(
                     "put-text-property",
                     [
@@ -924,18 +926,6 @@ impl BatchRenderer {
                 .call("line-number-at-pos", [env.call("point-max", [])?])?
                 .into_rust()?;
             if linenr > max_line {
-                if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open("/tmp/vtermrs-render-error.log")
-                {
-                    use std::io::Write;
-                    let _ = writeln!(
-                        f,
-                        "[ERROR] row={}, linenr={}, max_line={}, sb_current={}",
-                        row, linenr, max_line, self.sb_current
-                    );
-                }
                 continue;
             }
 
@@ -968,12 +958,20 @@ impl BatchRenderer {
             let (text, spans) = self.render_row_text_property(backend, row, cols);
             env.call("insert", [text.as_str().into_lisp(env)?])?;
 
+            // Span positions are byte offsets; Emacs positions are character-based
+            let has_multibyte = text.len() != text.chars().count();
+
             let row_start = line_start as usize;
             for (start, end, fg, bg, attrs) in spans {
                 let face = self.build_face(env, &fg, &bg, &attrs)?;
                 if face.is_not_nil() {
-                    let start_pos = (row_start + start) as i64;
-                    let end_pos = (row_start + end) as i64;
+                    let (cs, ce) = if has_multibyte {
+                        (byte_to_char_pos(&text, start), byte_to_char_pos(&text, end))
+                    } else {
+                        (start, end)
+                    };
+                    let start_pos = (row_start + cs) as i64;
+                    let end_pos = (row_start + ce) as i64;
 
                     // Clamp to buffer bounds
                     let start_pos = start_pos.min(point_max);
@@ -1167,21 +1165,6 @@ impl BatchRenderer {
         let start: i64 = env.call("point", [])?.into_rust()?;
         env.call("forward-line", [count.into_lisp(env)?])?;
         let end: i64 = env.call("point", [])?.into_rust()?;
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/vtermrs-render.log")
-        {
-            use std::io::Write;
-            let _ = writeln!(
-                f,
-                "[delete_lines] count={}, start={}, end={}, deleting {} chars",
-                count,
-                start,
-                end,
-                end - start
-            );
-        }
         env.call(
             "delete-region",
             [start.into_lisp(env)?, end.into_lisp(env)?],
@@ -1238,11 +1221,37 @@ impl BatchRenderer {
         let start_pos: i64 = env.call("point", [])?.into_rust()?;
         env.call("insert", [result.text.as_str().into_lisp(env)?])?;
 
+        // Span positions are byte offsets but Emacs overlay positions are character-based.
+        // For ASCII text these are identical; for multi-byte text we need conversion.
+        let has_multibyte = result.text.len() != result.text.chars().count();
+
+        // Build byte-to-char map only when needed (multi-byte text present)
+        let byte_to_char: Option<std::collections::HashMap<usize, usize>> = if has_multibyte {
+            let mut map = std::collections::HashMap::new();
+            let mut char_idx = 0usize;
+            for (byte_idx, _) in result.text.char_indices() {
+                map.insert(byte_idx, char_idx);
+                char_idx += 1;
+            }
+            map.insert(result.text.len(), char_idx);
+            Some(map)
+        } else {
+            None
+        };
+
         for span in &result.spans {
             let face = self.build_face(env, &span.fg, &span.bg, &span.attrs)?;
             if face.is_not_nil() {
-                let overlay_start = start_pos + span.start as i64;
-                let overlay_end = start_pos + span.end as i64;
+                let (char_start, char_end) = if let Some(ref map) = byte_to_char {
+                    (
+                        *map.get(&span.start).unwrap_or(&span.start),
+                        *map.get(&span.end).unwrap_or(&span.end),
+                    )
+                } else {
+                    (span.start, span.end)
+                };
+                let overlay_start = start_pos + char_start as i64;
+                let overlay_end = start_pos + char_end as i64;
                 let overlay = env.call(
                     "make-overlay",
                     [overlay_start.into_lisp(env)?, overlay_end.into_lisp(env)?],
@@ -1250,7 +1259,7 @@ impl BatchRenderer {
                 env.call("overlay-put", [overlay, env.intern("face")?, face])?;
                 env.call(
                     "overlay-put",
-                    [overlay, "vtermrs".into_lisp(env)?, true.into_lisp(env)?],
+                    [overlay, env.intern("vtermrs")?, true.into_lisp(env)?],
                 )?;
             }
         }
@@ -1271,7 +1280,7 @@ impl BatchRenderer {
             env.call("overlay-put", [overlay, env.intern("face")?, face])?;
             env.call(
                 "overlay-put",
-                [overlay, "vtermrs".into_lisp(env)?, true.into_lisp(env)?],
+                [overlay, env.intern("vtermrs")?, true.into_lisp(env)?],
             )?;
         }
         Ok(())
@@ -1451,7 +1460,7 @@ impl BatchRenderer {
             Color::Indexed(idx) => {
                 let i = *idx as i32;
                 if i < 16 {
-                    // Must match vtermrs--color-palette in vtermrs.el
+                    // Must match vtermrs--default-colors in vtermrs.el
                     const COLORS: [&str; 16] = [
                         "#2B2B2B", "#E00000", "#00E000", "#E0E000", "#0000E0", "#E000E0",
                         "#00E0E0", "#F0F0F0", "#5F5F5F", "#FF5F5F", "#5FFF5F", "#FFFF5F",
@@ -1708,10 +1717,22 @@ impl BatchRenderer {
 
             env.call("insert", [row_hash.content.as_str().into_lisp(env)?])?;
 
+            // Span positions are byte offsets; Emacs overlay positions are character-based
+            let has_multibyte =
+                row_hash.content.len() != row_hash.content.chars().count();
+
             for (start, end, face_str) in &row_hash.spans {
                 if !face_str.is_empty() {
-                    let span_start = line_start + *start as i64;
-                    let span_end = line_start + *end as i64;
+                    let (cs, ce) = if has_multibyte {
+                        (
+                            byte_to_char_pos(&row_hash.content, *start),
+                            byte_to_char_pos(&row_hash.content, *end),
+                        )
+                    } else {
+                        (*start, *end)
+                    };
+                    let span_start = line_start + cs as i64;
+                    let span_end = line_start + ce as i64;
                     let face = self.parse_face_string(env, face_str)?;
                     if face.is_not_nil() {
                         let overlay = env.call(
@@ -2036,15 +2057,76 @@ impl BatchRenderer {
             self.sb_current = 0;
             env.call("erase-buffer", [])?;
             env.call("remove-overlays", [])?;
-            self.refresh_lines(env, backend, 0, height as i32, cols)?;
+
+            // Render initial content using trimmed text — consistent with prev_rows
+            // so that subsequent char-diffs apply correctly to the buffer.
+            let rows = backend.get_rows();
+            self.prev_rows.resize(rows as usize, None);
+            let all_rows = backend.get_screen_rows_batch(0, rows);
+
+            for (row_idx, row_cells) in all_rows.iter().enumerate() {
+                let hash = Self::render_cells_to_hash_static(row_cells);
+
+                let start_pos: i64 = env.call("point", [])?.into_rust()?;
+                env.call("insert", [hash.content.as_str().into_lisp(env)?])?;
+
+                // Create overlays matching char-diff format
+                let has_mb = hash.content.len() != hash.content.chars().count();
+                for (s, e, face_str) in &hash.spans {
+                    if !face_str.is_empty() {
+                        let (cs, ce) = if has_mb {
+                            (
+                                byte_to_char_pos(&hash.content, *s),
+                                byte_to_char_pos(&hash.content, *e),
+                            )
+                        } else {
+                            (*s, *e)
+                        };
+                        let span_start = start_pos + cs as i64;
+                        let span_end = start_pos + ce as i64;
+                        let face_val = self.parse_face_string(env, face_str)?;
+                        if face_val.is_not_nil() {
+                            let overlay = env.call(
+                                "make-overlay",
+                                [span_start.into_lisp(env)?, span_end.into_lisp(env)?],
+                            )?;
+                            env.call(
+                                "overlay-put",
+                                [overlay, env.intern("face")?, face_val],
+                            )?;
+                        }
+                    }
+                }
+
+                if (row_idx as i32) < rows as i32 - 1 {
+                    env.call("insert", ["\n".into_lisp(env)?])?;
+                }
+
+                self.prev_rows[row_idx] = Some(hash);
+            }
+
             self.initialized = true;
+            self.adjust_cursor(env, cursor)?;
+            self.last_cursor = cursor;
+            return Ok(());
         }
 
-        self.refresh_scrollback_from_ring(env, backend, scrollback, damage, height, cols)?;
+        // When scrollback lines were pushed (screen scrolled), the screen layer
+        // only damages the cleared bottom row — NOT the rows that shifted up.
+        // For char-diff, we must force a full-screen diff so that all shifted
+        // rows get updated.  Do NOT call refresh_scrollback_from_ring — it uses
+        // the overlay path which inserts full-width text, mismatching prev_rows.
+        let force_full = self.sb_pending > 0;
+        if self.sb_pending > 0 {
+            self.sb_pending = 0;
+        }
 
         let rows = backend.get_rows();
-        let start_row = damage.start_row.min(rows) as i32;
-        let end_row = damage.end_row.min(rows) as i32;
+        let (start_row, end_row) = if force_full {
+            (0i32, rows as i32)
+        } else {
+            (damage.start_row.min(rows) as i32, damage.end_row.min(rows) as i32)
+        };
 
         if self.prev_rows.len() != rows as usize {
             self.prev_rows.resize(rows as usize, None);
@@ -2052,6 +2134,11 @@ impl BatchRenderer {
 
         for row in start_row..end_row {
             let new_hash = self.render_row_to_hash(backend, row);
+
+            // Capture old content for byte-to-char conversion before borrowing prev_rows
+            let old_content: Option<String> = self.prev_rows[row as usize]
+                .as_ref()
+                .map(|h| h.content.clone());
 
             let char_diff = match &self.prev_rows[row as usize] {
                 Some(prev) => Self::compute_char_diff(prev, &new_hash),
@@ -2077,6 +2164,13 @@ impl BatchRenderer {
                 continue;
             }
 
+            // Byte-to-char conversion for Emacs overlay/buffer positions.
+            // Internal diff uses byte offsets; Emacs uses character positions.
+            let old_has_mb = old_content
+                .as_ref()
+                .map_or(false, |c| c.len() != c.chars().count());
+            let new_has_mb = new_hash.content.len() != new_hash.content.chars().count();
+
             let linenr = self.row_to_linenr(row);
             self.goto_line(env, linenr)?;
             let line_start: i64 = env.call("point", [])?.into_rust()?;
@@ -2084,8 +2178,14 @@ impl BatchRenderer {
             // Phase 1: Remove overlays at original (pre-text-op) positions
             for op in &char_diff.overlay_ops {
                 if let OverlayOp::Remove { start, end } = op {
-                    let span_start = line_start + *start as i64;
-                    let span_end = line_start + *end as i64;
+                    let (cs, ce) = if old_has_mb {
+                        let oc = old_content.as_deref().unwrap_or("");
+                        (byte_to_char_pos(oc, *start), byte_to_char_pos(oc, *end))
+                    } else {
+                        (*start, *end)
+                    };
+                    let span_start = line_start + cs as i64;
+                    let span_end = line_start + ce as i64;
                     env.call(
                         "remove-overlays",
                         [span_start.into_lisp(env)?, span_end.into_lisp(env)?],
@@ -2098,22 +2198,33 @@ impl BatchRenderer {
             for op in &char_diff.text_ops {
                 match op {
                     TextOp::Delete { start, end } => {
-                        let adj_start = (*start as isize + offset_adjustment).max(0) as i64;
-                        let adj_end = (*end as isize + offset_adjustment).max(0) as i64;
+                        let (cs, ce) = if old_has_mb {
+                            let oc = old_content.as_deref().unwrap_or("");
+                            (byte_to_char_pos(oc, *start), byte_to_char_pos(oc, *end))
+                        } else {
+                            (*start, *end)
+                        };
+                        let adj_start = (cs as isize + offset_adjustment).max(0) as i64;
+                        let adj_end = (ce as isize + offset_adjustment).max(0) as i64;
                         let del_start = line_start + adj_start;
                         let del_end = line_start + adj_end;
                         env.call(
                             "delete-region",
                             [del_start.into_lisp(env)?, del_end.into_lisp(env)?],
                         )?;
-                        offset_adjustment -= (end - start) as isize;
+                        offset_adjustment -= (ce - cs) as isize;
                     }
                     TextOp::Insert { offset, text } => {
-                        let adj_offset = (*offset as isize + offset_adjustment).max(0) as i64;
+                        let co = if old_has_mb {
+                            byte_to_char_pos(old_content.as_deref().unwrap_or(""), *offset)
+                        } else {
+                            *offset
+                        };
+                        let adj_offset = (co as isize + offset_adjustment).max(0) as i64;
                         let insert_pos = line_start + adj_offset;
                         env.call("goto-char", [insert_pos.into_lisp(env)?])?;
                         env.call("insert", [text.as_str().into_lisp(env)?])?;
-                        offset_adjustment += text.len() as isize;
+                        offset_adjustment += text.chars().count() as isize;
                     }
                 }
             }
@@ -2122,8 +2233,16 @@ impl BatchRenderer {
             for op in &char_diff.overlay_ops {
                 if let OverlayOp::Add { start, end, face } = op {
                     if !face.is_empty() {
-                        let span_start = line_start + *start as i64;
-                        let span_end = line_start + *end as i64;
+                        let (cs, ce) = if new_has_mb {
+                            (
+                                byte_to_char_pos(&new_hash.content, *start),
+                                byte_to_char_pos(&new_hash.content, *end),
+                            )
+                        } else {
+                            (*start, *end)
+                        };
+                        let span_start = line_start + cs as i64;
+                        let span_end = line_start + ce as i64;
                         let face_val = self.parse_face_string(env, face)?;
                         if face_val.is_not_nil() {
                             let overlay = env.call(
@@ -2776,5 +2895,393 @@ mod empty_cell_tests {
             "Face should contain red color: {}",
             face
         );
+    }
+}
+
+#[cfg(test)]
+mod span_offset_tests {
+    use super::*;
+    use crate::backend::{Cell, CellAttrs, Color, UnderlineStyle};
+
+    fn make_cell(ch: char, width: u8, fg: Color) -> Cell {
+        let mut cell = Cell::new(ch);
+        cell.width = width;
+        cell.fg = fg;
+        cell
+    }
+
+    fn make_continuation_cell() -> Cell {
+        let mut cell = Cell::new('\0');
+        cell.char_count = 0;
+        cell.width = 0;
+        cell
+    }
+
+    #[test]
+    fn test_ascii_span_positions_are_byte_and_char_equal() {
+        // For ASCII text, byte offsets == char offsets
+        let cells = vec![
+            make_cell('H', 1, Color::Rgb(255, 0, 0)),
+            make_cell('i', 1, Color::Rgb(255, 0, 0)),
+            make_cell('!', 1, Color::Default),
+        ];
+        let result = cells_to_text_and_spans(&cells, None);
+        assert_eq!(result.text, "Hi!");
+        assert_eq!(result.spans.len(), 2);
+        // Red span: chars 0..2
+        assert_eq!(result.spans[0].start, 0);
+        assert_eq!(result.spans[0].end, 2);
+        // Default span: chars 2..3
+        assert_eq!(result.spans[1].start, 2);
+        assert_eq!(result.spans[1].end, 3);
+    }
+
+    #[test]
+    fn test_multibyte_span_positions_use_byte_offsets() {
+        // With multi-byte chars, byte offsets diverge from char offsets.
+        // The renderer's render_line_from_cells converts byte→char at overlay creation.
+        let cells = vec![
+            make_cell('한', 2, Color::Rgb(0, 255, 0)),   // 3 bytes UTF-8
+            make_continuation_cell(), // continuation cell (width=0), will be skipped
+            make_cell('A', 1, Color::Default),
+        ];
+        let result = cells_to_text_and_spans(&cells, None);
+        assert_eq!(result.text, "한A");
+        assert_eq!(result.text.len(), 4); // 3 + 1 bytes
+        assert_eq!(result.text.chars().count(), 2); // 2 characters
+
+        assert_eq!(result.spans.len(), 2);
+        // Green span: byte 0..3 (한 is 3 bytes)
+        assert_eq!(result.spans[0].start, 0);
+        assert_eq!(result.spans[0].end, 3);
+        // Default span: byte 3..4
+        assert_eq!(result.spans[1].start, 3);
+        assert_eq!(result.spans[1].end, 4);
+
+        // Verify the byte-to-char conversion that render_line_from_cells would do
+        let has_multibyte = result.text.len() != result.text.chars().count();
+        assert!(has_multibyte);
+
+        let mut byte_to_char = std::collections::HashMap::new();
+        let mut char_idx = 0usize;
+        for (byte_idx, _) in result.text.char_indices() {
+            byte_to_char.insert(byte_idx, char_idx);
+            char_idx += 1;
+        }
+        byte_to_char.insert(result.text.len(), char_idx);
+
+        // After conversion: green span should be chars 0..1, default span chars 1..2
+        assert_eq!(*byte_to_char.get(&result.spans[0].start).unwrap(), 0);
+        assert_eq!(*byte_to_char.get(&result.spans[0].end).unwrap(), 1);
+        assert_eq!(*byte_to_char.get(&result.spans[1].start).unwrap(), 1);
+        assert_eq!(*byte_to_char.get(&result.spans[1].end).unwrap(), 2);
+    }
+
+    #[test]
+    fn test_korean_mixed_with_ascii_span_positions() {
+        // Simulates: colored Korean dir name + default colon
+        let cells = vec![
+            make_cell('문', 2, Color::Rgb(0, 0, 255)),  // 3 bytes
+            make_continuation_cell(), // continuation
+            make_cell('서', 2, Color::Rgb(0, 0, 255)),  // 3 bytes
+            make_continuation_cell(), // continuation
+            make_cell(':', 1, Color::Default),
+            make_cell('$', 1, Color::Default),
+        ];
+        let result = cells_to_text_and_spans(&cells, None);
+        assert_eq!(result.text, "문서:$");
+        assert_eq!(result.text.len(), 8); // 3+3+1+1 bytes
+        assert_eq!(result.text.chars().count(), 4); // 4 characters
+
+        assert_eq!(result.spans.len(), 2);
+        // Blue span: bytes 0..6 (문서 = 6 bytes)
+        assert_eq!(result.spans[0].start, 0);
+        assert_eq!(result.spans[0].end, 6);
+        // Default span: bytes 6..8
+        assert_eq!(result.spans[1].start, 6);
+        assert_eq!(result.spans[1].end, 8);
+
+        // After byte→char conversion for overlay positions:
+        let mut byte_to_char = std::collections::HashMap::new();
+        let mut char_idx = 0usize;
+        for (byte_idx, _) in result.text.char_indices() {
+            byte_to_char.insert(byte_idx, char_idx);
+            char_idx += 1;
+        }
+        byte_to_char.insert(result.text.len(), char_idx);
+
+        // Blue span: chars 0..2, Default span: chars 2..4
+        assert_eq!(*byte_to_char.get(&result.spans[0].start).unwrap(), 0);
+        assert_eq!(*byte_to_char.get(&result.spans[0].end).unwrap(), 2);
+        assert_eq!(*byte_to_char.get(&result.spans[1].start).unwrap(), 2);
+        assert_eq!(*byte_to_char.get(&result.spans[1].end).unwrap(), 4);
+    }
+
+    #[test]
+    fn test_byte_to_char_pos_helper() {
+        // ASCII: byte == char
+        assert_eq!(byte_to_char_pos("Hello", 0), 0);
+        assert_eq!(byte_to_char_pos("Hello", 3), 3);
+        assert_eq!(byte_to_char_pos("Hello", 5), 5);
+
+        // Korean: 한 = 3 bytes, A = 1 byte → "한A" = 4 bytes, 2 chars
+        let text = "한A";
+        assert_eq!(byte_to_char_pos(text, 0), 0); // start
+        assert_eq!(byte_to_char_pos(text, 3), 1); // after 한 (3 bytes) = char 1
+        assert_eq!(byte_to_char_pos(text, 4), 2); // after A = char 2
+
+        // Mixed: "문서:$" = 8 bytes, 4 chars
+        let text2 = "문서:$";
+        assert_eq!(byte_to_char_pos(text2, 0), 0);
+        assert_eq!(byte_to_char_pos(text2, 3), 1); // after 문
+        assert_eq!(byte_to_char_pos(text2, 6), 2); // after 서
+        assert_eq!(byte_to_char_pos(text2, 7), 3); // after :
+        assert_eq!(byte_to_char_pos(text2, 8), 4); // after $
+
+        // Out of bounds: clamp to total char count
+        assert_eq!(byte_to_char_pos("AB", 99), 2);
+    }
+
+    #[test]
+    fn test_char_diff_text_ops_with_multibyte() {
+        // Verify compute_text_diff produces byte-based ops (internal)
+        // and that render_char_diff_and_flush_with_scrollback converts them
+        let old = "한A";
+        let new = "한B";
+        let ops = BatchRenderer::compute_text_diff(old, new);
+
+        // Should have one delete + one insert for the changed char
+        assert!(!ops.is_empty());
+
+        // The delete should be at byte offset 3 (after 한's 3 bytes)
+        // and insert at byte offset 3
+        let mut found_delete = false;
+        let mut found_insert = false;
+        for op in &ops {
+            match op {
+                TextOp::Delete { start, end } => {
+                    assert_eq!(*start, 3); // byte offset of 'A' (after 한's 3 bytes)
+                    assert_eq!(*end, 4);   // byte offset after 'A'
+                    found_delete = true;
+                }
+                TextOp::Insert { offset, text } => {
+                    // old_pos advances past Delete before Insert, so offset=4
+                    assert_eq!(*offset, 4); // byte offset after deleted 'A'
+                    assert_eq!(text, "B");
+                    found_insert = true;
+                }
+            }
+        }
+        assert!(found_delete, "Expected a Delete op");
+        assert!(found_insert, "Expected an Insert op");
+
+        // byte_to_char_pos converts byte offsets to char offsets for Emacs
+        assert_eq!(byte_to_char_pos(old, 3), 1); // byte 3 → char 1
+        assert_eq!(byte_to_char_pos(old, 4), 2); // byte 4 → char 2 (end of string)
+    }
+
+    #[test]
+    fn test_cells_to_text_wide_chars_at_boundary() {
+        // Simulate a 20-col line: "ABCDEFGHIJKLMNOP개인" (16 ASCII + 2 wide = 20 cols)
+        use crate::backend::{Cell, CellAttrs, Color, UnderlineStyle};
+
+        let mut cells = Vec::new();
+
+        // 16 ASCII chars
+        for ch in "ABCDEFGHIJKLMNOP".chars() {
+            cells.push(Cell {
+                chars: [ch, '\0', '\0', '\0', '\0', '\0'],
+                char_count: 1,
+                width: 1,
+                fg: Color::Default,
+                bg: Color::Default,
+                attrs: CellAttrs::empty(),
+                underline_style: UnderlineStyle::None,
+                underline_color: None,
+            });
+        }
+        // Wide char '개' (width=2)
+        cells.push(Cell {
+            chars: ['개', '\0', '\0', '\0', '\0', '\0'],
+            char_count: 1,
+            width: 2,
+            fg: Color::Default,
+            bg: Color::Default,
+            attrs: CellAttrs::empty(),
+            underline_style: UnderlineStyle::None,
+            underline_color: None,
+        });
+        // Continuation cell (width=0)
+        cells.push(Cell {
+            chars: ['\0'; 6],
+            char_count: 0,
+            width: 0,
+            fg: Color::Default,
+            bg: Color::Default,
+            attrs: CellAttrs::empty(),
+            underline_style: UnderlineStyle::None,
+            underline_color: None,
+        });
+        // Wide char '인' (width=2)
+        cells.push(Cell {
+            chars: ['인', '\0', '\0', '\0', '\0', '\0'],
+            char_count: 1,
+            width: 2,
+            fg: Color::Default,
+            bg: Color::Default,
+            attrs: CellAttrs::empty(),
+            underline_style: UnderlineStyle::None,
+            underline_color: None,
+        });
+        // Continuation cell (width=0)
+        cells.push(Cell {
+            chars: ['\0'; 6],
+            char_count: 0,
+            width: 0,
+            fg: Color::Default,
+            bg: Color::Default,
+            attrs: CellAttrs::empty(),
+            underline_style: UnderlineStyle::None,
+            underline_color: None,
+        });
+
+        // Without col_limit (trimmed path used by char-diff)
+        let result = cells_to_text_and_spans(&cells, None);
+        assert_eq!(result.text, "ABCDEFGHIJKLMNOP개인");
+        assert_eq!(result.text.chars().count(), 18); // 16 ASCII + 2 wide
+
+        // With col_limit=20 (full-width path used by overlay renderer)
+        let result_full = cells_to_text_and_spans(&cells, Some(20));
+        assert_eq!(result_full.text, "ABCDEFGHIJKLMNOP개인");
+        assert_eq!(result_full.text.chars().count(), 18);
+
+        // Verify trimmed hash (char-diff) produces same content
+        let hash = BatchRenderer::render_cells_to_hash_static(&cells);
+        assert_eq!(hash.content, "ABCDEFGHIJKLMNOP개인");
+    }
+
+    #[test]
+    fn test_cells_to_text_wide_chars_with_trailing_spaces() {
+        // Simulate: "AB개인" + 16 empty cols = 20-col line
+        use crate::backend::{Cell, CellAttrs, Color, UnderlineStyle};
+
+        let mut cells = Vec::new();
+
+        for ch in "AB".chars() {
+            cells.push(Cell {
+                chars: [ch, '\0', '\0', '\0', '\0', '\0'],
+                char_count: 1,
+                width: 1,
+                fg: Color::Default,
+                bg: Color::Default,
+                attrs: CellAttrs::empty(),
+                underline_style: UnderlineStyle::None,
+                underline_color: None,
+            });
+        }
+        // '개' wide
+        cells.push(Cell {
+            chars: ['개', '\0', '\0', '\0', '\0', '\0'],
+            char_count: 1,
+            width: 2,
+            fg: Color::Default,
+            bg: Color::Default,
+            attrs: CellAttrs::empty(),
+            underline_style: UnderlineStyle::None,
+            underline_color: None,
+        });
+        cells.push(Cell {
+            chars: ['\0'; 6],
+            char_count: 0,
+            width: 0,
+            ..cells[0].clone()
+        });
+        // '인' wide
+        cells.push(Cell {
+            chars: ['인', '\0', '\0', '\0', '\0', '\0'],
+            char_count: 1,
+            width: 2,
+            fg: Color::Default,
+            bg: Color::Default,
+            attrs: CellAttrs::empty(),
+            underline_style: UnderlineStyle::None,
+            underline_color: None,
+        });
+        cells.push(Cell {
+            chars: ['\0'; 6],
+            char_count: 0,
+            width: 0,
+            ..cells[0].clone()
+        });
+
+        // 14 empty cells (cols 6-19)
+        for _ in 0..14 {
+            cells.push(Cell {
+                chars: ['\0'; 6],
+                char_count: 0,
+                width: 1,
+                fg: Color::Default,
+                bg: Color::Default,
+                attrs: CellAttrs::empty(),
+                underline_style: UnderlineStyle::None,
+                underline_color: None,
+            });
+        }
+
+        // Full width: "AB개인" + 14 spaces
+        let result_full = cells_to_text_and_spans(&cells, Some(20));
+        assert_eq!(result_full.text.chars().count(), 18); // 2 + 1 + 1 + 14 spaces
+        assert!(result_full.text.starts_with("AB개인"));
+        assert!(result_full.text.ends_with("              ")); // 14 spaces
+
+        // Trimmed: "AB개인"
+        let hash = BatchRenderer::render_cells_to_hash_static(&cells);
+        assert_eq!(hash.content, "AB개인");
+        assert_eq!(hash.content.chars().count(), 4);
+
+        // Verify byte_to_char_pos works correctly on this content
+        assert_eq!(byte_to_char_pos(&hash.content, 0), 0); // 'A'
+        assert_eq!(byte_to_char_pos(&hash.content, 1), 1); // 'B'
+        assert_eq!(byte_to_char_pos(&hash.content, 2), 2); // '개' starts at byte 2
+        assert_eq!(byte_to_char_pos(&hash.content, 5), 3); // '인' starts at byte 5
+        assert_eq!(byte_to_char_pos(&hash.content, 8), 4); // end
+    }
+
+    #[test]
+    fn test_char_diff_wide_to_ascii_transition() {
+        // Old row: "ABCDEFGHIJKLMNOP개인" (trimmed, 18 chars)
+        // New row: "hello-world" (trimmed, 11 chars)
+        // Verify the text diff produces correct byte-offset ops
+        let old = "ABCDEFGHIJKLMNOP개인";
+        let new = "hello-world";
+        let ops = BatchRenderer::compute_text_diff(old, new);
+
+        // Apply ops to old string and verify we get new string
+        let mut result = old.to_string();
+        // Apply in reverse order for correct byte offsets
+        let mut sorted_ops: Vec<&TextOp> = ops.iter().collect();
+        sorted_ops.sort_by(|a, b| {
+            let pos_a = match a {
+                TextOp::Delete { start, .. } => *start,
+                TextOp::Insert { offset, .. } => *offset,
+            };
+            let pos_b = match b {
+                TextOp::Delete { start, .. } => *start,
+                TextOp::Insert { offset, .. } => *offset,
+            };
+            pos_b.cmp(&pos_a)
+        });
+
+        for op in &sorted_ops {
+            match op {
+                TextOp::Delete { start, end } => {
+                    result = format!("{}{}", &result[..*start], &result[*end..]);
+                }
+                TextOp::Insert { offset, text } => {
+                    result = format!("{}{}{}", &result[..*offset], text, &result[*offset..]);
+                }
+            }
+        }
+        assert_eq!(result, new, "Applying text ops to old should produce new");
     }
 }

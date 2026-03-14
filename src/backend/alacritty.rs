@@ -202,6 +202,11 @@ impl AlacrittyBackend {
             c.width().unwrap_or(1) as u8
         };
 
+        // Fix #19b: spacer cells and null chars should have char_count=0
+        if width == 0 || c == '\0' {
+            char_count = 0;
+        }
+
         Cell {
             chars,
             char_count,
@@ -249,7 +254,9 @@ impl VtBackend for AlacrittyBackend {
 
                 let mut lines_to_send = Vec::with_capacity(delta);
 
-                for i in 0..delta {
+                // Fix #19: Iterate oldest-first (matching wezterm) so scrollback
+                // ring buffer receives lines in chronological order.
+                for i in (0..delta).rev() {
                     let line = Line(-(i as i32 + 1));
                     let mut cells = Vec::with_capacity(cols);
 

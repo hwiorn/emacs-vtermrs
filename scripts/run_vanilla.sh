@@ -182,6 +182,7 @@ VTERMRS_BACKEND_CONFIG
 
 (add-hook 'emacs-startup-hook
           (lambda ()
+            (server-start)
             (vtermrs)
             (message "vtermrs ready. Backend: %s" (or vtermrs-backend "auto"))))
 ELISP

@@ -260,12 +260,10 @@ fn init(env: &Env) -> Result<()> {
             }
         };
 
-        if is_invalidated {
-            let redraw_sym =
-                unsafe { intern(env, b"vtermrs--redraw-force\0".as_ptr() as *const i8) };
-            let mut redraw_args = [args_slice[0]];
-            unsafe { funcall(env, redraw_sym, 1, redraw_args.as_mut_ptr()) };
-        }
+        // Don't render inline — let vtermrs--schedule-render dispatch to the
+        // correct rendering method (normal/row-diff/char-diff).  Rendering here
+        // always used the overlay path, which conflicted with the char-diff
+        // renderer's prev_rows cache after scrollback events.
 
         let ret = if is_invalidated { 1 } else { 0 };
         unsafe { make_integer(env, ret) }
@@ -289,7 +287,7 @@ fn new<'a>(
     env: &'a Env,
     rows: i64,
     cols: i64,
-    _max_scrollback: i64,
+    max_scrollback: i64,
     _disable_bold: Value<'a>,
     _disable_underline: Value<'a>,
     _disable_inverse: Value<'a>,
@@ -322,13 +320,14 @@ fn new<'a>(
         .unwrap_or_else(|| "libvtermrs".to_string());
 
     let (fg_color, bg_color) = get_vtermrs_default_colors(env);
+    let sb_cap = (max_scrollback as usize).max(100);
 
     let handle_enum = match backend_name.as_str() {
         #[cfg(feature = "backend-ghostty")]
         "ghostty" => {
             let mut backend = GhosttyBackend::new(rows, cols)?;
             backend.set_default_colors(fg_color, bg_color);
-            let term = Term::new(backend, rows, cols)?;
+            let term = Term::with_scrollback(backend, rows, cols, sb_cap)?;
             TermHandleEnum::Ghostty(Arc::new(RwLock::new(term)))
         }
         #[cfg(not(feature = "backend-ghostty"))]
@@ -341,21 +340,21 @@ fn new<'a>(
         "wezterm" => {
             let mut backend = WeztermBackend::new(rows, cols)?;
             backend.set_default_colors(fg_color, bg_color);
-            let term = Term::new(backend, rows, cols)?;
+            let term = Term::with_scrollback(backend, rows, cols, sb_cap)?;
             TermHandleEnum::Wezterm(Arc::new(RwLock::new(term)))
         }
         #[cfg(not(feature = "backend-wezterm"))]
         "wezterm" => {
             env.message("vtermrs: wezterm backend not compiled, using libvterm")?;
             let backend = LibvtermBackend::new(rows, cols)?;
-            let term = Term::new(backend, rows, cols)?;
+            let term = Term::with_scrollback(backend, rows, cols, sb_cap)?;
             TermHandleEnum::Libvterm(Arc::new(RwLock::new(term)))
         }
         #[cfg(feature = "backend-libvtermrs")]
         "libvtermrs" => {
             let mut backend = LibvtermrsBackend::new(rows, cols)?;
             backend.set_default_colors(fg_color, bg_color);
-            let term = Term::new(backend, rows, cols)?;
+            let term = Term::with_scrollback(backend, rows, cols, sb_cap)?;
             TermHandleEnum::Libvtermrs(Arc::new(RwLock::new(term)))
         }
         #[cfg(not(feature = "backend-libvtermrs"))]
@@ -367,7 +366,7 @@ fn new<'a>(
         #[cfg(feature = "backend-alacritty")]
         "alacritty" => {
             let backend = AlacrittyBackend::new(rows, cols)?;
-            let term = Term::new(backend, rows, cols)?;
+            let term = Term::with_scrollback(backend, rows, cols, sb_cap)?;
             TermHandleEnum::Alacritty(Arc::new(RwLock::new(term)))
         }
         #[cfg(not(feature = "backend-alacritty"))]
@@ -378,7 +377,7 @@ fn new<'a>(
         }
         _ => {
             let backend = LibvtermBackend::new(rows, cols)?;
-            let term = Term::new(backend, rows, cols)?;
+            let term = Term::with_scrollback(backend, rows, cols, sb_cap)?;
             TermHandleEnum::Libvterm(Arc::new(RwLock::new(term)))
         }
     };
@@ -998,15 +997,6 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
     let height = backend.get_rows() as i64;
     let needs_render = backend.is_invalidated() || force_redraw;
 
-    #[cfg(debug_assertions)]
-    eprintln!(
-        "[do_redraw_impl] force={}, is_invalidated={}, needs_render={}, scrollback_count={}",
-        force_redraw,
-        backend.is_invalidated(),
-        needs_render,
-        scrollback_count
-    );
-
     if needs_render {
         let mut damage = backend.get_damage();
         let mut renderer = term.renderer.lock();
@@ -1088,7 +1078,8 @@ fn get_scrollback_slice<'a>(
     for line in slice.iter() {
         let mut spans_vec: Vec<Value> = Vec::new();
         let mut text = String::with_capacity(line.cells.len());
-        let mut span_start = 0usize;
+        let mut char_offset = 0usize; // Track character count for Emacs positions
+        let mut span_start_chars = 0usize; // Span start in character offset
         let mut last_fg = Color::Default;
         let mut last_bg = Color::Default;
         let mut last_attrs = CellAttrs::empty();
@@ -1098,17 +1089,17 @@ fn get_scrollback_slice<'a>(
             if !first_cell && (cell.fg != last_fg || cell.bg != last_bg || cell.attrs != last_attrs)
             {
                 let face = BatchRenderer::build_face_string_static(&last_fg, &last_bg, &last_attrs);
-                if !face.is_empty() && text.len() > span_start {
+                if !face.is_empty() && char_offset > span_start_chars {
                     spans_vec.push(env.call(
                         "vector",
                         [
-                            (span_start as i64).into_lisp(env)?,
-                            (text.len() as i64).into_lisp(env)?,
+                            (span_start_chars as i64).into_lisp(env)?,
+                            (char_offset as i64).into_lisp(env)?,
                             face.into_lisp(env)?,
                         ],
                     )?);
                 }
-                span_start = text.len();
+                span_start_chars = char_offset;
             }
 
             last_fg = cell.fg.clone();
@@ -1123,16 +1114,17 @@ fn get_scrollback_slice<'a>(
                     cell.chars[i]
                 };
                 text.push(ch);
+                char_offset += 1;
             }
         }
 
         let face = BatchRenderer::build_face_string_static(&last_fg, &last_bg, &last_attrs);
-        if !face.is_empty() && text.len() > span_start {
+        if !face.is_empty() && char_offset > span_start_chars {
             spans_vec.push(env.call(
                 "vector",
                 [
-                    (span_start as i64).into_lisp(env)?,
-                    (text.len() as i64).into_lisp(env)?,
+                    (span_start_chars as i64).into_lisp(env)?,
+                    (char_offset as i64).into_lisp(env)?,
                     face.into_lisp(env)?,
                 ],
             )?);
@@ -2032,18 +2024,18 @@ fn debug_row_cells<'a>(env: &'a Env, term_handle: Value<'a>, row: i64) -> Result
 
     let row_cells = &cells[0];
     let mut result = String::new();
-    for (i, cell) in row_cells.iter().enumerate().take(15) {
-        result.push_str(&format!(
-            "[{}:c={},w={},n={}]",
-            i,
-            if cell.char_count > 0 && cell.chars[0] != '\0' {
-                cell.chars[0]
-            } else {
-                '.'
-            },
-            cell.width,
-            cell.char_count
-        ));
+    for (i, cell) in row_cells.iter().enumerate().take(20) {
+        let fg_str = match &cell.fg {
+            Color::Default => "dflt".to_string(),
+            Color::Indexed(idx) => format!("i{}", idx),
+            Color::Rgb(r, g, b) => format!("#{:02X}{:02X}{:02X}", r, g, b),
+        };
+        let ch = if cell.char_count > 0 && cell.chars[0] != '\0' {
+            cell.chars[0]
+        } else {
+            '.'
+        };
+        result.push_str(&format!("[{}:{}:{}:w{}]", i, ch, fg_str, cell.width));
     }
     result.into_lisp(env)
 }

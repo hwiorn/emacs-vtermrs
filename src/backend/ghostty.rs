@@ -76,26 +76,6 @@ impl GhosttyBackend {
             Color::Rgb(r, g, b)
         };
 
-        // Debug: log color conversion for first few cells
-        static mut DEBUG_COUNT: u32 = 0;
-        unsafe {
-            if DEBUG_COUNT < 20 {
-                if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open("/tmp/vtermrs-ghostty-color.log")
-                {
-                    use std::io::Write;
-                    let _ = writeln!(
-                        f,
-                        "[color_from_flags] is_fg={}, r={}, g={}, b={}, color_flags={:#04x}, default_bit={:#04x}, result={:?}",
-                        is_fg, r, g, b, color_flags, default_bit, color
-                    );
-                }
-                DEBUG_COUNT += 1;
-            }
-        }
-
         color
     }
 
@@ -166,7 +146,8 @@ impl GhosttyBackend {
                 chars[0] = c;
                 chars
             },
-            char_count: 1,
+            // Fix #18b: char_count=0 for null chars, consistent with get_screen_rows_batch
+            char_count: if c == '\0' { 0 } else { 1 },
             width: c.width().unwrap_or(1) as u8,
             fg,
             bg,
@@ -224,7 +205,8 @@ impl GhosttyBackend {
 
                 Cell {
                     chars,
-                    char_count: 1,
+                    // Fix #18b: char_count=0 for null chars
+                    char_count: if cell_data.char == '\0' { 0 } else { 1 },
                     width: cell_data.width,
                     fg,
                     bg,
@@ -274,20 +256,6 @@ impl VtBackend for GhosttyBackend {
 
         let scrollback_delta = self.terminal.take_scrollback_delta();
         if scrollback_delta > 0 {
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open("/tmp/vtermrs-ghostty-scrollback.log")
-            {
-                use std::io::Write;
-                let _ = writeln!(
-                    f,
-                    "[scrollback] delta={}, scrollback_len={}",
-                    scrollback_delta,
-                    self.terminal.scrollback_len()
-                );
-            }
-
             for i in 0..scrollback_delta {
                 let sb_index = (scrollback_delta - 1 - i) as u32;
                 let text = self
@@ -299,14 +267,45 @@ impl VtBackend for GhosttyBackend {
                     .dump_scrollback_row_cell_styles(sb_index)
                     .unwrap_or_default();
 
+                // Fix #18: Map characters to columns correctly for wide chars.
+                // Characters and styles are indexed by character position,
+                // but we need one Cell per column. Wide chars (width=2) occupy
+                // two column slots: the char cell + a spacer cell (width=0).
                 let chars: Vec<char> = text.chars().collect();
-                let cells: Vec<Cell> = (0..self.cols)
-                    .map(|col| {
-                        let c = chars.get(col as usize).copied().unwrap_or(' ');
-                        let style = styles.get(col as usize);
-                        self.make_cell_from_style(c, style)
-                    })
-                    .collect();
+                let mut cells: Vec<Cell> = Vec::with_capacity(self.cols as usize);
+                let mut char_idx = 0usize;
+                let mut col = 0u16;
+                while col < self.cols {
+                    let c = chars.get(char_idx).copied().unwrap_or(' ');
+                    let style = styles.get(char_idx);
+                    let cell = self.make_cell_from_style(c, style);
+                    let char_width = cell.width;
+                    cells.push(cell);
+                    col += 1;
+                    // Insert spacer cells for wide characters
+                    if char_width > 1 {
+                        for _ in 1..char_width {
+                            if col < self.cols {
+                                cells.push(Cell {
+                                    chars: ['\0'; 6],
+                                    char_count: 0,
+                                    width: 0,
+                                    fg: Color::Default,
+                                    bg: Color::Default,
+                                    attrs: CellAttrs::empty(),
+                                    underline_style: UnderlineStyle::None,
+                                    underline_color: None,
+                                });
+                                col += 1;
+                            }
+                        }
+                    }
+                    char_idx += 1;
+                }
+                // Pad remaining columns with spaces
+                while cells.len() < self.cols as usize {
+                    cells.push(Cell::new(' '));
+                }
 
                 let line = ScrollbackLine {
                     cells,
@@ -335,19 +334,6 @@ impl VtBackend for GhosttyBackend {
                 // Filter out invalid row numbers
                 self.dirty_rows = dirty.into_iter().filter(|&r| r < self.rows).collect();
                 if !self.dirty_rows.is_empty() {
-                    if let Ok(mut f) = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open("/tmp/vtermrs-ghostty-dirty.log")
-                    {
-                        use std::io::Write;
-                        let cursor = self.terminal.cursor_position();
-                        let _ = writeln!(
-                            f,
-                            "[process_input] dirty_rows={:?}, cursor={:?}, rows={}",
-                            self.dirty_rows, cursor, self.rows
-                        );
-                    }
                     self.is_invalidated = true;
                 }
             }
@@ -411,18 +397,6 @@ impl VtBackend for GhosttyBackend {
     }
 
     fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/vtermrs-render.log")
-        {
-            use std::io::Write;
-            let _ = writeln!(
-                f,
-                "[ghostty resize] {}x{} -> {}x{}, setting full_redraw=true",
-                self.rows, self.cols, rows, cols
-            );
-        }
         self.terminal
             .resize(cols, rows)
             .map_err(|e| anyhow::anyhow!("Failed to resize terminal: {}", e))?;
@@ -497,19 +471,6 @@ impl VtBackend for GhosttyBackend {
         let start = start.min(self.rows.saturating_sub(1));
         let end = end.min(self.rows);
 
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/vtermrs-ghostty-debug.log")
-        {
-            use std::io::Write;
-            let _ = writeln!(
-                f,
-                "[get_damage] rows={}, dirty_rows={:?}, start={}, end={}",
-                self.rows, self.dirty_rows, start, end
-            );
-        }
-
         DamageRegion {
             start_row: start,
             end_row: end,
@@ -518,20 +479,6 @@ impl VtBackend for GhosttyBackend {
     }
 
     fn clear_damage(&mut self) {
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/vtermrs-render.log")
-        {
-            use std::io::Write;
-            let _ = writeln!(
-                f,
-                "[ghostty clear_damage] full_redraw was {}, dirty_rows count was {}",
-                self.full_redraw,
-                self.dirty_rows.len()
-            );
-        }
-
         // Clear dirty flags in ghostty
         self.terminal.clear_damage(self.rows);
 
@@ -678,23 +625,6 @@ impl VtBackend for GhosttyBackend {
         let cols = self.cols;
 
         let cells_data = self.terminal.get_cells_batch(start_row, end_row, cols);
-
-        if start_row == 0 && !cells_data.is_empty() {
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open("/tmp/vtermrs-render.log")
-            {
-                use std::io::Write;
-                let _ = writeln!(
-                    f,
-                    "[get_cells_batch] screen rows {}-{}, cells_data.len()={}",
-                    start_row,
-                    end_row,
-                    cells_data.len()
-                );
-            }
-        }
 
         if cells_data.is_empty() {
             return (start_row..end_row)

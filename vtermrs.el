@@ -738,22 +738,19 @@ Format: \"vtermrs-<uuid>\".")
 ;;; Color Support
 ;;; ============================================================
 
-(defconst vtermrs--color-palette
+(defconst vtermrs--default-colors
   ["#2B2B2B" "#E00000" "#00E000" "#E0E000"
    "#0000E0" "#E000E0" "#00E0E0" "#F0F0F0"
    "#5F5F5F" "#FF5F5F" "#5FFF5F" "#FFFF5F"
    "#5F5FFF" "#FF5FFF" "#5FFFFF" "#FFFFFF"]
-  "16-color palette for vtermrs.")
+  "Default 16-color palette for vtermrs.")
 
-(defun vtermrs--get-color (index &optional args)
-  "Get color string for INDEX.
-ARGS is ignored (for compatibility)."
-  (ignore args)
+(defun vtermrs--default-color (index)
+  "Compute default color string for palette INDEX (0-255)."
   (cond
    ((< index 16)
-    (aref vtermrs--color-palette index))
+    (aref vtermrs--default-colors index))
    ((< index 232)
-    ;; 216 color cube (6x6x6)
     (let* ((idx (- index 16))
            (r (/ idx 36))
            (g (/ (mod idx 36) 6))
@@ -763,9 +760,19 @@ ARGS is ignored (for compatibility)."
               (if (= g 0) 0 (+ 55 (* g 40)))
               (if (= b 0) 0 (+ 55 (* b 40))))))
    (t
-    ;; 24 grayscale
     (let ((gray (+ 8 (* (- index 232) 10))))
       (format "#%02X%02X%02X" gray gray gray)))))
+
+(defun vtermrs--get-color (index &optional args)
+  "Get color string for INDEX.
+Check buffer-local palette (OSC 4 overrides) first, then fall back to defaults.
+ARGS is ignored (for compatibility)."
+  (ignore args)
+  (or (and (boundp 'vtermrs--color-palette)
+           (vectorp vtermrs--color-palette)
+           (< index (length vtermrs--color-palette))
+           (aref vtermrs--color-palette index))
+      (vtermrs--default-color index)))
 
 ;;; ============================================================
 ;;; Functions called by Rust module
@@ -967,14 +974,18 @@ Returns non-nil if successful."
       nil)
      (t
       (let* ((elapsed (- (float-time) vtermrs--last-render-time))
-             (delay (max 0 (- interval elapsed)))
-             (buf (current-buffer)))  ; Capture buffer at schedule time
-        (setq vtermrs--render-timer
-              (run-at-time delay nil
-                           (lambda ()
-                             (when (buffer-live-p buf)
-                               (with-current-buffer buf
-                                 (vtermrs--do-render))))))))))
+             (delay (max 0 (- interval elapsed))))
+        (if (<= delay 0)
+            ;; Enough time has elapsed — render immediately (no timer overhead).
+            (vtermrs--do-render)
+          ;; Still within frame budget — defer to timer.
+          (let ((buf (current-buffer)))
+            (setq vtermrs--render-timer
+                  (run-at-time delay nil
+                               (lambda ()
+                                 (when (buffer-live-p buf)
+                                   (with-current-buffer buf
+                                     (vtermrs--do-render))))))))))))
   (vtermrs--schedule-virtual-scroll))
 
 

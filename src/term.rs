@@ -29,6 +29,15 @@ pub struct Term<B: BackendExt + Send + Sync + 'static> {
 
 impl<B: BackendExt + Send + Sync + 'static> Term<B> {
     pub fn new(mut backend: B, rows: u16, cols: u16) -> Result<Self> {
+        Self::with_scrollback(backend, rows, cols, 10000)
+    }
+
+    pub fn with_scrollback(
+        mut backend: B,
+        rows: u16,
+        cols: u16,
+        max_scrollback: usize,
+    ) -> Result<Self> {
         let event_channel = create_event_channel();
         backend.set_event_sender(event_channel.sender());
 
@@ -36,7 +45,8 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
         interceptor.set_event_sender(event_channel.sender());
 
         let backend = Arc::new(RwLock::new(backend));
-        let scrollback = Arc::new(RwLock::new(RingScrollback::new(10000)));
+        let capacity = max_scrollback.max(100); // minimum 100 lines
+        let scrollback = Arc::new(RwLock::new(RingScrollback::new(capacity)));
 
         Ok(Self {
             backend,

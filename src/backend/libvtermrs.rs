@@ -9,9 +9,9 @@ use anyhow::Result;
 use libvterm_rs::{
     vterm_input_write, vterm_obtain_screen, vterm_obtain_state, vterm_screen_enable_altscreen,
     vterm_screen_flush_damage, vterm_screen_get_cell, vterm_screen_is_eol, vterm_screen_reset,
-    vterm_screen_set_callbacks, vterm_set_size, vterm_set_utf8, vterm_state_set_default_colors,
-    VTerm, VTermColor, VTermPos, VTermRect, VTermScreen, VTermScreenCallbacks, VTermScreenCell,
-    VTermState,
+    vterm_screen_set_callbacks, vterm_screen_set_damage_merge, vterm_set_size, vterm_set_utf8,
+    vterm_state_set_default_colors, VTerm, VTermColor, VTermDamageSize, VTermPos, VTermRect,
+    VTermScreen, VTermScreenCallbacks, VTermScreenCell, VTermState,
 };
 
 use crate::event::{EventSender, TermEvent};
@@ -493,6 +493,9 @@ impl VtBackend for LibvtermrsBackend {
 
         vterm_screen_enable_altscreen(screen, 1);
         vterm_screen_reset(screen, 1);
+        // Match C libvterm: use Scroll damage mode so the entire scroll region
+        // is reported as damaged after a scroll, not just the cleared bottom row.
+        vterm_screen_set_damage_merge(screen, VTermDamageSize::Scroll);
 
         let ctx = Box::new(CallbackContext {
             state: RwLock::new(BackendState {
