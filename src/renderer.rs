@@ -473,7 +473,19 @@ impl BatchRenderer {
         // Skip the second render if we just did the initial render
         if !just_initialized {
             if !self.alt_screen && self.sb_pending > 0 {
-                self.refresh_scrollback_from_ring(env, backend, scrollback, damage, height, cols)?;
+                let full_damage = DamageRegion {
+                    start_row: 0,
+                    end_row: height as u16,
+                    is_full_redraw: true,
+                };
+                self.refresh_screen_with_scrollback(
+                    env,
+                    backend,
+                    scrollback,
+                    &full_damage,
+                    height,
+                    cols,
+                )?;
             } else {
                 self.refresh_screen_with_scrollback(
                     env, backend, scrollback, damage, height, cols,
@@ -1697,7 +1709,33 @@ impl BatchRenderer {
             self.initialized = true;
         }
 
-        self.refresh_scrollback_from_ring(env, backend, scrollback, damage, height, cols)?;
+        if !self.alt_screen && self.sb_pending > 0 {
+            let full_damage = DamageRegion {
+                start_row: 0,
+                end_row: height as u16,
+                is_full_redraw: true,
+            };
+
+            self.refresh_screen_with_scrollback(
+                env,
+                backend,
+                scrollback,
+                &full_damage,
+                height,
+                cols,
+            )?;
+
+            let rows = backend.get_rows();
+            self.prev_rows.resize(rows as usize, None);
+            let all_rows = backend.get_screen_rows_batch(0, rows);
+            for (row_idx, row_cells) in all_rows.iter().enumerate() {
+                self.prev_rows[row_idx] = Some(Self::render_cells_to_hash_static(row_cells));
+            }
+
+            self.adjust_cursor(env, cursor)?;
+            self.last_cursor = cursor;
+            return Ok(());
+        }
 
         let changed_rows = self.prerender_diff(backend, damage);
 
@@ -1718,8 +1756,7 @@ impl BatchRenderer {
             env.call("insert", [row_hash.content.as_str().into_lisp(env)?])?;
 
             // Span positions are byte offsets; Emacs overlay positions are character-based
-            let has_multibyte =
-                row_hash.content.len() != row_hash.content.chars().count();
+            let has_multibyte = row_hash.content.len() != row_hash.content.chars().count();
 
             for (start, end, face_str) in &row_hash.spans {
                 if !face_str.is_empty() {
@@ -2090,10 +2127,7 @@ impl BatchRenderer {
                                 "make-overlay",
                                 [span_start.into_lisp(env)?, span_end.into_lisp(env)?],
                             )?;
-                            env.call(
-                                "overlay-put",
-                                [overlay, env.intern("face")?, face_val],
-                            )?;
+                            env.call("overlay-put", [overlay, env.intern("face")?, face_val])?;
                         }
                     }
                 }
@@ -2111,22 +2145,39 @@ impl BatchRenderer {
             return Ok(());
         }
 
-        // When scrollback lines were pushed (screen scrolled), the screen layer
-        // only damages the cleared bottom row — NOT the rows that shifted up.
-        // For char-diff, we must force a full-screen diff so that all shifted
-        // rows get updated.  Do NOT call refresh_scrollback_from_ring — it uses
-        // the overlay path which inserts full-width text, mismatching prev_rows.
-        let force_full = self.sb_pending > 0;
-        if self.sb_pending > 0 {
-            self.sb_pending = 0;
+        if !self.alt_screen && self.sb_pending > 0 {
+            let full_damage = DamageRegion {
+                start_row: 0,
+                end_row: height as u16,
+                is_full_redraw: true,
+            };
+
+            self.refresh_screen_with_scrollback(
+                env,
+                backend,
+                scrollback,
+                &full_damage,
+                height,
+                cols,
+            )?;
+
+            let rows = backend.get_rows();
+            self.prev_rows.resize(rows as usize, None);
+            let all_rows = backend.get_screen_rows_batch(0, rows);
+            for (row_idx, row_cells) in all_rows.iter().enumerate() {
+                self.prev_rows[row_idx] = Some(Self::render_cells_to_hash_static(row_cells));
+            }
+
+            self.adjust_cursor(env, cursor)?;
+            self.last_cursor = cursor;
+            return Ok(());
         }
 
         let rows = backend.get_rows();
-        let (start_row, end_row) = if force_full {
-            (0i32, rows as i32)
-        } else {
-            (damage.start_row.min(rows) as i32, damage.end_row.min(rows) as i32)
-        };
+        let (start_row, end_row) = (
+            damage.start_row.min(rows) as i32,
+            damage.end_row.min(rows) as i32,
+        );
 
         if self.prev_rows.len() != rows as usize {
             self.prev_rows.resize(rows as usize, None);
@@ -2941,7 +2992,7 @@ mod span_offset_tests {
         // With multi-byte chars, byte offsets diverge from char offsets.
         // The renderer's render_line_from_cells converts byte→char at overlay creation.
         let cells = vec![
-            make_cell('한', 2, Color::Rgb(0, 255, 0)),   // 3 bytes UTF-8
+            make_cell('한', 2, Color::Rgb(0, 255, 0)), // 3 bytes UTF-8
             make_continuation_cell(), // continuation cell (width=0), will be skipped
             make_cell('A', 1, Color::Default),
         ];
@@ -2981,10 +3032,10 @@ mod span_offset_tests {
     fn test_korean_mixed_with_ascii_span_positions() {
         // Simulates: colored Korean dir name + default colon
         let cells = vec![
-            make_cell('문', 2, Color::Rgb(0, 0, 255)),  // 3 bytes
-            make_continuation_cell(), // continuation
-            make_cell('서', 2, Color::Rgb(0, 0, 255)),  // 3 bytes
-            make_continuation_cell(), // continuation
+            make_cell('문', 2, Color::Rgb(0, 0, 255)), // 3 bytes
+            make_continuation_cell(),                  // continuation
+            make_cell('서', 2, Color::Rgb(0, 0, 255)), // 3 bytes
+            make_continuation_cell(),                  // continuation
             make_cell(':', 1, Color::Default),
             make_cell('$', 1, Color::Default),
         ];
@@ -3061,7 +3112,7 @@ mod span_offset_tests {
             match op {
                 TextOp::Delete { start, end } => {
                     assert_eq!(*start, 3); // byte offset of 'A' (after 한's 3 bytes)
-                    assert_eq!(*end, 4);   // byte offset after 'A'
+                    assert_eq!(*end, 4); // byte offset after 'A'
                     found_delete = true;
                 }
                 TextOp::Insert { offset, text } => {
