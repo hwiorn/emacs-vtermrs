@@ -418,6 +418,7 @@ Downloads and installs the server if not found."
 (declare-function vtermrs--get-prerendered-frame "vtermrs-module")
 (declare-function vtermrs--get-scrollback-slice "vtermrs-module")
 (declare-function vtermrs--get-scrollback-len "vtermrs-module")
+(declare-function vtermrs--sync-scrollback-offset "vtermrs-module")
 (declare-function vtermrs--poll-events "vtermrs-module")
 (declare-function vtermrs--encode-mouse-event "vtermrs-module")
 (declare-function vtermrs--get-mouse-mode "vtermrs-module")
@@ -457,6 +458,12 @@ Set to 0 to disable frame coalescing."
 When non-nil and running on Emacs 28+, use `open_channel' for
 instant event notification instead of timer polling.
 This reduces CPU usage and improves responsiveness."
+  :type 'boolean
+  :group 'vtermrs)
+
+(defcustom vtermrs-log-mouse-mode-changes nil
+  "When non-nil, log mouse mode enable/disable events.
+These events can happen frequently in interactive shells."
   :type 'boolean
   :group 'vtermrs)
 
@@ -2808,7 +2815,8 @@ Sends the clipboard content back to the terminal."
 
 (defun vtermrs--handle-mouse-mode-changed (mode enabled)
   "Handle mouse mode change: MODE is the DEC mode number, ENABLED is t or nil."
-  (message "vtermrs: Mouse mode %d %s" mode (if enabled "enabled" "disabled")))
+  (when vtermrs-log-mouse-mode-changes
+    (message "vtermrs: Mouse mode %d %s" mode (if enabled "enabled" "disabled"))))
 
 (defun vtermrs--handle-notification (title body)
   "Handle desktop notification with TITLE and BODY."

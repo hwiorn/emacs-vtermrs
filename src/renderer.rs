@@ -385,6 +385,35 @@ fn cells_to_text_and_spans(cells: &[Cell], col_limit: Option<u16>) -> CellRender
 }
 
 impl BatchRenderer {
+    fn full_resync_with_scrollback(
+        &mut self,
+        env: &Env,
+        backend: &dyn VtBackend,
+        scrollback: &RingScrollback,
+        height: i64,
+        cols: u16,
+        cursor: CursorPos,
+    ) -> Result<()> {
+        let full_damage = DamageRegion {
+            start_row: 0,
+            end_row: height as u16,
+            is_full_redraw: true,
+        };
+
+        self.refresh_screen_with_scrollback(env, backend, scrollback, &full_damage, height, cols)?;
+
+        let rows = backend.get_rows();
+        self.prev_rows.resize(rows as usize, None);
+        let all_rows = backend.get_screen_rows_batch(0, rows);
+        for (row_idx, row_cells) in all_rows.iter().enumerate() {
+            self.prev_rows[row_idx] = Some(Self::render_cells_to_hash_static(row_cells));
+        }
+
+        self.adjust_cursor(env, cursor)?;
+        self.last_cursor = cursor;
+        Ok(())
+    }
+
     pub fn new() -> Self {
         Self {
             last_cursor: CursorPos { row: 0, col: 0 },
@@ -1710,30 +1739,7 @@ impl BatchRenderer {
         }
 
         if !self.alt_screen && self.sb_pending > 0 {
-            let full_damage = DamageRegion {
-                start_row: 0,
-                end_row: height as u16,
-                is_full_redraw: true,
-            };
-
-            self.refresh_screen_with_scrollback(
-                env,
-                backend,
-                scrollback,
-                &full_damage,
-                height,
-                cols,
-            )?;
-
-            let rows = backend.get_rows();
-            self.prev_rows.resize(rows as usize, None);
-            let all_rows = backend.get_screen_rows_batch(0, rows);
-            for (row_idx, row_cells) in all_rows.iter().enumerate() {
-                self.prev_rows[row_idx] = Some(Self::render_cells_to_hash_static(row_cells));
-            }
-
-            self.adjust_cursor(env, cursor)?;
-            self.last_cursor = cursor;
+            self.full_resync_with_scrollback(env, backend, scrollback, height, cols, cursor)?;
             return Ok(());
         }
 
@@ -2146,30 +2152,7 @@ impl BatchRenderer {
         }
 
         if !self.alt_screen && self.sb_pending > 0 {
-            let full_damage = DamageRegion {
-                start_row: 0,
-                end_row: height as u16,
-                is_full_redraw: true,
-            };
-
-            self.refresh_screen_with_scrollback(
-                env,
-                backend,
-                scrollback,
-                &full_damage,
-                height,
-                cols,
-            )?;
-
-            let rows = backend.get_rows();
-            self.prev_rows.resize(rows as usize, None);
-            let all_rows = backend.get_screen_rows_batch(0, rows);
-            for (row_idx, row_cells) in all_rows.iter().enumerate() {
-                self.prev_rows[row_idx] = Some(Self::render_cells_to_hash_static(row_cells));
-            }
-
-            self.adjust_cursor(env, cursor)?;
-            self.last_cursor = cursor;
+            self.full_resync_with_scrollback(env, backend, scrollback, height, cols, cursor)?;
             return Ok(());
         }
 
@@ -2183,6 +2166,7 @@ impl BatchRenderer {
             self.prev_rows.resize(rows as usize, None);
         }
 
+        let mut needs_resync = false;
         for row in start_row..end_row {
             let new_hash = self.render_row_to_hash(backend, row);
 
@@ -2225,22 +2209,31 @@ impl BatchRenderer {
             let linenr = self.row_to_linenr(row);
             self.goto_line(env, linenr)?;
             let line_start: i64 = env.call("point", [])?.into_rust()?;
+            let point_max: i64 = env.call("point-max", [])?.into_rust()?;
+            if line_start > point_max {
+                needs_resync = true;
+                break;
+            }
 
             // Phase 1: Remove overlays at original (pre-text-op) positions
             for op in &char_diff.overlay_ops {
                 if let OverlayOp::Remove { start, end } = op {
+                    let line_end: i64 = env.call("line-end-position", [])?.into_rust()?;
+                    let line_end = line_end.min(point_max);
                     let (cs, ce) = if old_has_mb {
                         let oc = old_content.as_deref().unwrap_or("");
                         (byte_to_char_pos(oc, *start), byte_to_char_pos(oc, *end))
                     } else {
                         (*start, *end)
                     };
-                    let span_start = line_start + cs as i64;
-                    let span_end = line_start + ce as i64;
-                    env.call(
-                        "remove-overlays",
-                        [span_start.into_lisp(env)?, span_end.into_lisp(env)?],
-                    )?;
+                    let span_start = (line_start + cs as i64).clamp(line_start, line_end);
+                    let span_end = (line_start + ce as i64).clamp(line_start, line_end);
+                    if span_start < span_end {
+                        env.call(
+                            "remove-overlays",
+                            [span_start.into_lisp(env)?, span_end.into_lisp(env)?],
+                        )?;
+                    }
                 }
             }
 
@@ -2249,6 +2242,8 @@ impl BatchRenderer {
             for op in &char_diff.text_ops {
                 match op {
                     TextOp::Delete { start, end } => {
+                        let line_end: i64 = env.call("line-end-position", [])?.into_rust()?;
+                        let line_end = line_end.min(point_max);
                         let (cs, ce) = if old_has_mb {
                             let oc = old_content.as_deref().unwrap_or("");
                             (byte_to_char_pos(oc, *start), byte_to_char_pos(oc, *end))
@@ -2257,22 +2252,30 @@ impl BatchRenderer {
                         };
                         let adj_start = (cs as isize + offset_adjustment).max(0) as i64;
                         let adj_end = (ce as isize + offset_adjustment).max(0) as i64;
-                        let del_start = line_start + adj_start;
-                        let del_end = line_start + adj_end;
-                        env.call(
-                            "delete-region",
-                            [del_start.into_lisp(env)?, del_end.into_lisp(env)?],
-                        )?;
+                        let del_start = (line_start + adj_start).clamp(line_start, line_end);
+                        let del_end = (line_start + adj_end).clamp(line_start, line_end);
+                        if cs < ce && del_start >= del_end {
+                            needs_resync = true;
+                            break;
+                        }
+                        if del_start < del_end {
+                            env.call(
+                                "delete-region",
+                                [del_start.into_lisp(env)?, del_end.into_lisp(env)?],
+                            )?;
+                        }
                         offset_adjustment -= (ce - cs) as isize;
                     }
                     TextOp::Insert { offset, text } => {
+                        let line_end: i64 = env.call("line-end-position", [])?.into_rust()?;
+                        let line_end = line_end.min(point_max);
                         let co = if old_has_mb {
                             byte_to_char_pos(old_content.as_deref().unwrap_or(""), *offset)
                         } else {
                             *offset
                         };
                         let adj_offset = (co as isize + offset_adjustment).max(0) as i64;
-                        let insert_pos = line_start + adj_offset;
+                        let insert_pos = (line_start + adj_offset).clamp(line_start, line_end);
                         env.call("goto-char", [insert_pos.into_lisp(env)?])?;
                         env.call("insert", [text.as_str().into_lisp(env)?])?;
                         offset_adjustment += text.chars().count() as isize;
@@ -2281,9 +2284,12 @@ impl BatchRenderer {
             }
 
             // Phase 3: Add overlays at new (post-text-op) positions
+            let point_max_after_ops: i64 = env.call("point-max", [])?.into_rust()?;
             for op in &char_diff.overlay_ops {
                 if let OverlayOp::Add { start, end, face } = op {
                     if !face.is_empty() {
+                        let line_end: i64 = env.call("line-end-position", [])?.into_rust()?;
+                        let line_end = line_end.min(point_max_after_ops);
                         let (cs, ce) = if new_has_mb {
                             (
                                 byte_to_char_pos(&new_hash.content, *start),
@@ -2292,10 +2298,14 @@ impl BatchRenderer {
                         } else {
                             (*start, *end)
                         };
-                        let span_start = line_start + cs as i64;
-                        let span_end = line_start + ce as i64;
+                        let span_start = (line_start + cs as i64).clamp(line_start, line_end);
+                        let span_end = (line_start + ce as i64).clamp(line_start, line_end);
                         let face_val = self.parse_face_string(env, face)?;
-                        if face_val.is_not_nil() {
+                        if cs < ce && span_start >= span_end {
+                            needs_resync = true;
+                            break;
+                        }
+                        if face_val.is_not_nil() && span_start < span_end {
                             let overlay = env.call(
                                 "make-overlay",
                                 [span_start.into_lisp(env)?, span_end.into_lisp(env)?],
@@ -2307,6 +2317,15 @@ impl BatchRenderer {
             }
 
             self.prev_rows[row as usize] = Some(new_hash);
+
+            if needs_resync {
+                break;
+            }
+        }
+
+        if needs_resync {
+            self.full_resync_with_scrollback(env, backend, scrollback, height, cols, cursor)?;
+            return Ok(());
         }
 
         self.adjust_cursor(env, cursor)?;
