@@ -1046,7 +1046,8 @@ impl OscInterceptor {
             self.state = ParserState::OscParam;
         } else if byte == b';' {
             self.state = ParserState::OscPayload;
-        } else if byte == 0x07 || byte == 0x9C {
+        } else if byte == 0x07 {
+            // Empty OSC terminated by BEL — pass through
             self.pass_through_osc_raw();
             self.state = ParserState::Ground;
         } else {
@@ -1085,10 +1086,11 @@ impl OscInterceptor {
             0x1B => {
                 self.state = ParserState::OscEscape;
             }
-            0x9C => {
-                self.handle_osc_complete();
-                self.state = ParserState::Ground;
-            }
+            // NOTE: 0x9C (C1 ST) is NOT handled here as a terminator.
+            // In UTF-8 mode, 0x9C appears as a continuation byte in multi-byte
+            // sequences (e.g. Korean '한' = 0xED 0x95 0x9C). Treating it as ST
+            // would prematurely terminate OSC sequences containing CJK text.
+            // Only BEL (0x07) and ESC \ (2-byte ST) are recognized as terminators.
             _ => {
                 self.osc_payload.push(byte);
             }
