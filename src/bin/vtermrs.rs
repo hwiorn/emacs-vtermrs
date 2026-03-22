@@ -40,6 +40,17 @@ use emacs_vtermrs::backend::libvtermrs::LibvtermrsBackend;
 #[cfg(feature = "backend-wezterm")]
 use emacs_vtermrs::backend::wezterm::WeztermBackend;
 
+#[cfg(not(any(
+    feature = "backend-wezterm",
+    feature = "backend-libvtermrs",
+    feature = "backend-ghostty",
+    feature = "backend-alacritty"
+)))]
+compile_error!(
+    "vtermrs binary requires at least one backend feature: \
+     backend-libvtermrs, backend-wezterm, backend-ghostty, or backend-alacritty"
+);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum BackendType {
@@ -177,6 +188,10 @@ enum ClientMessage {
         session_id: String,
         force: bool,
     },
+    AttachRaw {
+        session_id: String,
+        force: bool,
+    },
     Detach {
         session_id: String,
     },
@@ -194,6 +209,10 @@ enum ClientMessage {
         session_id: String,
     },
     Ping,
+    /// Sent by client after processing viewport dump to start receiving PTY stream
+    ReadyForStream {
+        session_id: String,
+    },
 }
 
 /// Serializable cell attributes for Frame protocol
@@ -777,7 +796,7 @@ type Sessions = Arc<parking_lot::RwLock<HashMap<String, Session>>>;
 struct Server {
     sessions: Sessions,
     socket_path: PathBuf,
-    next_id: AtomicU64,
+    next_id: Arc<AtomicU64>,
     default_backend: BackendType,
 }
 
@@ -786,7 +805,7 @@ impl Server {
         Self {
             sessions: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             socket_path,
-            next_id: AtomicU64::new(0),
+            next_id: Arc::new(AtomicU64::new(0)),
             default_backend,
         }
     }
@@ -1017,6 +1036,26 @@ impl Server {
                         }
                     };
 
+                    // AttachRaw needs special handling: send Attached response
+                    // and viewport dump BEFORE adding client to attached_clients,
+                    // to prevent the PTY reader from broadcasting raw output
+                    // (which contains alt-screen cursor positioning) to the client
+                    // while it's still in normal screen mode.
+                    if let ClientMessage::AttachRaw {
+                        ref session_id,
+                        force,
+                    } = msg
+                    {
+                        self.handle_attach_raw(
+                            session_id,
+                            force,
+                            &writer,
+                            &mut client_mode,
+                            &mut attached_session,
+                        )?;
+                        continue;
+                    }
+
                     let response =
                         self.handle_message(msg, &writer, &mut attached_session, &mut client_mode)?;
                     send_message(&writer, &response)?;
@@ -1064,7 +1103,7 @@ impl Server {
         writer: &Arc<Mutex<UnixStream>>,
         client_mode: &mut ClientMode,
         attached_session: &mut Option<String>,
-        binary_mode: bool,
+        requested_mode: ClientMode,
     ) -> Result<ServerMessage> {
         let actual_id = self
             .find_session_id(session_id)
@@ -1073,11 +1112,7 @@ impl Server {
         let mut sessions = self.sessions.write();
         if let Some(session) = sessions.get_mut(&actual_id) {
             session.last_attached = Some(chrono::Utc::now());
-            *client_mode = if binary_mode {
-                ClientMode::FrameBinary
-            } else {
-                ClientMode::Frame
-            };
+            *client_mode = requested_mode;
             session.attached_clients.push(AttachedClient {
                 writer: Arc::clone(writer),
                 mode: *client_mode,
@@ -1090,8 +1125,8 @@ impl Server {
             drop(sessions);
 
             eprintln!(
-                "[vtermrs] Attached to session: {} (binary: {})",
-                actual_id, binary_mode
+                "[vtermrs] Attached to session: {} (mode: {:?})",
+                actual_id, requested_mode
             );
             Ok(ServerMessage::Attached {
                 session_id: actual_id,
@@ -1104,6 +1139,158 @@ impl Server {
                 message: format!("Session {} does not exist", session_id),
             })
         }
+    }
+
+    /// Handle AttachRaw with deferred client registration.
+    /// Sends Attached response + viewport dump BEFORE adding the client
+    /// to attached_clients, preventing the PTY reader from sending raw
+    /// output to the client while it's still in normal screen mode.
+    fn handle_attach_raw(
+        &self,
+        session_id: &str,
+        _force: bool,
+        writer: &Arc<Mutex<UnixStream>>,
+        client_mode: &mut ClientMode,
+        attached_session: &mut Option<String>,
+    ) -> Result<()> {
+        let actual_id = self
+            .find_session_id(session_id)
+            .ok_or_else(|| anyhow::anyhow!("Session '{}' not found", session_id))?;
+
+        // Phase 1: Read session state and generate viewport dump (read lock only)
+        let (rows, cols, viewport_data) = {
+            let sessions = self.sessions.read();
+            if let Some(session) = sessions.get(&actual_id) {
+                let rows = session.rows;
+                let cols = session.cols;
+                let backend = session.backend.read();
+                let cursor = backend.get_cursor();
+                let is_alt = backend.is_alt_screen();
+
+                let mut buf = Vec::with_capacity((rows as usize) * 256);
+
+                if is_alt {
+                    // Toggle alt screen off then on to force a clean state.
+                    // If the client terminal was already in alt screen (from a
+                    // previous attach that didn't clean up), \x1b[?1049h alone
+                    // is a no-op in tmux (saved_grid != NULL → early return).
+                    // Leaving first ensures fresh entry with cleared buffer.
+                    buf.extend_from_slice(b"\x1b[?1049l\x1b[?1049h");
+                }
+                buf.extend_from_slice(b"\x1b[H\x1b[2J\x1b[0m");
+
+                let mut prev_fg = Color::Default;
+                let mut prev_bg = Color::Default;
+                let mut prev_attrs = CellAttrs::empty();
+
+                let all_rows = backend.get_screen_rows_batch(0, rows);
+                for (row_idx, row_cells) in all_rows.iter().enumerate() {
+                    let _ = write!(buf, "\x1b[{};1H", row_idx + 1);
+                    for cell in row_cells {
+                        if cell.width == 0 {
+                            continue;
+                        }
+                        if cell.fg != prev_fg || cell.bg != prev_bg || cell.attrs != prev_attrs {
+                            let _ = write!(buf, "\x1b[0");
+                            if cell.attrs.contains(CellAttrs::BOLD) {
+                                buf.extend_from_slice(b";1");
+                            }
+                            if cell.attrs.contains(CellAttrs::ITALIC) {
+                                buf.extend_from_slice(b";3");
+                            }
+                            if cell.attrs.contains(CellAttrs::UNDERLINE) {
+                                buf.extend_from_slice(b";4");
+                            }
+                            if cell.attrs.contains(CellAttrs::BLINK) {
+                                buf.extend_from_slice(b";5");
+                            }
+                            if cell.attrs.contains(CellAttrs::REVERSE) {
+                                buf.extend_from_slice(b";7");
+                            }
+                            if cell.attrs.contains(CellAttrs::STRIKE) {
+                                buf.extend_from_slice(b";9");
+                            }
+                            match &cell.fg {
+                                Color::Default => {}
+                                Color::Indexed(n) => {
+                                    let _ = write!(buf, ";38;5;{}", n);
+                                }
+                                Color::Rgb(r, g, b) => {
+                                    let _ = write!(buf, ";38;2;{};{};{}", r, g, b);
+                                }
+                            }
+                            match &cell.bg {
+                                Color::Default => {}
+                                Color::Indexed(n) => {
+                                    let _ = write!(buf, ";48;5;{}", n);
+                                }
+                                Color::Rgb(r, g, b) => {
+                                    let _ = write!(buf, ";48;2;{};{};{}", r, g, b);
+                                }
+                            }
+                            buf.push(b'm');
+                            prev_fg = cell.fg.clone();
+                            prev_bg = cell.bg.clone();
+                            prev_attrs = cell.attrs;
+                        }
+                        if cell.char_count > 0 {
+                            let mut char_buf = [0u8; 4];
+                            for i in 0..cell.char_count as usize {
+                                if cell.chars[i] != '\0' {
+                                    let s = cell.chars[i].encode_utf8(&mut char_buf);
+                                    buf.extend_from_slice(s.as_bytes());
+                                }
+                            }
+                        } else {
+                            buf.push(b' ');
+                        }
+                    }
+                }
+
+                let _ = write!(buf, "\x1b[0m\x1b[{};{}H", cursor.row + 1, cursor.col + 1);
+
+                (rows, cols, buf)
+            } else {
+                send_message(
+                    writer,
+                    &ServerMessage::Error {
+                        code: "SESSION_NOT_FOUND".to_string(),
+                        message: format!("Session {} does not exist", session_id),
+                    },
+                )?;
+                return Ok(());
+            }
+        };
+
+        // Phase 2: Send Attached response + viewport dump atomically
+        // (before client is in attached_clients, so PTY reader can't interleave)
+        send_message(
+            writer,
+            &ServerMessage::Attached {
+                session_id: actual_id.clone(),
+                rows,
+                cols,
+            },
+        )?;
+        send_message(
+            writer,
+            &ServerMessage::Output {
+                data: viewport_data,
+            },
+        )?;
+
+        // Phase 3: DON'T add client to attached_clients yet.
+        // The client must first process the viewport dump, then send
+        // ReadyForStream to start receiving live PTY output. This
+        // prevents the PTY reader from racing with the viewport dump.
+        *client_mode = ClientMode::Raw;
+        *attached_session = Some(actual_id.clone());
+        eprintln!(
+            "[vtermrs] Attached to session: {} (mode: Raw, awaiting ReadyForStream)",
+            actual_id
+        );
+
+        Ok(())
     }
 
     fn handle_message(
@@ -1165,10 +1352,16 @@ impl Server {
                 Ok(ServerMessage::Created { session_id })
             }
             ClientMessage::Attach { session_id, .. } => {
-                self.handle_attach(&session_id, writer, client_mode, attached_session, false)
+                self.handle_attach(&session_id, writer, client_mode, attached_session, ClientMode::Frame)
             }
             ClientMessage::AttachBinary { session_id, .. } => {
-                self.handle_attach(&session_id, writer, client_mode, attached_session, true)
+                self.handle_attach(&session_id, writer, client_mode, attached_session, ClientMode::FrameBinary)
+            }
+            ClientMessage::AttachRaw { .. } => {
+                // AttachRaw is intercepted in handle_client() before handle_message()
+                // to implement the two-phase attach protocol (deferred client registration).
+                // If this arm is reached, it means a code refactor broke the interception.
+                unreachable!("AttachRaw must be handled in handle_client loop, not handle_message")
             }
             ClientMessage::Detach { session_id } => {
                 let mut sessions = self.sessions.write();
@@ -1240,6 +1433,28 @@ impl Server {
                     })
                 }
             }
+            ClientMessage::ReadyForStream { session_id } => {
+                let actual_id = self.find_session_id(&session_id)
+                    .unwrap_or(session_id.clone());
+                let mut sessions = self.sessions.write();
+                if let Some(session) = sessions.get_mut(&actual_id) {
+                    session.last_attached = Some(chrono::Utc::now());
+                    session.attached_clients.push(AttachedClient {
+                        writer: Arc::clone(writer),
+                        mode: ClientMode::Raw,
+                    });
+                    eprintln!(
+                        "[vtermrs] Client now streaming session: {}",
+                        actual_id
+                    );
+                    Ok(ServerMessage::Ok)
+                } else {
+                    Ok(ServerMessage::Error {
+                        code: "SESSION_NOT_FOUND".to_string(),
+                        message: format!("Session {} does not exist", session_id),
+                    })
+                }
+            }
         }
     }
 
@@ -1261,12 +1476,13 @@ impl Server {
                     let sessions = Arc::clone(&self.sessions);
                     let socket_path = self.socket_path.clone();
                     let default_backend = self.default_backend;
+                    let next_id = Arc::clone(&self.next_id);
 
                     thread::spawn(move || {
                         let server = Server {
                             sessions,
                             socket_path,
-                            next_id: AtomicU64::new(0),
+                            next_id,
                             default_backend,
                         };
                         if let Err(e) = server.handle_client(stream) {
@@ -1590,7 +1806,11 @@ fn cmd_new(
         shell: shell.clone(),
         args: vec![],
         cwd: cwd.clone(),
-        env: std::env::vars().collect(),
+        env: std::env::vars_os()
+            .filter_map(|(k, v)| {
+                Some((k.into_string().ok()?, v.into_string().ok()?))
+            })
+            .collect(),
         rows,
         cols,
         backend: Some(backend),
@@ -1650,7 +1870,7 @@ fn cmd_attach(
 
     let mut client = Client::new(socket_path)?;
 
-    let response = client.send(&ClientMessage::Attach {
+    let response = client.send(&ClientMessage::AttachRaw {
         session_id: session_id.clone(),
         force,
     })?;
@@ -1667,19 +1887,46 @@ fn cmd_attach(
         _ => bail!("Unexpected response"),
     };
 
+    // Print attach info before viewport dump overwrites the screen
+    // After AttachRaw, the server sends Attached (consumed above) followed by
+    // Output{viewport_dump} in the BufReader buffer. Read it NOW before anything
+    // else can interleave — the viewport dump must be written to stdout atomically
+    // before the PTY reader starts broadcasting new output to this client.
+    // NOTE: eprint is deferred until AFTER viewport dump to avoid shell text
+    // appearing on the alt screen before the clear sequence.
+    {
+        let mut viewport_line = String::new();
+        client.reader.read_line(&mut viewport_line)?;
+        if let Ok(ServerMessage::Output { data }) = serde_json::from_str(&viewport_line) {
+            let mut stdout = std::io::stdout();
+            stdout.write_all(&data)?;
+            stdout.flush()?;
+        }
+    }
+
+    // Tell server we're ready to receive live PTY output.
+    // This adds us to attached_clients — AFTER viewport dump is on screen.
+    {
+        let json = serde_json::to_string(&ClientMessage::ReadyForStream {
+            session_id: session_id.clone(),
+        })?;
+        client.stream.write_all(json.as_bytes())?;
+        client.stream.write_all(b"\n")?;
+        client.stream.flush()?;
+    }
+
+    // Send resize fire-and-forget (don't use client.send which reads a response)
     let (term_cols, term_rows) = get_terminal_size();
     if term_rows != rows || term_cols != cols {
-        let _ = client.send(&ClientMessage::Resize {
+        let json = serde_json::to_string(&ClientMessage::Resize {
             session_id: session_id.clone(),
             rows: term_rows,
             cols: term_cols,
-        });
+        })?;
+        client.stream.write_all(json.as_bytes())?;
+        client.stream.write_all(b"\n")?;
+        client.stream.flush()?;
     }
-
-    let _ = client.send(&ClientMessage::Input {
-        session_id: session_id.clone(),
-        data: vec![b'\n'],
-    });
 
     interactive_session(client, &session_id)?;
 
@@ -1689,10 +1936,9 @@ fn cmd_attach(
 fn interactive_session(client: Client, session_id: &str) -> Result<()> {
     use std::os::fd::BorrowedFd;
 
-    eprint!(
-        "[vtermrs] Attached to session {}. Press Ctrl+B d to detach.\r\n",
-        session_id
-    );
+    // Print attach message BEFORE raw mode — the viewport dump (already written
+    // to stdout in cmd_attach) will have overwritten this if in alt screen.
+    // In normal screen mode, htop's next refresh will overwrite it.
 
     let stdin_fd = 0i32;
     let stdin_borrowed = unsafe { BorrowedFd::borrow_raw(stdin_fd) };
@@ -1732,7 +1978,46 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
     use std::os::unix::io::AsRawFd;
 
     let session_id_owned = session_id.to_string();
+    let reader = client.reader;
     let mut stream = client.stream;
+
+    // Drain any data buffered in BufReader before switching to raw fd reads.
+    // This is critical: during attach handshake, the server may send Output
+    // messages (e.g., htop redraw from SIGWINCH bounce) that get buffered in
+    // BufReader. If we don't drain them, they're lost when we switch to raw reads.
+    let buffered = reader.buffer().to_vec();
+    drop(reader);
+
+    let mut line_buf = Vec::with_capacity(4096);
+    // Process buffered data: extract complete lines and handle Output messages
+    if !buffered.is_empty() {
+        for &byte in &buffered {
+            if byte == b'\n' {
+                if let Ok(line) = std::str::from_utf8(&line_buf) {
+                    if let Ok(msg) = serde_json::from_str::<ServerMessage>(line) {
+                        match msg {
+                            ServerMessage::Output { data } => {
+                                let mut stdout = std::io::stdout();
+                                let _ = stdout.write_all(&data);
+                                let _ = stdout.flush();
+                            }
+                            ServerMessage::SessionExit { .. } => {
+                                let mut stdout = std::io::stdout();
+                                let _ = stdout.write_all(b"\r\n[vtermrs] Session exited.\r\n");
+                                let _ = stdout.flush();
+                                return Ok(());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                line_buf.clear();
+            } else {
+                line_buf.push(byte);
+            }
+        }
+        // line_buf may contain a partial line — keep it for the poll loop
+    }
 
     stream.set_nonblocking(true)?;
 
@@ -1740,7 +2025,6 @@ fn run_interactive_loop(client: Client, session_id: &str) -> Result<()> {
     let stdin_fd = 0i32;
 
     let mut read_buf = [0u8; 8192];
-    let mut line_buf = Vec::with_capacity(4096);
     let mut input_buf = [0u8; 1024];
     let mut escape_state = 0u8;
 
@@ -1937,7 +2221,7 @@ fn main() -> Result<()> {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
 
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(std::env::args_os());
     let socket_path = get_socket_path();
     let backend = cli.backend;
 

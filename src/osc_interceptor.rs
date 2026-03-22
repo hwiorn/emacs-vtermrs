@@ -831,7 +831,17 @@ impl OscInterceptor {
     fn handle_csi_complete(&mut self, final_byte: u8) {
         let intercepted = self.try_intercept_csi(final_byte);
         if !intercepted {
-            self.pass_through_csi(final_byte);
+            // CSI sequences with true intermediate bytes (0x20-0x2F, e.g. DECSCUSR
+            // \x1b[2 q) are terminal-management commands that virtual terminal
+            // backends typically don't handle. Silently consume them to prevent
+            // the final byte from leaking to the screen buffer as a character.
+            let has_true_intermediate = self
+                .csi_intermediate
+                .iter()
+                .any(|&b| (0x20..=0x2F).contains(&b));
+            if !has_true_intermediate {
+                self.pass_through_csi(final_byte);
+            }
         }
     }
 
@@ -874,6 +884,22 @@ impl OscInterceptor {
             // CSI n + T - Unscroll (restore lines from scrollback)
             (b'T', false, false, false) if self.csi_intermediate.first() == Some(&b'+') => {
                 self.handle_unscroll();
+                true
+            }
+            // DECSCUSR: CSI Ps SP q — Set cursor style
+            (b'q', false, false, false)
+                if self.csi_intermediate.iter().any(|&b| b == 0x20) =>
+            {
+                let shape = match self.csi_params.first().copied().unwrap_or(0) {
+                    0 | 1 => CursorShape::Block,   // blinking/default block
+                    2 => CursorShape::Block,        // steady block
+                    3 | 4 => CursorShape::Underline, // blinking/steady underline
+                    5 | 6 => CursorShape::Bar,      // blinking/steady bar
+                    _ => CursorShape::Default,
+                };
+                if let Some(ref sender) = self.event_sender {
+                    sender.send(TermEvent::CursorShapeChanged(shape));
+                }
                 true
             }
             _ => false,
@@ -991,13 +1017,24 @@ impl OscInterceptor {
     fn pass_through_csi(&mut self, final_byte: u8) {
         self.passthrough.push(0x1B);
         self.passthrough.push(b'[');
-        self.passthrough.extend_from_slice(&self.csi_intermediate);
+        // Prefix/private markers (?, >, <, =) go before params;
+        // true intermediate bytes (0x20-0x2F) go after params.
+        for &b in &self.csi_intermediate {
+            if !(0x20..=0x2F).contains(&b) {
+                self.passthrough.push(b);
+            }
+        }
         for (i, &param) in self.csi_params.iter().enumerate() {
             if i > 0 {
                 self.passthrough.push(b';');
             }
             for c in param.to_string().bytes() {
                 self.passthrough.push(c);
+            }
+        }
+        for &b in &self.csi_intermediate {
+            if (0x20..=0x2F).contains(&b) {
+                self.passthrough.push(b);
             }
         }
         self.passthrough.push(final_byte);
@@ -1125,46 +1162,34 @@ impl OscInterceptor {
     }
 
     fn handle_osc_0(&mut self) -> bool {
-        let payload = match std::str::from_utf8(&self.osc_payload) {
-            Ok(s) => s.to_string(),
-            Err(_) => return false,
-        };
+        // Always consume title sequences to prevent backends (e.g. ghostty)
+        // from rejecting non-ASCII UTF-8 (Korean, CJK) with warnings.
+        // Use lossy conversion so partially invalid payloads are still handled.
+        let payload = String::from_utf8_lossy(&self.osc_payload).into_owned();
 
         if let Some(ref sender) = self.event_sender {
             sender.send(TermEvent::IconNameChanged(payload.clone()));
             sender.send(TermEvent::WindowTitleChanged(payload));
-            true
-        } else {
-            false
         }
+        true
     }
 
     fn handle_osc_1(&mut self) -> bool {
-        let payload = match std::str::from_utf8(&self.osc_payload) {
-            Ok(s) => s.to_string(),
-            Err(_) => return false,
-        };
+        let payload = String::from_utf8_lossy(&self.osc_payload).into_owned();
 
         if let Some(ref sender) = self.event_sender {
             sender.send(TermEvent::IconNameChanged(payload));
-            true
-        } else {
-            false
         }
+        true
     }
 
     fn handle_osc_2(&mut self) -> bool {
-        let payload = match std::str::from_utf8(&self.osc_payload) {
-            Ok(s) => s.to_string(),
-            Err(_) => return false,
-        };
+        let payload = String::from_utf8_lossy(&self.osc_payload).into_owned();
 
         if let Some(ref sender) = self.event_sender {
             sender.send(TermEvent::WindowTitleChanged(payload));
-            true
-        } else {
-            false
         }
+        true
     }
 
     fn handle_osc_4(&mut self) -> bool {
@@ -2960,9 +2985,21 @@ mod tests {
     #[test]
     fn test_passthrough_unhandled_osc() {
         let mut interceptor = OscInterceptor::new();
-        let input = b"\x1b]0;My Title\x07";
+        // Use a truly unhandled OSC code (999) — OSC 0/1/2 are always
+        // consumed to prevent backends from receiving title sequences.
+        let input = b"\x1b]999;some data\x07";
         let output = interceptor.process(input);
         assert_eq!(output, input.to_vec());
+    }
+
+    #[test]
+    fn test_osc_title_always_consumed() {
+        // OSC 0/1/2 must be consumed even without event_sender,
+        // to prevent ghostty from rejecting non-ASCII titles.
+        let mut interceptor = OscInterceptor::new();
+        let input = b"\x1b]0;My Title\x07";
+        let output = interceptor.process(input);
+        assert!(output.is_empty(), "OSC 0 should be consumed, not passed through");
     }
 
     #[test]
@@ -4870,5 +4907,72 @@ mod tests {
         let input = b"\x1bPq\x1b\\";
         let output = interceptor.process(input);
         assert!(!output.is_empty());
+    }
+
+    #[test]
+    fn test_decscusr_intercepted_not_passed_through() {
+        // DECSCUSR: \x1b[2 q (steady block cursor)
+        // Must be consumed, not passed to backend where 'q' leaks to screen
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let input = b"\x1b[2 q";
+        let output = interceptor.process(input);
+        assert!(output.is_empty(), "DECSCUSR should not pass through, got: {:?}", output);
+
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::CursorShapeChanged(shape) => {
+                assert!(matches!(shape, CursorShape::Block));
+            }
+            _ => panic!("Expected CursorShapeChanged, got {:?}", event),
+        }
+    }
+
+    #[test]
+    fn test_decscusr_bar_cursor() {
+        // \x1b[5 q = blinking bar
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let output = interceptor.process(b"\x1b[5 q");
+        assert!(output.is_empty());
+
+        match rx.try_recv().unwrap() {
+            TermEvent::CursorShapeChanged(shape) => {
+                assert!(matches!(shape, CursorShape::Bar));
+            }
+            _ => panic!("Expected Bar cursor shape"),
+        }
+    }
+
+    #[test]
+    fn test_decscusr_underline_cursor() {
+        // \x1b[3 q = blinking underline
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let output = interceptor.process(b"\x1b[3 q");
+        assert!(output.is_empty());
+
+        match rx.try_recv().unwrap() {
+            TermEvent::CursorShapeChanged(shape) => {
+                assert!(matches!(shape, CursorShape::Underline));
+            }
+            _ => panic!("Expected Underline cursor shape"),
+        }
+    }
+
+    #[test]
+    fn test_csi_with_intermediate_bytes_not_passed_through() {
+        // Any unrecognized CSI with true intermediate bytes (0x20-0x2F)
+        // should be silently consumed to prevent final byte leaking
+        let mut interceptor = OscInterceptor::new();
+        // \x1b[1 z — hypothetical CSI with space intermediate
+        let output = interceptor.process(b"\x1b[1 z");
+        assert!(output.is_empty(), "CSI with intermediate should not pass through");
+    }
+
+    #[test]
+    fn test_text_around_decscusr_preserved() {
+        // Text before and after DECSCUSR should pass through normally
+        let (mut interceptor, _rx) = make_interceptor_with_sender();
+        let input = b"hello\x1b[2 qworld";
+        let output = interceptor.process(input);
+        assert_eq!(output, b"helloworld");
     }
 }

@@ -80,6 +80,8 @@ pub struct AlacrittyBackend {
     event_tx: Option<EventSender>,
     #[cfg(feature = "backend-alacritty")]
     prev_scrollback_len: usize,
+    #[cfg(feature = "backend-alacritty")]
+    prev_alt_screen: bool,
 }
 
 #[cfg(feature = "backend-alacritty")]
@@ -236,6 +238,7 @@ impl VtBackend for AlacrittyBackend {
             is_invalidated: true,
             event_tx: None,
             prev_scrollback_len: 0,
+            prev_alt_screen: false,
         })
     }
 
@@ -277,6 +280,15 @@ impl VtBackend for AlacrittyBackend {
                 }
                 self.prev_scrollback_len = history_size;
             }
+        }
+
+        // Detect alt-screen transitions (same pattern as ghostty backend)
+        let current_alt_screen = self.is_alt_screen();
+        if current_alt_screen != self.prev_alt_screen {
+            if let Some(ref tx) = self.event_tx {
+                let _ = tx.send(TermEvent::AltScreenChanged(current_alt_screen));
+            }
+            self.prev_alt_screen = current_alt_screen;
         }
 
         self.is_invalidated = true;

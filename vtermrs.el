@@ -1354,8 +1354,11 @@ These keys will not be sent to the terminal."
 
 (defun vtermrs--process-running-p ()
   "Check if the shell process is actively running a command.
-Returns nil if just idle at prompt."
-  (when (and vtermrs--process (process-live-p vtermrs--process))
+Returns nil if just idle at prompt.
+Works in both direct mode (vtermrs--process) and server mode
+\(vtermrs--server-process)."
+  (when (or (and vtermrs--process (process-live-p vtermrs--process))
+            (and vtermrs--server-process (process-live-p vtermrs--server-process)))
     ;; Use shell integration markers if available
     (or vtermrs--command-start-marker
         ;; Fallback: assume running if recent activity
@@ -1748,7 +1751,8 @@ Returns t if the Unix socket exists."
   "List available sessions from vtermrs server."
   (condition-case err
       (let* ((response (vtermrs--session-server-send-message '((type . "List"))))
-             (sessions (cdr (assoc 'sessions response))))
+             (sessions (let ((s (cdr (assoc 'sessions response))))
+                         (if (vectorp s) (append s nil) s))))
         (mapcar (lambda (session)
                   (list :id (cdr (assoc 'id session))
                         :shell (cdr (assoc 'shell session))
@@ -2152,20 +2156,34 @@ a local Rust term handle. The buffer receives pre-rendered Frame data."
                                                   (force . :json-false)))
                                    "\n")))))
 
+(defvar-local vtermrs--server-filter-buffer ""
+  "Buffer for partial messages from server socket.")
+
 (defun vtermrs--server-filter (proc output)
   "Process filter for server connection.
-PROC is the network process, OUTPUT is the received data."
+PROC is the network process, OUTPUT is the received data.
+Handles partial messages by buffering incomplete lines across calls."
   (when-let ((buf (process-buffer proc)))
     (when (buffer-live-p buf)
       (with-current-buffer buf
-        (let ((lines (split-string output "\n" t)))
-          (dolist (line lines)
-            (condition-case err
-                (let ((msg (json-read-from-string line)))
-                  (vtermrs--server-handle-message msg))
-              (error
-               (message "vtermrs: Failed to parse server message: %s" 
-                        (error-message-string err))))))))))
+        (setq vtermrs--server-filter-buffer
+              (concat vtermrs--server-filter-buffer output))
+        (let ((remaining vtermrs--server-filter-buffer))
+          (while (let ((newline-pos (cl-position ?\n remaining)))
+                   (when newline-pos
+                     (let ((line (substring remaining 0 newline-pos)))
+                       (setq remaining (substring remaining (1+ newline-pos)))
+                       (when (> (length line) 0)
+                         (condition-case err
+                             (let ((msg (json-read-from-string line)))
+                               (vtermrs--server-handle-message msg))
+                           (error
+                            (message "vtermrs: Failed to parse server message: %s"
+                                     (error-message-string err)))))
+                       t)))
+            ;; loop body is empty, condition does the work
+            )
+          (setq vtermrs--server-filter-buffer remaining))))))
 
 (defun vtermrs--server-handle-message (msg)
   "Handle a message MSG from the vtermrs server."
@@ -2269,10 +2287,12 @@ Handles both old format (fg/bg/attrs) and new compact format (f/b/a)."
 
 (defun vtermrs--server-render-row (row-cells)
   "Render ROW-CELLS to a propertized string.
-Handles both old format (char) and new compact format (c)."
+Handles both old format (char) and new compact format (c).
+ROW-CELLS can be a vector (from JSON) or a list."
   (let ((result "")
         (current-text "")
-        (current-face nil))
+        (current-face nil)
+        (row-cells (if (vectorp row-cells) (append row-cells nil) row-cells)))
     (dolist (cell row-cells)
       (let ((char (or (cdr (assoc 'c cell)) (cdr (assoc 'char cell))))
             (face (vtermrs--server-cell-to-face cell)))
@@ -2357,8 +2377,9 @@ Supports diff-based updates: only changed rows are sent."
           (forward-line cursor-row)
           (move-to-column cursor-col)))))
   (when events
-    (dolist (event events)
-      (let ((event-type (cdr (assoc 'event_type event))))
+    (let ((events-list (if (vectorp events) (append events nil) events)))
+      (dolist (event events-list)
+        (let ((event-type (cdr (assoc 'event_type event))))
         (pcase event-type
           ("Bell" (ding))
           ("TitleChanged"
@@ -2372,7 +2393,7 @@ Supports diff-based updates: only changed rows are sent."
           ("ClipboardSet"
            (let ((data (cdr (assoc 'data event))))
              (when data
-               (kill-new data)))))))))
+               (kill-new data))))))))))
 
 (defun vtermrs--server-sentinel (proc event)
   "Sentinel for server connection.
@@ -2488,12 +2509,18 @@ DATA can be a string or a list of bytes."
   (vtermrs--cleanup-temp-images)
   
   (cond
-   ;; Session management mode: detach instead of kill
+   ;; Session management mode
    ((and vtermrs-enable-session-management vtermrs--session-id)
-    (vtermrs--detach-session vtermrs--session-id)
+    (if (vtermrs--process-running-p)
+        ;; Running command: detach to keep session alive
+        (vtermrs--detach-session vtermrs--session-id)
+      ;; Idle prompt: kill the session (clean up)
+      (vtermrs--session-server-kill-session vtermrs--session-id))
     (when (and vtermrs--pipe-process (process-live-p vtermrs--pipe-process))
-      (delete-process vtermrs--pipe-process)))
-   
+      (delete-process vtermrs--pipe-process))
+    (when (and vtermrs--server-process (process-live-p vtermrs--server-process))
+      (delete-process vtermrs--server-process)))
+
    ;; Direct mode: kill processes
    (t
     (when (and vtermrs--pipe-process (process-live-p vtermrs--pipe-process))
@@ -2758,7 +2785,23 @@ The function receives the URL as its argument.")
           ('move-screen-to-scrollback
            (vtermrs--handle-move-screen-to-scrollback))
           ('unscroll
-           (vtermrs--handle-unscroll (nth 1 event))))))))
+           (vtermrs--handle-unscroll (nth 1 event)))
+          ('cursor-visibility-changed
+           (vtermrs--handle-cursor-visibility-changed (nth 1 event)))
+          ('reverse-video-changed
+           (vtermrs--handle-reverse-video-changed (nth 1 event)))
+          ('emacs-shell-command
+           (vtermrs--handle-emacs-shell-command (nth 1 event) (nth 2 event)))
+          ('color-stack-push
+           (vtermrs--handle-color-stack-push (nth 1 event)))
+          ('color-stack-pop
+           (vtermrs--handle-color-stack-pop (nth 1 event)))
+          ('termprop
+           (vtermrs--handle-termprop (nth 1 event) (nth 2 event)))
+          ('font-size-changed
+           (vtermrs--handle-font-size-changed (nth 1 event)))
+          ('window-size-query
+           (vtermrs--handle-window-size-query)))))))
 
 (defun vtermrs--handle-move-screen-to-scrollback ()
   "Handle CSI 22 J - move current screen content to scrollback.
@@ -2777,6 +2820,86 @@ This clears the screen and moves its content to scrollback history."
 This is the reverse of move-screen-to-scrollback."
   (when (and vtermrs--term (> lines 0))
     (vtermrs--invalidate)))
+
+(defun vtermrs--handle-cursor-visibility-changed (visible)
+  "Handle cursor visibility change to VISIBLE (t or nil)."
+  (if visible
+      (internal-show-cursor (selected-window) t)
+    (internal-show-cursor (selected-window) nil)))
+
+(defun vtermrs--handle-reverse-video-changed (active)
+  "Handle reverse video mode change to ACTIVE (t or nil)."
+  (if active
+      (buffer-face-set '(:inverse-video t))
+    (buffer-face-set nil)))
+
+(defvar vtermrs-enable-shell-eval nil
+  "When non-nil, allow terminal programs to execute Emacs commands.
+This enables `find-file', `eval', and other commands sent via OSC 7770.
+WARNING: enabling this allows any program in the terminal to execute
+arbitrary Elisp code.  Only enable if you trust the terminal contents.")
+
+(defun vtermrs--handle-emacs-shell-command (command args)
+  "Handle emacs shell COMMAND with ARGS.
+This allows shell scripts to invoke Emacs functions via OSC 7770.
+Requires `vtermrs-enable-shell-eval' to be non-nil for security."
+  (if (not vtermrs-enable-shell-eval)
+      (message "vtermrs: shell command '%s' blocked (set vtermrs-enable-shell-eval to enable)" command)
+    (pcase command
+      ("find-file" (when (car args) (find-file (car args))))
+      ("message" (message "%s" (or (car args) "")))
+      ("eval" (when (car args) (eval (read (car args)))))
+      (_ (message "vtermrs: unknown shell command: %s" command)))))
+
+(defvar-local vtermrs--color-stack-cookies nil
+  "Stack of face-remap cookies from color-stack-push.
+Each entry is a list of cookies for one push level.")
+
+(defun vtermrs--handle-color-stack-push (colors)
+  "Handle color stack push with COLORS alist."
+  (let (cookies)
+    (dolist (entry colors)
+      (when (consp entry)
+        (let ((target (car entry))
+              (color (cdr entry)))
+          (when (and color (not (string-empty-p color)))
+            (pcase target
+              ('foreground
+               (push (face-remap-add-relative 'default :foreground color) cookies))
+              ('background
+               (push (face-remap-add-relative 'default :background color) cookies))
+              ('cursor (setq vtermrs--cursor-color color)))))))
+    (push cookies vtermrs--color-stack-cookies)))
+
+(defun vtermrs--handle-color-stack-pop (count)
+  "Handle color stack pop by COUNT levels."
+  (dotimes (_ (or count 1))
+    (when vtermrs--color-stack-cookies
+      (let ((cookies (pop vtermrs--color-stack-cookies)))
+        (dolist (cookie cookies)
+          (face-remap-remove-relative cookie))))))
+
+(defun vtermrs--handle-termprop (name value)
+  "Handle terminal property NAME set to VALUE."
+  (run-hook-with-args 'vtermrs-termprop-functions name value))
+
+(defvar vtermrs-termprop-functions nil
+  "Hook called when a terminal property changes.
+Each function receives NAME and VALUE as arguments.")
+
+(defun vtermrs--handle-font-size-changed (size)
+  "Handle font SIZE change request from terminal."
+  (ignore size))
+
+(defun vtermrs--handle-window-size-query ()
+  "Handle window size query from terminal.
+Reports current window dimensions back to the terminal."
+  (when (and vtermrs--term vtermrs--process)
+    (let* ((win (get-buffer-window (current-buffer)))
+           (width (if win (window-body-width win) 80))
+           (height (if win (window-body-height win) 24)))
+      (process-send-string vtermrs--process
+                           (format "\e[8;%d;%dt" height width)))))
 
 (defun vtermrs--handle-clipboard-set (selection data)
   "Handle clipboard set event for SELECTION with DATA."

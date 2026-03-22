@@ -594,15 +594,6 @@ macro_rules! with_term_read {
     }};
 }
 
-#[defun(name = "vtermrs--get-color")]
-fn get_color<'a>(env: &'a Env, idx: i64, _args: Value<'a>) -> Result<Value<'a>> {
-    const COLORS: [&str; 16] = [
-        "#000000", "#E00000", "#00E000", "#E0E000", "#0000E0", "#E000E0", "#00E0E0", "#E0E0E0",
-        "#808080", "#FF0000", "#00FF00", "#FFFF00", "#0000FF", "#FF00FF", "#00FFFF", "#FFFFFF",
-    ];
-    let i = ((idx % 16) + 16) % 16;
-    COLORS[i as usize].into_lisp(env)
-}
 
 #[defun(name = "vtermrs--goto-line")]
 fn goto_line(env: &Env, line: i64) -> Result<Value<'_>> {
@@ -1281,6 +1272,101 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
         return env.intern("nil");
     }
 
+    // Fix #20: Handle rendering-critical events (ScrollbackPush, AltScreenChanged)
+    // that would otherwise be drained and lost before the renderer sees them.
+    {
+        let mut scrollback_count: i64 = 0;
+        let mut alt_screen_change: Option<bool> = None;
+        let mut scrollback_cleared = false;
+
+        for event in &events {
+            match event {
+                TermEvent::ScrollbackPush(line) => {
+                    // Push to term's scrollback ring
+                    macro_rules! push_sb {
+                        ($handle:expr) => {{
+                            $handle.read().push_scrollback(line.clone())
+                        }};
+                    }
+                    match handle_enum {
+                        TermHandleEnum::Libvterm(h) => push_sb!(h),
+                        #[cfg(feature = "backend-ghostty")]
+                        TermHandleEnum::Ghostty(h) => push_sb!(h),
+                        #[cfg(feature = "backend-wezterm")]
+                        TermHandleEnum::Wezterm(h) => push_sb!(h),
+                        #[cfg(feature = "backend-libvtermrs")]
+                        TermHandleEnum::Libvtermrs(h) => push_sb!(h),
+                        #[cfg(feature = "backend-alacritty")]
+                        TermHandleEnum::Alacritty(h) => push_sb!(h),
+                    }
+                    scrollback_count += 1;
+                }
+                TermEvent::ScrollbackPushBatch(lines) => {
+                    let batch_len = lines.len() as i64;
+                    macro_rules! push_sb_batch {
+                        ($handle:expr) => {{
+                            let term = $handle.read();
+                            for l in lines {
+                                term.push_scrollback(l.clone());
+                            }
+                        }};
+                    }
+                    match handle_enum {
+                        TermHandleEnum::Libvterm(h) => push_sb_batch!(h),
+                        #[cfg(feature = "backend-ghostty")]
+                        TermHandleEnum::Ghostty(h) => push_sb_batch!(h),
+                        #[cfg(feature = "backend-wezterm")]
+                        TermHandleEnum::Wezterm(h) => push_sb_batch!(h),
+                        #[cfg(feature = "backend-libvtermrs")]
+                        TermHandleEnum::Libvtermrs(h) => push_sb_batch!(h),
+                        #[cfg(feature = "backend-alacritty")]
+                        TermHandleEnum::Alacritty(h) => push_sb_batch!(h),
+                    }
+                    scrollback_count += batch_len;
+                }
+                TermEvent::ScrollbackClear => {
+                    scrollback_cleared = true;
+                }
+                TermEvent::AltScreenChanged(active) => {
+                    alt_screen_change = Some(*active);
+                }
+                _ => {}
+            }
+        }
+
+        // Update renderer state for scrollback/alt-screen changes
+        if scrollback_count > 0 || alt_screen_change.is_some() || scrollback_cleared {
+            macro_rules! update_renderer {
+                ($handle:expr) => {{
+                    let term = $handle.read();
+                    let mut renderer = term.renderer.lock();
+                    if scrollback_cleared {
+                        renderer.clear_scrollback();
+                        term.clear_scrollback();
+                    }
+                    if scrollback_count > 0 && !renderer.is_alt_screen() {
+                        renderer.add_scrollback_pending(scrollback_count);
+                    }
+                    if let Some(active) = alt_screen_change {
+                        let height = term.backend.read().get_rows() as i64;
+                        renderer.set_alt_screen(active, height);
+                    }
+                }};
+            }
+            match handle_enum {
+                TermHandleEnum::Libvterm(h) => update_renderer!(h),
+                #[cfg(feature = "backend-ghostty")]
+                TermHandleEnum::Ghostty(h) => update_renderer!(h),
+                #[cfg(feature = "backend-wezterm")]
+                TermHandleEnum::Wezterm(h) => update_renderer!(h),
+                #[cfg(feature = "backend-libvtermrs")]
+                TermHandleEnum::Libvtermrs(h) => update_renderer!(h),
+                #[cfg(feature = "backend-alacritty")]
+                TermHandleEnum::Alacritty(h) => update_renderer!(h),
+            }
+        }
+    }
+
     let mut has_damage = false;
     let mut result_events: Vec<Value<'a>> = Vec::new();
 
@@ -1820,6 +1906,32 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                     [env.intern("unscroll")?, (*lines as i64).into_lisp(env)?],
                 )?);
             }
+            TermEvent::CursorVisibilityChanged(visible) => {
+                result_events.push(env.call(
+                    "list",
+                    [
+                        env.intern("cursor-visibility-changed")?,
+                        if *visible {
+                            env.intern("t")?
+                        } else {
+                            env.intern("nil")?
+                        },
+                    ],
+                )?);
+            }
+            TermEvent::ReverseVideoChanged(active) => {
+                result_events.push(env.call(
+                    "list",
+                    [
+                        env.intern("reverse-video-changed")?,
+                        if *active {
+                            env.intern("t")?
+                        } else {
+                            env.intern("nil")?
+                        },
+                    ],
+                )?);
+            }
             _ => {}
         }
     }
@@ -2147,9 +2259,7 @@ fn do_redraw_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
         let mut renderer = term.renderer.lock();
 
         if let Some(active) = alt_screen_change {
-            if renderer.set_alt_screen(active, height) {
-                renderer.clear_row_cache();
-            }
+            renderer.set_alt_screen(active, height);
         }
 
         if scrollback_count > 0 && !renderer.is_alt_screen() {
@@ -2157,8 +2267,10 @@ fn do_redraw_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
         }
 
         let scrollback = term.scrollback.read();
-        if renderer.is_alt_screen() && damage.is_full_redraw {
+        if renderer.is_alt_screen() {
+            // Alt-screen apps (vim, htop) use the overlay path for all damage.
             renderer.render_and_flush_with_scrollback(env, &*backend, &scrollback, &damage)?;
+            renderer.rebuild_prev_rows(&*backend);
         } else {
             renderer.render_diff_and_flush_with_scrollback(env, &*backend, &scrollback, &damage)?;
         }
@@ -2238,9 +2350,7 @@ fn do_redraw_char_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
         let mut renderer = term.renderer.lock();
 
         if let Some(active) = alt_screen_change {
-            if renderer.set_alt_screen(active, height) {
-                renderer.clear_row_cache();
-            }
+            renderer.set_alt_screen(active, height);
         }
 
         if scrollback_count > 0 && !renderer.is_alt_screen() {
@@ -2248,8 +2358,13 @@ fn do_redraw_char_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
         }
 
         let scrollback = term.scrollback.read();
-        if renderer.is_alt_screen() && damage.is_full_redraw {
+        if renderer.is_alt_screen() {
+            // Alt-screen apps (vim, htop) use the overlay path for all damage.
+            // The char-diff path has subtle issues with prev_rows synchronization
+            // and trimming mismatches that cause rendering artifacts (e.g. stale
+            // characters leaking through on partial damage updates).
             renderer.render_and_flush_with_scrollback(env, &*backend, &scrollback, &damage)?;
+            renderer.rebuild_prev_rows(&*backend);
         } else {
             renderer.render_char_diff_and_flush_with_scrollback(
                 env,

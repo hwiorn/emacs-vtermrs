@@ -24,7 +24,8 @@ typedef struct ghostty_vt_cell_style_s {
   uint8_t bg_g;
   uint8_t bg_b;
   uint8_t flags;
-  uint8_t underline_style;
+  /* bits 0-1: fg/bg default, bits 2-3: fg/bg palette, bits 4-6: underline style */
+  uint8_t color_flags;
 } ghostty_vt_cell_style_t;
 
 typedef struct ghostty_vt_cell_data_s {
@@ -38,7 +39,8 @@ typedef struct ghostty_vt_cell_data_s {
   uint8_t bg_g;
   uint8_t bg_b;
   uint8_t flags;
-  uint8_t underline_style;
+  /* bits 0-1: fg/bg default, bits 2-3: fg/bg palette, bits 4-6: underline style */
+  uint8_t color_flags;
 } ghostty_vt_cell_data_t;
 
 ghostty_vt_terminal_t ghostty_vt_terminal_new(uint16_t cols, uint16_t rows);

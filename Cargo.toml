@@ -67,7 +67,7 @@ libvterm-rs = { path = "../libvterm-rs", optional = true }
 wezterm-term = { package = "tattoy-wezterm-term", version = "0.1.0-fork.5", optional = true }
 
 [features]
-default = ["backend-libvtermrs", "backend-ghostty", "backend-wezterm"]
+default = ["backend-libvtermrs", "backend-ghostty", "backend-wezterm", "backend-alacritty"]
 backend-libvterm = []
 backend-libvtermrs = ["dep:libvterm-rs"]
 backend-ghostty = ["dep:ghostty_vt"]

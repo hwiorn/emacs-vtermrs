@@ -10,8 +10,8 @@ use libvterm_rs::{
     vterm_input_write, vterm_obtain_screen, vterm_obtain_state, vterm_screen_enable_altscreen,
     vterm_screen_flush_damage, vterm_screen_get_cell, vterm_screen_is_eol, vterm_screen_reset,
     vterm_screen_set_callbacks, vterm_screen_set_damage_merge, vterm_set_size, vterm_set_utf8,
-    vterm_state_set_default_colors, VTerm, VTermColor, VTermDamageSize, VTermPos, VTermRect,
-    VTermScreen, VTermScreenCallbacks, VTermScreenCell, VTermState,
+    vterm_state_set_default_colors, VTerm, VTermColor, VTermDamageSize, VTermPos, VTermProp,
+    VTermRect, VTermScreen, VTermScreenCallbacks, VTermScreenCell, VTermState, VTermValue,
 };
 
 use crate::event::{EventSender, TermEvent};
@@ -33,6 +33,7 @@ struct BackendState {
     cursor: CursorPos,
     is_invalidated: bool,
     scrollback: Vec<ScrollbackLine>,
+    alt_screen: bool,
 }
 
 #[cfg(feature = "backend-libvtermrs")]
@@ -302,6 +303,77 @@ unsafe extern "C" fn movecursor_callback(
 }
 
 #[cfg(feature = "backend-libvtermrs")]
+unsafe extern "C" fn settermprop_callback(
+    prop: VTermProp,
+    val: *mut VTermValue,
+    user: *mut c_void,
+) -> c_int {
+    if user.is_null() || val.is_null() {
+        return 0;
+    }
+    let ctx = unsafe { &*(user as *const CallbackContext) };
+
+    match prop {
+        VTermProp::AltScreen => {
+            let active = unsafe { (*val).boolean } != 0;
+            ctx.state.write().alt_screen = active;
+            if let Some(ref tx) = *ctx.event_tx.read() {
+                let _ = tx.send(TermEvent::AltScreenChanged(active));
+            }
+        }
+        VTermProp::CursorVisible => {
+            let visible = unsafe { (*val).boolean } != 0;
+            if let Some(ref tx) = *ctx.event_tx.read() {
+                let _ = tx.send(TermEvent::CursorVisibilityChanged(visible));
+            }
+        }
+        VTermProp::Reverse => {
+            let active = unsafe { (*val).boolean } != 0;
+            if let Some(ref tx) = *ctx.event_tx.read() {
+                let _ = tx.send(TermEvent::ReverseVideoChanged(active));
+            }
+        }
+        VTermProp::Title => {
+            let frag = unsafe { (*val).string };
+            if !frag.str_.is_null() && frag.len > 0 {
+                let bytes = unsafe { std::slice::from_raw_parts(frag.str_ as *const u8, frag.len as usize) };
+                if let Ok(title) = std::str::from_utf8(bytes) {
+                    if let Some(ref tx) = *ctx.event_tx.read() {
+                        let _ = tx.send(TermEvent::TitleChanged(title.to_string()));
+                    }
+                }
+            }
+        }
+        VTermProp::CursorShape => {
+            let shape_val = unsafe { (*val).number };
+            let shape = match shape_val {
+                1 => crate::osc_interceptor::CursorShape::Block,
+                2 => crate::osc_interceptor::CursorShape::Underline,
+                3 => crate::osc_interceptor::CursorShape::Bar,
+                _ => crate::osc_interceptor::CursorShape::Default,
+            };
+            if let Some(ref tx) = *ctx.event_tx.read() {
+                let _ = tx.send(TermEvent::CursorShapeChanged(shape));
+            }
+        }
+        _ => {}
+    }
+    1
+}
+
+#[cfg(feature = "backend-libvtermrs")]
+unsafe extern "C" fn bell_callback(user: *mut c_void) -> c_int {
+    if user.is_null() {
+        return 0;
+    }
+    let ctx = unsafe { &*(user as *const CallbackContext) };
+    if let Some(ref tx) = *ctx.event_tx.read() {
+        let _ = tx.send(TermEvent::Bell);
+    }
+    1
+}
+
+#[cfg(feature = "backend-libvtermrs")]
 unsafe extern "C" fn sb_pushline_callback(
     cols: c_int,
     cells: *const VTermScreenCell,
@@ -503,6 +575,7 @@ impl VtBackend for LibvtermrsBackend {
                 cursor: CursorPos { row: 0, col: 0 },
                 is_invalidated: true,
                 scrollback: Vec::new(),
+                alt_screen: false,
             }),
             event_tx: RwLock::new(None),
             vterm_state: state,
@@ -514,8 +587,8 @@ impl VtBackend for LibvtermrsBackend {
             damage: Some(damage_callback),
             moverect: None,
             movecursor: Some(movecursor_callback),
-            settermprop: None,
-            bell: None,
+            settermprop: Some(settermprop_callback),
+            bell: Some(bell_callback),
             resize: None,
             sb_pushline: Some(sb_pushline_callback),
             sb_popline: Some(sb_popline_callback),
@@ -619,7 +692,7 @@ impl VtBackend for LibvtermrsBackend {
     }
 
     fn is_alt_screen(&self) -> bool {
-        false
+        self.ctx().state.read().alt_screen
     }
 
     fn get_title(&self) -> Option<String> {
@@ -906,6 +979,38 @@ mod tests {
             matches!(cell.fg, Color::Indexed(1)),
             "Red should still be red, got {:?}",
             cell.fg
+        );
+    }
+
+    #[test]
+    fn test_alt_screen_detection() {
+        let mut backend = LibvtermrsBackend::new(24, 80).unwrap();
+        let event_channel = crate::event::create_event_channel();
+        backend.set_event_sender(event_channel.sender());
+
+        assert!(!backend.is_alt_screen(), "Should start in normal screen");
+
+        // Enter alt screen (smcup)
+        backend.process_input(b"\x1b[?1049h").unwrap();
+        assert!(backend.is_alt_screen(), "Should be in alt screen after \\e[?1049h");
+
+        // Check that AltScreenChanged event was emitted
+        let events = event_channel.drain();
+        assert!(
+            events.iter().any(|e| matches!(e, crate::event::TermEvent::AltScreenChanged(true))),
+            "Expected AltScreenChanged(true) in events, got {:?}",
+            events
+        );
+
+        // Leave alt screen (rmcup)
+        backend.process_input(b"\x1b[?1049l").unwrap();
+        assert!(!backend.is_alt_screen(), "Should be back in normal screen after \\e[?1049l");
+
+        let events = event_channel.drain();
+        assert!(
+            events.iter().any(|e| matches!(e, crate::event::TermEvent::AltScreenChanged(false))),
+            "Expected AltScreenChanged(false) in events, got {:?}",
+            events
         );
     }
 }

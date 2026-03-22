@@ -264,6 +264,15 @@ impl VtBackend for WeztermBackend {
             }
         }
 
+        // Detect alt-screen transitions (same pattern as ghostty backend)
+        let current_alt_screen = self.terminal.read().is_alt_screen_active();
+        if current_alt_screen != self.prev_alt_screen {
+            if let Some(ref tx) = self.event_tx {
+                let _ = tx.send(TermEvent::AltScreenChanged(current_alt_screen));
+            }
+            self.prev_alt_screen = current_alt_screen;
+        }
+
         self.is_invalidated = true;
         Ok(())
     }
@@ -349,6 +358,10 @@ impl VtBackend for WeztermBackend {
 
     fn clear_damage(&mut self) {
         self.is_invalidated = false;
+    }
+
+    fn is_alt_screen(&self) -> bool {
+        self.terminal.read().is_alt_screen_active()
     }
 
     fn keyboard_unichar(&mut self, c: char, modifiers: Modifiers) {

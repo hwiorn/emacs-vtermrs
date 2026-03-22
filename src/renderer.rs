@@ -99,6 +99,7 @@ pub struct BatchRenderer {
     prev_rows: Vec<Option<RowHash>>,
     sb_window_start: usize,
     sb_window_limit: usize,
+    needs_full_rebuild: bool,
 }
 
 /// Build byte position mappings for NFC normalization.
@@ -426,6 +427,19 @@ impl BatchRenderer {
             prev_rows: Vec::new(),
             sb_window_start: 0,
             sb_window_limit: 0,
+            needs_full_rebuild: false,
+        }
+    }
+
+    /// Rebuild prev_rows cache from current backend state.
+    /// Must be called after overlay-path renders in alt-screen mode
+    /// so that subsequent char-diff updates have correct baseline.
+    pub fn rebuild_prev_rows(&mut self, backend: &dyn VtBackend) {
+        let rows = backend.get_rows();
+        self.prev_rows.resize(rows as usize, None);
+        let all_rows = backend.get_screen_rows_batch(0, rows);
+        for (row_idx, row_cells) in all_rows.iter().enumerate() {
+            self.prev_rows[row_idx] = Some(Self::render_cells_to_hash_static(row_cells));
         }
     }
 
@@ -458,6 +472,12 @@ impl BatchRenderer {
             self.linenum = self.sb_current + height;
         }
         self.alt_screen = active;
+        if changed {
+            // Force full rebuild on alt-screen transitions so char-diff
+            // prev_rows stay in sync with the actual buffer content.
+            self.prev_rows.clear();
+            self.needs_full_rebuild = true;
+        }
         changed
     }
 
@@ -484,6 +504,10 @@ impl BatchRenderer {
         let height = backend.get_rows() as i64;
         let cols = backend.get_cols();
         let cursor = backend.get_cursor();
+
+        // Clear needs_full_rebuild: apply_prerendered_frame does a full rebuild,
+        // so the flag is satisfied. Without this, the flag stays stale.
+        self.needs_full_rebuild = false;
 
         let just_initialized = if !self.initialized {
             self.linenum = height;
@@ -572,11 +596,11 @@ impl BatchRenderer {
             damage.is_full_redraw || (damage.start_row == 0 && damage.end_row >= height as u16);
 
         if self.alt_screen {
-            if is_full {
-                self.apply_prerendered_frame(env, backend)?;
-            } else {
-                self.refresh_damaged_rows_text_property(env, backend, damage, cols)?;
-            }
+            // Alt-screen always uses apply_prerendered_frame (overlay path).
+            // Mixing overlays (from full redraw) with text properties (from partial)
+            // causes the partial path to remove overlays without replacing them,
+            // leaving the buffer unstyled.
+            self.apply_prerendered_frame(env, backend)?;
         } else if is_full {
             // Normal screen full redraw: use overlay (includes scrollback)
             let sb_len = scrollback.len();
@@ -983,6 +1007,13 @@ impl BatchRenderer {
                 continue;
             }
 
+            // Remove both overlays and text properties before replacing content.
+            // apply_prerendered_frame uses overlays for full redraws; without this,
+            // those overlays become zero-width zombies when delete-region shrinks them.
+            env.call(
+                "remove-overlays",
+                [line_start.into_lisp(env)?, line_end.into_lisp(env)?],
+            )?;
             env.call(
                 "remove-text-properties",
                 [
@@ -1259,37 +1290,57 @@ impl BatchRenderer {
 
         let result = cells_to_text_and_spans(row_cells, Some(cols));
 
+        // Trim trailing whitespace but preserve trailing spaces with non-default
+        // background color (used by alt-screen apps for row background fill).
+        let text_end = result.text.trim_end().len();
+        let bg_end = result
+            .spans
+            .iter()
+            .filter(|span| !matches!(span.bg, Color::Default))
+            .map(|span| span.end)
+            .max()
+            .unwrap_or(0);
+        let trimmed_len = text_end.max(bg_end).min(result.text.len());
+        let content = &result.text[..trimmed_len];
+
         let start_pos: i64 = env.call("point", [])?.into_rust()?;
-        env.call("insert", [result.text.as_str().into_lisp(env)?])?;
+        env.call("insert", [content.into_lisp(env)?])?;
 
         // Span positions are byte offsets but Emacs overlay positions are character-based.
         // For ASCII text these are identical; for multi-byte text we need conversion.
-        let has_multibyte = result.text.len() != result.text.chars().count();
+        let has_multibyte = content.len() != content.chars().count();
 
         // Build byte-to-char map only when needed (multi-byte text present)
         let byte_to_char: Option<std::collections::HashMap<usize, usize>> = if has_multibyte {
             let mut map = std::collections::HashMap::new();
             let mut char_idx = 0usize;
-            for (byte_idx, _) in result.text.char_indices() {
+            for (byte_idx, _) in content.char_indices() {
                 map.insert(byte_idx, char_idx);
                 char_idx += 1;
             }
-            map.insert(result.text.len(), char_idx);
+            map.insert(content.len(), char_idx);
             Some(map)
         } else {
             None
         };
 
         for span in &result.spans {
+            if span.start >= trimmed_len {
+                continue;
+            }
+            let span_end = span.end.min(trimmed_len);
+            if span.start >= span_end {
+                continue;
+            }
             let face = self.build_face(env, &span.fg, &span.bg, &span.attrs)?;
             if face.is_not_nil() {
                 let (char_start, char_end) = if let Some(ref map) = byte_to_char {
                     (
                         *map.get(&span.start).unwrap_or(&span.start),
-                        *map.get(&span.end).unwrap_or(&span.end),
+                        *map.get(&span_end).unwrap_or(&span_end),
                     )
                 } else {
-                    (span.start, span.end)
+                    (span.start, span_end)
                 };
                 let overlay_start = start_pos + char_start as i64;
                 let overlay_end = start_pos + char_end as i64;
@@ -1543,7 +1594,17 @@ impl BatchRenderer {
     pub fn render_cells_to_hash_static(cells: &[Cell]) -> RowHash {
         let result = cells_to_text_and_spans(cells, None);
 
-        let trimmed_len = result.text.trim_end().len();
+        // Preserve trailing spaces that have non-default background color.
+        // Alt-screen apps (vim, htop) use background-colored spaces to fill rows.
+        let text_end = result.text.trim_end().len();
+        let bg_end = result
+            .spans
+            .iter()
+            .filter(|span| !matches!(span.bg, Color::Default))
+            .map(|span| span.end)
+            .max()
+            .unwrap_or(0);
+        let trimmed_len = text_end.max(bg_end).min(result.text.len());
         let content_trimmed = result.text[..trimmed_len].to_string();
 
         let spans: Vec<(usize, usize, String)> = result
@@ -1728,6 +1789,13 @@ impl BatchRenderer {
         let height = backend.get_rows() as i64;
         let cols = backend.get_cols();
         let cursor = backend.get_cursor();
+
+        // Fix #21: On alt-screen transitions, prev_rows is stale.
+        if self.needs_full_rebuild && self.initialized {
+            self.needs_full_rebuild = false;
+            self.full_resync_with_scrollback(env, backend, scrollback, height, cols, cursor)?;
+            return Ok(());
+        }
 
         if !self.initialized {
             self.linenum = height;
@@ -2095,6 +2163,14 @@ impl BatchRenderer {
         let cols = backend.get_cols();
         let cursor = backend.get_cursor();
 
+        // Fix #21: On alt-screen transitions, prev_rows is stale.
+        // Force a full resync so the buffer and prev_rows are rebuilt.
+        if self.needs_full_rebuild && self.initialized {
+            self.needs_full_rebuild = false;
+            self.full_resync_with_scrollback(env, backend, scrollback, height, cols, cursor)?;
+            return Ok(());
+        }
+
         if !self.initialized {
             self.linenum = height;
             self.sb_current = 0;
@@ -2215,19 +2291,57 @@ impl BatchRenderer {
                 break;
             }
 
+            // For rows with multi-byte characters or alt-screen apps, use full row
+            // replacement instead of complex char-diff. The char-diff offset tracking
+            // is fragile with byte/char/display-width mismatches and alt-screen apps
+            // redraw entire rows frequently, so full replacement is both correct and fast.
+            if old_has_mb || new_has_mb || self.alt_screen {
+                let line_end: i64 = env.call("line-end-position", [])?.into_rust()?;
+                let line_end = line_end.min(point_max);
+                // Remove overlays, delete old text, insert new text
+                env.call("remove-overlays", [line_start.into_lisp(env)?, line_end.into_lisp(env)?])?;
+                if line_start < line_end {
+                    env.call("delete-region", [line_start.into_lisp(env)?, line_end.into_lisp(env)?])?;
+                }
+                env.call("goto-char", [line_start.into_lisp(env)?])?;
+                env.call("insert", [new_hash.content.as_str().into_lisp(env)?])?;
+                // Add new overlays with byte-to-char conversion
+                let new_line_end: i64 = env.call("line-end-position", [])?.into_rust()?;
+                for (s, e, face_str) in &new_hash.spans {
+                    if !face_str.is_empty() && *s < new_hash.content.len() {
+                        let se = (*e).min(new_hash.content.len());
+                        if *s >= se {
+                            continue;
+                        }
+                        let cs = byte_to_char_pos(&new_hash.content, *s);
+                        let ce = byte_to_char_pos(&new_hash.content, se);
+                        let span_start = (line_start + cs as i64).clamp(line_start, new_line_end);
+                        let span_end = (line_start + ce as i64).clamp(line_start, new_line_end);
+                        if span_start < span_end {
+                            let face_val = self.parse_face_string(env, face_str)?;
+                            if face_val.is_not_nil() {
+                                let overlay = env.call(
+                                    "make-overlay",
+                                    [span_start.into_lisp(env)?, span_end.into_lisp(env)?],
+                                )?;
+                                env.call("overlay-put", [overlay, env.intern("face")?, face_val])?;
+                            }
+                        }
+                    }
+                }
+                self.prev_rows[row as usize] = Some(new_hash);
+                continue;
+            }
+
+            // ASCII-only path: use fine-grained char-diff for efficiency
+
             // Phase 1: Remove overlays at original (pre-text-op) positions
             for op in &char_diff.overlay_ops {
                 if let OverlayOp::Remove { start, end } = op {
                     let line_end: i64 = env.call("line-end-position", [])?.into_rust()?;
                     let line_end = line_end.min(point_max);
-                    let (cs, ce) = if old_has_mb {
-                        let oc = old_content.as_deref().unwrap_or("");
-                        (byte_to_char_pos(oc, *start), byte_to_char_pos(oc, *end))
-                    } else {
-                        (*start, *end)
-                    };
-                    let span_start = (line_start + cs as i64).clamp(line_start, line_end);
-                    let span_end = (line_start + ce as i64).clamp(line_start, line_end);
+                    let span_start = (line_start + *start as i64).clamp(line_start, line_end);
+                    let span_end = (line_start + *end as i64).clamp(line_start, line_end);
                     if span_start < span_end {
                         env.call(
                             "remove-overlays",
@@ -2237,24 +2351,18 @@ impl BatchRenderer {
                 }
             }
 
-            // Phase 2: Apply text operations
+            // Phase 2: Apply text operations (ASCII-only, byte == char)
             let mut offset_adjustment: isize = 0;
             for op in &char_diff.text_ops {
                 match op {
                     TextOp::Delete { start, end } => {
                         let line_end: i64 = env.call("line-end-position", [])?.into_rust()?;
                         let line_end = line_end.min(point_max);
-                        let (cs, ce) = if old_has_mb {
-                            let oc = old_content.as_deref().unwrap_or("");
-                            (byte_to_char_pos(oc, *start), byte_to_char_pos(oc, *end))
-                        } else {
-                            (*start, *end)
-                        };
-                        let adj_start = (cs as isize + offset_adjustment).max(0) as i64;
-                        let adj_end = (ce as isize + offset_adjustment).max(0) as i64;
+                        let adj_start = (*start as isize + offset_adjustment).max(0) as i64;
+                        let adj_end = (*end as isize + offset_adjustment).max(0) as i64;
                         let del_start = (line_start + adj_start).clamp(line_start, line_end);
                         let del_end = (line_start + adj_end).clamp(line_start, line_end);
-                        if cs < ce && del_start >= del_end {
+                        if *start < *end && del_start >= del_end {
                             needs_resync = true;
                             break;
                         }
@@ -2264,44 +2372,31 @@ impl BatchRenderer {
                                 [del_start.into_lisp(env)?, del_end.into_lisp(env)?],
                             )?;
                         }
-                        offset_adjustment -= (ce - cs) as isize;
+                        offset_adjustment -= (*end - *start) as isize;
                     }
                     TextOp::Insert { offset, text } => {
                         let line_end: i64 = env.call("line-end-position", [])?.into_rust()?;
                         let line_end = line_end.min(point_max);
-                        let co = if old_has_mb {
-                            byte_to_char_pos(old_content.as_deref().unwrap_or(""), *offset)
-                        } else {
-                            *offset
-                        };
-                        let adj_offset = (co as isize + offset_adjustment).max(0) as i64;
+                        let adj_offset = (*offset as isize + offset_adjustment).max(0) as i64;
                         let insert_pos = (line_start + adj_offset).clamp(line_start, line_end);
                         env.call("goto-char", [insert_pos.into_lisp(env)?])?;
                         env.call("insert", [text.as_str().into_lisp(env)?])?;
-                        offset_adjustment += text.chars().count() as isize;
+                        offset_adjustment += text.len() as isize;
                     }
                 }
             }
 
-            // Phase 3: Add overlays at new (post-text-op) positions
+            // Phase 3: Add overlays at new (post-text-op) positions (ASCII-only)
             let point_max_after_ops: i64 = env.call("point-max", [])?.into_rust()?;
             for op in &char_diff.overlay_ops {
                 if let OverlayOp::Add { start, end, face } = op {
                     if !face.is_empty() {
                         let line_end: i64 = env.call("line-end-position", [])?.into_rust()?;
                         let line_end = line_end.min(point_max_after_ops);
-                        let (cs, ce) = if new_has_mb {
-                            (
-                                byte_to_char_pos(&new_hash.content, *start),
-                                byte_to_char_pos(&new_hash.content, *end),
-                            )
-                        } else {
-                            (*start, *end)
-                        };
-                        let span_start = (line_start + cs as i64).clamp(line_start, line_end);
-                        let span_end = (line_start + ce as i64).clamp(line_start, line_end);
+                        let span_start = (line_start + *start as i64).clamp(line_start, line_end);
+                        let span_end = (line_start + *end as i64).clamp(line_start, line_end);
                         let face_val = self.parse_face_string(env, face)?;
-                        if cs < ce && span_start >= span_end {
+                        if *start < *end && span_start >= span_end {
                             needs_resync = true;
                             break;
                         }

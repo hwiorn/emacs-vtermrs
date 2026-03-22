@@ -29,6 +29,8 @@ pub struct ghostty_vt_cell_data_t {
     /// bit 1: bg is default (1) or not (0)
     /// bit 2: fg is palette index (1) or RGB (0) - if not default
     /// bit 3: bg is palette index (1) or RGB (0) - if not default
+    /// bits 4-6: underline style (0=none, 1=single, 2=double, 3=curly, 4=dotted, 5=dashed)
+    /// bit 7: reserved
     pub color_flags: u8,
 }
 

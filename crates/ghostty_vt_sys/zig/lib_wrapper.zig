@@ -299,6 +299,10 @@ fn resolveStyle(
         color_flags = (color_flags & 0xF0) | ((color_flags >> 1) & 0x01) | ((color_flags >> 1) & 0x04);
     }
 
+    // Pack underline style into bits 4-6 of color_flags
+    // 0=none, 1=single, 2=double, 3=curly, 4=dotted, 5=dashed
+    color_flags |= @as(u8, @intFromEnum(s.flags.underline)) << 4;
+
     return .{
         .fg_r = fg.r,
         .fg_g = fg.g,
@@ -489,6 +493,9 @@ export fn ghostty_vt_terminal_get_cells_batch(
                     fg = bg;
                     color_flags = (color_flags & 0xF0) | ((color_flags >> 1) & 0x01) | ((color_flags >> 1) & 0x04);
                 }
+
+                // Pack underline style into bits 4-6 of color_flags
+                color_flags |= @as(u8, @intFromEnum(s.flags.underline)) << 4;
 
                 out[idx] = .{
                     .char_bytes = char_bytes,

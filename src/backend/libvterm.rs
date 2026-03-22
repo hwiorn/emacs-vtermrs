@@ -27,6 +27,7 @@ struct BackendState {
     directory: Option<String>,
     scrollback: RingScrollback,
     is_invalidated: bool,
+    alt_screen: bool,
 }
 
 #[cfg(feature = "backend-libvterm")]
@@ -267,6 +268,7 @@ unsafe extern "C" fn settermprop_callback(
         }
         vterm::VTERM_PROP_ALTSCREEN => {
             let active = unsafe { val.boolean } != 0;
+            ctx.state.write().alt_screen = active;
             if let Some(ref tx) = *ctx.event_tx.read() {
                 let _ = tx.send(TermEvent::AltScreenChanged(active));
             }
@@ -341,6 +343,7 @@ impl VtBackend for LibvtermBackend {
                     directory: None,
                     scrollback: RingScrollback::new(10000),
                     is_invalidated: true,
+                    alt_screen: false,
                 }),
                 event_tx: RwLock::new(None),
                 vterm_state,
@@ -643,7 +646,14 @@ impl VtBackend for LibvtermBackend {
     }
 
     fn is_alt_screen(&self) -> bool {
-        false
+        #[cfg(feature = "backend-libvterm")]
+        {
+            self.ctx().state.read().alt_screen
+        }
+        #[cfg(not(feature = "backend-libvterm"))]
+        {
+            false
+        }
     }
 
     fn get_screen_rows_batch(&self, start_row: u16, end_row: u16) -> Vec<Vec<Cell>> {

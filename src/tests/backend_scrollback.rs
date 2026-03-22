@@ -453,4 +453,63 @@ mod backend_scrollback_tests {
             );
         }
     }
+
+    #[cfg(feature = "backend-libvtermrs")]
+    mod libvtermrs_tests {
+        use super::*;
+        use crate::backend::libvtermrs::LibvtermrsBackend;
+
+        #[test]
+        fn test_libvtermrs_scrollback_events() {
+            let mut backend = LibvtermrsBackend::new(ROWS, COLS).unwrap();
+            let event_channel = create_event_channel();
+            backend.set_event_sender(event_channel.sender());
+
+            // Generate 50 lines of scrollback (50 + 24 rows = 74 lines)
+            let output = generate_scrollback_output(50, ROWS);
+            backend.process_input(&output).unwrap();
+
+            let events = event_channel.drain();
+            let scrollback_count = count_scrollback_lines(&events);
+
+            assert!(
+                scrollback_count >= 50,
+                "Should have at least 50 scrollback events, got {}",
+                scrollback_count
+            );
+        }
+
+        #[test]
+        fn test_libvtermrs_scrollback_events_simple() {
+            // Minimal test: just newlines to trigger scroll
+            let mut backend = LibvtermrsBackend::new(ROWS, COLS).unwrap();
+            let event_channel = create_event_channel();
+            backend.set_event_sender(event_channel.sender());
+
+            // Fill screen then overflow by 10
+            let mut data = Vec::new();
+            for _ in 0..(ROWS + 10) {
+                data.extend_from_slice(b"hello\r\n");
+            }
+            backend.process_input(&data).unwrap();
+
+            let events = event_channel.drain();
+            let scrollback_count = count_scrollback_lines(&events);
+            eprintln!("libvtermrs simple scrollback: events={}, scrollback_count={}", events.len(), scrollback_count);
+            for (i, e) in events.iter().enumerate() {
+                match e {
+                    TermEvent::ScrollbackPush(_) => eprintln!("  event[{}]: ScrollbackPush", i),
+                    TermEvent::ScrollbackPushBatch(b) => eprintln!("  event[{}]: ScrollbackPushBatch({})", i, b.len()),
+                    TermEvent::Damage { start_row, end_row } => eprintln!("  event[{}]: Damage({}-{})", i, start_row, end_row),
+                    _ => eprintln!("  event[{}]: {:?}", i, std::mem::discriminant(e)),
+                }
+            }
+
+            assert!(
+                scrollback_count >= 10,
+                "Should have at least 10 scrollback events, got {}",
+                scrollback_count
+            );
+        }
+    }
 }

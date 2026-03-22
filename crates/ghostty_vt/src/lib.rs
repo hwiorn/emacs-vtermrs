@@ -82,6 +82,7 @@ pub struct StyleRun {
     pub fg: Rgb,
     pub bg: Rgb,
     pub flags: u8,
+    pub color_flags: u8,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -272,6 +273,7 @@ impl Terminal {
                     b: chunk[9],
                 },
                 flags: chunk[10],
+                color_flags: chunk[11],
             });
         }
 
