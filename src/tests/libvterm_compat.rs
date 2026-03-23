@@ -424,6 +424,201 @@ mod libvterm_compat_tests {
                     );
                 }
 
+                /// BCE (Background Color Erase): \e[44m sets blue bg, \e[K erases to EOL.
+                /// Erased cells should inherit the current SGR background color.
+                #[test]
+                fn test_bce_erase_line_bg() {
+                    if should_skip("test_bce_erase_line_bg") {
+                        return;
+                    }
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    // Set blue background (indexed color 4), write "Hi", then erase to end of line
+                    backend.process_input(b"\x1b[44mHi\x1b[K\x1b[0m").unwrap();
+                    let cells = backend.get_screen_line(0);
+
+                    // Cell 0 ('H') and Cell 1 ('i') should have non-default bg
+                    assert!(
+                        !matches!(cells[0].bg, crate::backend::Color::Default),
+                        "{}: Cell 0 ('H') bg should be non-default (blue), got {:?}",
+                        stringify!($backend_name),
+                        cells[0].bg
+                    );
+                    assert!(
+                        !matches!(cells[1].bg, crate::backend::Color::Default),
+                        "{}: Cell 1 ('i') bg should be non-default (blue), got {:?}",
+                        stringify!($backend_name),
+                        cells[1].bg
+                    );
+
+                    // Cell 10 (trailing, erased by \e[K) should also have non-default bg (BCE)
+                    assert!(
+                        !matches!(cells[10].bg, crate::backend::Color::Default),
+                        "{}: Cell 10 (BCE erased) bg should be non-default (blue), got {:?}",
+                        stringify!($backend_name),
+                        cells[10].bg
+                    );
+
+                    // Last cell should also have non-default bg (BCE fills to end of line)
+                    let last = cells.len() - 1;
+                    assert!(
+                        !matches!(cells[last].bg, crate::backend::Color::Default),
+                        "{}: Last cell ({}) bg should be non-default (blue), got {:?}",
+                        stringify!($backend_name),
+                        last,
+                        cells[last].bg
+                    );
+                }
+
+                /// Indexed fg color (SGR 31 = red, index 1)
+                #[test]
+                fn test_indexed_fg_color() {
+                    if should_skip("test_indexed_fg_color") {
+                        return;
+                    }
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    backend.process_input(b"\x1b[31mR\x1b[0m").unwrap();
+                    let cells = backend.get_screen_line(0);
+                    assert_eq!(cells[0].char(), 'R');
+                    assert!(
+                        matches!(cells[0].fg, crate::backend::Color::Indexed(1)),
+                        "{}: Cell 0 fg should be Indexed(1) red, got {:?}",
+                        stringify!($backend_name),
+                        cells[0].fg
+                    );
+                }
+
+                /// Indexed bg color (SGR 42 = green bg, index 2)
+                #[test]
+                fn test_indexed_bg_color() {
+                    if should_skip("test_indexed_bg_color") {
+                        return;
+                    }
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    backend.process_input(b"\x1b[42mG\x1b[0m").unwrap();
+                    let cells = backend.get_screen_line(0);
+                    assert_eq!(cells[0].char(), 'G');
+                    assert!(
+                        matches!(cells[0].bg, crate::backend::Color::Indexed(2)),
+                        "{}: Cell 0 bg should be Indexed(2) green, got {:?}",
+                        stringify!($backend_name),
+                        cells[0].bg
+                    );
+                }
+
+                /// 256-color mode (SGR 38;5;N)
+                #[test]
+                fn test_256_color_fg() {
+                    if should_skip("test_256_color_fg") {
+                        return;
+                    }
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    backend.process_input(b"\x1b[38;5;208mX\x1b[0m").unwrap();
+                    let cells = backend.get_screen_line(0);
+                    assert_eq!(cells[0].char(), 'X');
+                    // Color 208 is in the 6x6x6 cube — should be Indexed(208) or equivalent RGB
+                    assert!(
+                        !matches!(cells[0].fg, crate::backend::Color::Default),
+                        "{}: Cell 0 fg should be non-default for color 208, got {:?}",
+                        stringify!($backend_name),
+                        cells[0].fg
+                    );
+                }
+
+                /// 24-bit true color (SGR 38;2;R;G;B)
+                #[test]
+                fn test_truecolor_fg() {
+                    if should_skip("test_truecolor_fg") {
+                        return;
+                    }
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    backend.process_input(b"\x1b[38;2;100;150;200mT\x1b[0m").unwrap();
+                    let cells = backend.get_screen_line(0);
+                    assert_eq!(cells[0].char(), 'T');
+                    assert!(
+                        matches!(cells[0].fg, crate::backend::Color::Rgb(100, 150, 200)),
+                        "{}: Cell 0 fg should be Rgb(100,150,200), got {:?}",
+                        stringify!($backend_name),
+                        cells[0].fg
+                    );
+                }
+
+                /// BCE with RGB background (SGR 48;2;R;G;B + \e[K)
+                #[test]
+                fn test_bce_rgb_bg() {
+                    if should_skip("test_bce_rgb_bg") {
+                        return;
+                    }
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    backend.process_input(b"\x1b[48;2;50;100;150mAB\x1b[K\x1b[0m").unwrap();
+                    let cells = backend.get_screen_line(0);
+                    // Text cells
+                    assert!(
+                        matches!(cells[0].bg, crate::backend::Color::Rgb(50, 100, 150)),
+                        "{}: Cell 0 bg should be Rgb(50,100,150), got {:?}",
+                        stringify!($backend_name),
+                        cells[0].bg
+                    );
+                    // BCE-erased cell
+                    assert!(
+                        !matches!(cells[10].bg, crate::backend::Color::Default),
+                        "{}: Cell 10 (BCE RGB) bg should be non-default, got {:?}",
+                        stringify!($backend_name),
+                        cells[10].bg
+                    );
+                }
+
+                /// SGR reset clears colors
+                #[test]
+                fn test_sgr_reset() {
+                    if should_skip("test_sgr_reset") {
+                        return;
+                    }
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    backend.process_input(b"\x1b[31mR\x1b[0mN").unwrap();
+                    let cells = backend.get_screen_line(0);
+                    assert!(
+                        !matches!(cells[0].fg, crate::backend::Color::Default),
+                        "{}: Cell 0 should have red fg, got {:?}",
+                        stringify!($backend_name),
+                        cells[0].fg
+                    );
+                    assert!(
+                        matches!(cells[1].fg, crate::backend::Color::Default),
+                        "{}: Cell 1 after reset should have default fg, got {:?}",
+                        stringify!($backend_name),
+                        cells[1].fg
+                    );
+                }
+
+                /// Bold attribute (SGR 1)
+                #[test]
+                fn test_bold_attr() {
+                    if should_skip("test_bold_attr") {
+                        return;
+                    }
+                    let mut backend = create_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    backend.process_input(b"\x1b[1mB\x1b[0mN").unwrap();
+                    let cells = backend.get_screen_line(0);
+                    assert!(
+                        cells[0].attrs.contains(crate::backend::CellAttrs::BOLD),
+                        "{}: Cell 0 should be bold",
+                        stringify!($backend_name)
+                    );
+                    assert!(
+                        !cells[1].attrs.contains(crate::backend::CellAttrs::BOLD),
+                        "{}: Cell 1 should not be bold",
+                        stringify!($backend_name)
+                    );
+                }
+
                 #[test]
                 fn test_screen_insert_char() {
                     if should_skip("test_screen_insert_char") {

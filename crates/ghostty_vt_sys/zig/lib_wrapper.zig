@@ -344,12 +344,17 @@ fn resolveStyle(
     var fg = s.fg(.{ .default = default_fg, .palette = palette, .bold = null });
     var bg = s.bg(cell, palette) orelse default_bg;
 
-    // Track original color types before inverse/invisible transformations
+    // Track original color types before inverse/invisible transformations.
+    // BCE (Background Color Erase): ghostty stores the bg color inline in
+    // cell.content (content_tag = .bg_color_palette/.bg_color_rgb) rather than
+    // in the cell's style_id. s.bg() already handles this, but we must also
+    // check cell.content_tag for the is_default/is_palette flags.
     var color_flags: u8 = 0;
+    const cell_has_inline_bg = cell.content_tag == .bg_color_palette or cell.content_tag == .bg_color_rgb;
     const fg_is_default = s.fg_color == .none;
-    const bg_is_default = s.bg_color == .none;
+    const bg_is_default = if (cell_has_inline_bg) false else (s.bg_color == .none);
     const fg_is_palette = s.fg_color == .palette;
-    const bg_is_palette = s.bg_color == .palette;
+    const bg_is_palette = if (cell.content_tag == .bg_color_palette) true else (s.bg_color == .palette);
 
     var flags: u8 = 0;
     if (s.flags.inverse) flags |= 0x01;
@@ -376,9 +381,9 @@ fn resolveStyle(
         if (bg_is_palette) color_flags |= 0x08;
     }
 
-    // Extract palette indices
+    // Extract palette indices — also check cell inline bg for BCE
     var fg_palette_idx: u8 = if (s.fg_color == .palette) s.fg_color.palette else 0;
-    var bg_palette_idx: u8 = if (s.bg_color == .palette) s.bg_color.palette else 0;
+    var bg_palette_idx: u8 = if (cell.content_tag == .bg_color_palette) cell.content.color_palette else if (s.bg_color == .palette) s.bg_color.palette else 0;
 
     if (s.flags.inverse) {
         const tmp_idx = fg_palette_idx;
@@ -559,16 +564,17 @@ export fn ghostty_vt_terminal_get_cells_batch(
                 var fg = s.fg(.{ .default = default_fg, .palette = palette, .bold = null });
                 var bg = s.bg(cell, palette) orelse default_bg;
 
-                // Track original color types
+                // Track original color types (BCE: check cell inline bg too)
                 var color_flags: u8 = 0;
+                const cell_has_inline_bg = cell.content_tag == .bg_color_palette or cell.content_tag == .bg_color_rgb;
                 const fg_is_default = s.fg_color == .none;
-                const bg_is_default = s.bg_color == .none;
+                const bg_is_default = if (cell_has_inline_bg) false else (s.bg_color == .none);
                 const fg_is_palette = s.fg_color == .palette;
-                const bg_is_palette = s.bg_color == .palette;
+                const bg_is_palette = if (cell.content_tag == .bg_color_palette) true else (s.bg_color == .palette);
 
-                // Extract palette indices
+                // Extract palette indices (BCE: check cell inline bg too)
                 var fg_pidx: u8 = if (s.fg_color == .palette) s.fg_color.palette else 0;
-                var bg_pidx: u8 = if (s.bg_color == .palette) s.bg_color.palette else 0;
+                var bg_pidx: u8 = if (cell.content_tag == .bg_color_palette) cell.content.color_palette else if (s.bg_color == .palette) s.bg_color.palette else 0;
 
                 var flags: u8 = 0;
                 if (s.flags.inverse) flags |= 0x01;
