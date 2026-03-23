@@ -3,6 +3,7 @@ mod csi_positioning;
 mod libvterm_compat;
 mod ls_downloads_test;
 mod osc_cross_backend;
+mod protocol_cross_backend;
 mod renderer_integration;
 mod renderer_scrollback;
 mod scrollback_consistency;
