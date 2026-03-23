@@ -40,6 +40,8 @@ pub struct CellStyle {
     pub bg: Rgb,
     pub flags: u8,
     pub color_flags: u8,
+    pub fg_palette_idx: u8,
+    pub bg_palette_idx: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -50,6 +52,8 @@ pub struct CellData {
     pub bg: Rgb,
     pub flags: u8,
     pub color_flags: u8,
+    pub fg_palette_idx: u8,
+    pub bg_palette_idx: u8,
 }
 
 impl Default for CellData {
@@ -65,6 +69,8 @@ impl Default for CellData {
             bg: Rgb { r: 0, g: 0, b: 0 },
             flags: 0,
             color_flags: 0x03,
+            fg_palette_idx: 0,
+            bg_palette_idx: 0,
         }
     }
 }
@@ -212,14 +218,14 @@ impl Terminal {
             unsafe { ghostty_vt_sys::ghostty_vt_bytes_free(bytes) };
             return Ok(Vec::new());
         }
-        if bytes.len % 8 != 0 {
+        if bytes.len % 10 != 0 {
             unsafe { ghostty_vt_sys::ghostty_vt_bytes_free(bytes) };
             return Err(Error::DumpFailed);
         }
 
         let slice = unsafe { std::slice::from_raw_parts(bytes.ptr, bytes.len) };
-        let mut out = Vec::with_capacity(bytes.len / 8);
-        for chunk in slice.chunks_exact(8) {
+        let mut out = Vec::with_capacity(bytes.len / 10);
+        for chunk in slice.chunks_exact(10) {
             out.push(CellStyle {
                 fg: Rgb {
                     r: chunk[0],
@@ -233,6 +239,8 @@ impl Terminal {
                 },
                 flags: chunk[6],
                 color_flags: chunk[7],
+                fg_palette_idx: chunk[8],
+                bg_palette_idx: chunk[9],
             });
         }
 
@@ -432,14 +440,14 @@ impl Terminal {
             unsafe { ghostty_vt_sys::ghostty_vt_bytes_free(bytes) };
             return Ok(Vec::new());
         }
-        if bytes.len % 8 != 0 {
+        if bytes.len % 10 != 0 {
             unsafe { ghostty_vt_sys::ghostty_vt_bytes_free(bytes) };
             return Err(Error::DumpFailed);
         }
 
         let slice = unsafe { std::slice::from_raw_parts(bytes.ptr, bytes.len) };
-        let mut out = Vec::with_capacity(bytes.len / 8);
-        for chunk in slice.chunks_exact(8) {
+        let mut out = Vec::with_capacity(bytes.len / 10);
+        for chunk in slice.chunks_exact(10) {
             out.push(CellStyle {
                 fg: Rgb {
                     r: chunk[0],
@@ -453,6 +461,8 @@ impl Terminal {
                 },
                 flags: chunk[6],
                 color_flags: chunk[7],
+                fg_palette_idx: chunk[8],
+                bg_palette_idx: chunk[9],
             });
         }
 
@@ -489,6 +499,8 @@ impl Terminal {
             },
             flags: raw.flags,
             color_flags: raw.color_flags,
+            fg_palette_idx: raw.fg_palette_idx,
+            bg_palette_idx: raw.bg_palette_idx,
         }
     }
 
@@ -545,6 +557,8 @@ impl Terminal {
                     },
                     flags: raw.flags,
                     color_flags: raw.color_flags,
+                    fg_palette_idx: raw.fg_palette_idx,
+                    bg_palette_idx: raw.bg_palette_idx,
                 }
             })
             .collect();
@@ -580,13 +594,13 @@ impl Terminal {
         let styles_start = 4 + text_padded_len;
         let styles_slice = &slice[styles_start..];
 
-        if styles_slice.len() % 8 != 0 {
+        if styles_slice.len() % 10 != 0 {
             unsafe { ghostty_vt_sys::ghostty_vt_bytes_free(bytes) };
             return Err(Error::DumpFailed);
         }
 
-        let mut styles = Vec::with_capacity(styles_slice.len() / 8);
-        for chunk in styles_slice.chunks_exact(8) {
+        let mut styles = Vec::with_capacity(styles_slice.len() / 10);
+        for chunk in styles_slice.chunks_exact(10) {
             styles.push(CellStyle {
                 fg: Rgb {
                     r: chunk[0],
@@ -600,6 +614,8 @@ impl Terminal {
                 },
                 flags: chunk[6],
                 color_flags: chunk[7],
+                fg_palette_idx: chunk[8],
+                bg_palette_idx: chunk[9],
             });
         }
 
@@ -651,13 +667,13 @@ impl Terminal {
             let cell_count = u16::from_le_bytes([slice[offset], slice[offset + 1]]) as usize;
             offset += 2;
 
-            let styles_len = cell_count * 8;
+            let styles_len = cell_count * 10;
             if offset + styles_len > slice.len() {
                 break;
             }
 
             let mut styles = Vec::with_capacity(cell_count);
-            for chunk in slice[offset..offset + styles_len].chunks_exact(8) {
+            for chunk in slice[offset..offset + styles_len].chunks_exact(10) {
                 styles.push(CellStyle {
                     fg: Rgb {
                         r: chunk[0],
@@ -671,6 +687,8 @@ impl Terminal {
                     },
                     flags: chunk[6],
                     color_flags: chunk[7],
+                    fg_palette_idx: chunk[8],
+                    bg_palette_idx: chunk[9],
                 });
             }
             offset += styles_len;

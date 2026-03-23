@@ -67,12 +67,17 @@ impl GhosttyBackend {
         );
     }
 
-    fn color_from_flags(&self, r: u8, g: u8, b: u8, color_flags: u8, is_fg: bool) -> Color {
+    fn color_from_flags(&self, r: u8, g: u8, b: u8, color_flags: u8, palette_idx: u8, is_fg: bool) -> Color {
         let default_bit = if is_fg { 0x01 } else { 0x02 };
         if color_flags & default_bit != 0 {
             Color::Default
         } else {
-            Color::Rgb(r, g, b)
+            let palette_bit = if is_fg { 0x04 } else { 0x08 };
+            if color_flags & palette_bit != 0 {
+                Color::Indexed(palette_idx)
+            } else {
+                Color::Rgb(r, g, b)
+            }
         }
     }
 
@@ -123,8 +128,8 @@ impl GhosttyBackend {
 
     fn make_cell_from_style(&self, c: char, style: Option<&ghostty_vt::CellStyle>) -> Cell {
         let (fg, bg, attrs, ul_style) = if let Some(s) = style {
-            let fg = self.color_from_flags(s.fg.r, s.fg.g, s.fg.b, s.color_flags, true);
-            let bg = self.color_from_flags(s.bg.r, s.bg.g, s.bg.b, s.color_flags, false);
+            let fg = self.color_from_flags(s.fg.r, s.fg.g, s.fg.b, s.color_flags, s.fg_palette_idx, true);
+            let bg = self.color_from_flags(s.bg.r, s.bg.g, s.bg.b, s.color_flags, s.bg_palette_idx, false);
 
             let mut attrs = CellAttrs::empty();
             if s.flags & 0x02 != 0 {
@@ -184,8 +189,8 @@ impl GhosttyBackend {
             .enumerate()
             .map(|(col_idx, cell_data)| {
                 let col = col_idx as u16;
-                let fg = self.color_from_flags(cell_data.fg.r, cell_data.fg.g, cell_data.fg.b, cell_data.color_flags, true);
-                let bg = self.color_from_flags(cell_data.bg.r, cell_data.bg.g, cell_data.bg.b, cell_data.color_flags, false);
+                let fg = self.color_from_flags(cell_data.fg.r, cell_data.fg.g, cell_data.fg.b, cell_data.color_flags, cell_data.fg_palette_idx, true);
+                let bg = self.color_from_flags(cell_data.bg.r, cell_data.bg.g, cell_data.bg.b, cell_data.color_flags, cell_data.bg_palette_idx, false);
 
                 let mut attrs = CellAttrs::empty();
                 if cell_data.flags & 0x02 != 0 {
@@ -373,8 +378,8 @@ impl VtBackend for GhosttyBackend {
 
         let cell_data = self.terminal.get_cell_at(row as u16, col);
 
-        let fg = self.color_from_flags(cell_data.fg.r, cell_data.fg.g, cell_data.fg.b, cell_data.color_flags, true);
-        let bg = self.color_from_flags(cell_data.bg.r, cell_data.bg.g, cell_data.bg.b, cell_data.color_flags, false);
+        let fg = self.color_from_flags(cell_data.fg.r, cell_data.fg.g, cell_data.fg.b, cell_data.color_flags, cell_data.fg_palette_idx, true);
+        let bg = self.color_from_flags(cell_data.bg.r, cell_data.bg.g, cell_data.bg.b, cell_data.color_flags, cell_data.bg_palette_idx, false);
 
         let mut attrs = CellAttrs::empty();
         if cell_data.flags & 0x02 != 0 {
@@ -707,8 +712,8 @@ impl VtBackend for GhosttyBackend {
 
                 for (col_idx, cell_data) in row_cells.iter().enumerate() {
                     let col = col_idx as u16;
-                    let fg = self.color_from_flags(cell_data.fg.r, cell_data.fg.g, cell_data.fg.b, cell_data.color_flags, true);
-                    let bg = self.color_from_flags(cell_data.bg.r, cell_data.bg.g, cell_data.bg.b, cell_data.color_flags, false);
+                    let fg = self.color_from_flags(cell_data.fg.r, cell_data.fg.g, cell_data.fg.b, cell_data.color_flags, cell_data.fg_palette_idx, true);
+                    let bg = self.color_from_flags(cell_data.bg.r, cell_data.bg.g, cell_data.bg.b, cell_data.color_flags, cell_data.bg_palette_idx, false);
 
                     let mut attrs = CellAttrs::empty();
                     if cell_data.flags & 0x02 != 0 {

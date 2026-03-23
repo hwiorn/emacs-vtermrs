@@ -314,6 +314,8 @@ const CellStyle = extern struct {
     // bit 2: fg is palette index (1) or RGB (0) - if not default
     // bit 3: bg is palette index (1) or RGB (0) - if not default
     color_flags: u8,
+    fg_palette_idx: u8,
+    bg_palette_idx: u8,
 };
 
 const StyleResult = struct {
@@ -325,6 +327,8 @@ const StyleResult = struct {
     bg_b: u8,
     flags: u8,
     color_flags: u8,
+    fg_palette_idx: u8,
+    bg_palette_idx: u8,
 };
 
 fn resolveStyle(
@@ -372,8 +376,19 @@ fn resolveStyle(
         if (bg_is_palette) color_flags |= 0x08;
     }
 
+    // Extract palette indices
+    var fg_palette_idx: u8 = if (s.fg_color == .palette) s.fg_color.palette else 0;
+    var bg_palette_idx: u8 = if (s.bg_color == .palette) s.bg_color.palette else 0;
+
+    if (s.flags.inverse) {
+        const tmp_idx = fg_palette_idx;
+        fg_palette_idx = bg_palette_idx;
+        bg_palette_idx = tmp_idx;
+    }
+
     if (s.flags.invisible) {
         fg = bg;
+        fg_palette_idx = bg_palette_idx;
         // fg inherits bg's color type
         color_flags = (color_flags & 0xF0) | ((color_flags >> 1) & 0x01) | ((color_flags >> 1) & 0x04);
     }
@@ -391,6 +406,8 @@ fn resolveStyle(
         .bg_b = bg.b,
         .flags = flags,
         .color_flags = color_flags,
+        .fg_palette_idx = fg_palette_idx,
+        .bg_palette_idx = bg_palette_idx,
     };
 }
 
@@ -433,6 +450,8 @@ const CellData = extern struct {
     // bit 3: bg is palette index (1) or RGB (0) - if not default
     // bits 4-7: reserved
     color_flags: u8,
+    fg_palette_idx: u8,
+    bg_palette_idx: u8,
 };
 
 export fn ghostty_vt_terminal_get_cell_at(
@@ -452,6 +471,8 @@ export fn ghostty_vt_terminal_get_cell_at(
         .bg_b = 0,
         .flags = 0,
         .color_flags = 0x03, // fg and bg are default
+        .fg_palette_idx = 0,
+        .bg_palette_idx = 0,
     };
 
     if (terminal_ptr == null) return empty;
@@ -488,6 +509,8 @@ export fn ghostty_vt_terminal_get_cell_at(
         .bg_b = style_rec.bg_b,
         .flags = style_rec.flags,
         .color_flags = style_rec.color_flags,
+        .fg_palette_idx = style_rec.fg_palette_idx,
+        .bg_palette_idx = style_rec.bg_palette_idx,
     };
 }
 
@@ -543,6 +566,10 @@ export fn ghostty_vt_terminal_get_cells_batch(
                 const fg_is_palette = s.fg_color == .palette;
                 const bg_is_palette = s.bg_color == .palette;
 
+                // Extract palette indices
+                var fg_pidx: u8 = if (s.fg_color == .palette) s.fg_color.palette else 0;
+                var bg_pidx: u8 = if (s.bg_color == .palette) s.bg_color.palette else 0;
+
                 var flags: u8 = 0;
                 if (s.flags.inverse) flags |= 0x01;
                 if (s.flags.bold) flags |= 0x02;
@@ -556,6 +583,9 @@ export fn ghostty_vt_terminal_get_cells_batch(
                     const tmp = fg;
                     fg = bg;
                     bg = tmp;
+                    const tmp_idx = fg_pidx;
+                    fg_pidx = bg_pidx;
+                    bg_pidx = tmp_idx;
                     // Swap color type flags
                     if (bg_is_default) color_flags |= 0x01;
                     if (fg_is_default) color_flags |= 0x02;
@@ -570,6 +600,7 @@ export fn ghostty_vt_terminal_get_cells_batch(
 
                 if (s.flags.invisible) {
                     fg = bg;
+                    fg_pidx = bg_pidx;
                     color_flags = (color_flags & 0xF0) | ((color_flags >> 1) & 0x01) | ((color_flags >> 1) & 0x04);
                 }
 
@@ -588,6 +619,8 @@ export fn ghostty_vt_terminal_get_cells_batch(
                     .bg_b = bg.b,
                     .flags = flags,
                     .color_flags = color_flags,
+                    .fg_palette_idx = fg_pidx,
+                    .bg_palette_idx = bg_pidx,
                 };
                 idx += 1;
             }
@@ -604,6 +637,8 @@ export fn ghostty_vt_terminal_get_cells_batch(
                     .bg_b = default_bg.b,
                     .flags = 0,
                     .color_flags = 0x03, // fg and bg are default
+                    .fg_palette_idx = 0,
+                    .bg_palette_idx = 0,
                 };
             }
         } else {
@@ -621,6 +656,8 @@ export fn ghostty_vt_terminal_get_cells_batch(
                     .bg_b = default_bg.b,
                     .flags = 0,
                     .color_flags = 0x03, // fg and bg are default
+                    .fg_palette_idx = 0,
+                    .bg_palette_idx = 0,
                 };
             }
         }
@@ -689,6 +726,8 @@ export fn ghostty_vt_terminal_dump_viewport_row_cell_styles(
                 .bg_b = style_rec.bg_b,
                 .flags = style_rec.flags,
                 .color_flags = style_rec.color_flags,
+                .fg_palette_idx = style_rec.fg_palette_idx,
+                .bg_palette_idx = style_rec.bg_palette_idx,
             };
             idx += 1;
         }
@@ -703,6 +742,8 @@ export fn ghostty_vt_terminal_dump_viewport_row_cell_styles(
                 .bg_b = default_bg.b,
                 .flags = 0,
                 .color_flags = 0x03,
+                .fg_palette_idx = 0,
+                .bg_palette_idx = 0,
             };
         }
     } else {
@@ -717,6 +758,8 @@ export fn ghostty_vt_terminal_dump_viewport_row_cell_styles(
                 .bg_b = default_bg.b,
                 .flags = 0,
                 .color_flags = 0x03,
+                .fg_palette_idx = 0,
+                .bg_palette_idx = 0,
             };
         }
     }
@@ -984,6 +1027,8 @@ export fn ghostty_vt_terminal_dump_scrollback_row_cell_styles(
                 .bg_b = style_rec.bg_b,
                 .flags = style_rec.flags,
                 .color_flags = style_rec.color_flags,
+                .fg_palette_idx = style_rec.fg_palette_idx,
+                .bg_palette_idx = style_rec.bg_palette_idx,
             };
             idx += 1;
         }
@@ -997,6 +1042,8 @@ export fn ghostty_vt_terminal_dump_scrollback_row_cell_styles(
                 .bg_b = default_bg.b,
                 .flags = 0,
                 .color_flags = 0x03,
+                .fg_palette_idx = 0,
+                .bg_palette_idx = 0,
             };
         }
     } else {
@@ -1010,6 +1057,8 @@ export fn ghostty_vt_terminal_dump_scrollback_row_cell_styles(
                 .bg_b = default_bg.b,
                 .flags = 0,
                 .color_flags = 0x03,
+                .fg_palette_idx = 0,
+                .bg_palette_idx = 0,
             };
         }
     }
@@ -1098,6 +1147,8 @@ export fn ghostty_vt_terminal_dump_viewport_row_combined(
                 .bg_b = style_rec.bg_b,
                 .flags = style_rec.flags,
                 .color_flags = style_rec.color_flags,
+                .fg_palette_idx = style_rec.fg_palette_idx,
+                .bg_palette_idx = style_rec.bg_palette_idx,
             };
             idx += 1;
         }
@@ -1111,6 +1162,8 @@ export fn ghostty_vt_terminal_dump_viewport_row_combined(
                 .bg_b = default_bg.b,
                 .flags = 0,
                 .color_flags = 0x03,
+                .fg_palette_idx = 0,
+                .bg_palette_idx = 0,
             };
         }
     } else {
@@ -1125,6 +1178,8 @@ export fn ghostty_vt_terminal_dump_viewport_row_combined(
                 .bg_b = default_bg.b,
                 .flags = 0,
                 .color_flags = 0x03,
+                .fg_palette_idx = 0,
+                .bg_palette_idx = 0,
             };
         }
     }
@@ -1145,7 +1200,7 @@ export fn ghostty_vt_terminal_dump_viewport_rows_batch(
     const row_count = end_row - start_row;
 
     // Estimate buffer size: 2 (row_count) + rows * (2 + max_text + 2 + styles)
-    const estimated_size = 2 + @as(usize, row_count) * (2 + cols * 4 + 2 + cols * 8);
+    const estimated_size = 2 + @as(usize, row_count) * (2 + cols * 4 + 2 + cols * 10);
     var buffer = std.ArrayList(u8).initCapacity(alloc, estimated_size) catch return .{ .ptr = null, .len = 0 };
     defer buffer.deinit(alloc);
 
@@ -1197,17 +1252,17 @@ export fn ghostty_vt_terminal_dump_viewport_rows_batch(
                 if (idx >= cols) break;
                 const style_rec = resolveStyle(handle, pin, cell);
 
-                buffer.appendSlice(alloc, &[_]u8{ style_rec.fg_r, style_rec.fg_g, style_rec.fg_b, style_rec.bg_r, style_rec.bg_g, style_rec.bg_b, style_rec.flags, style_rec.color_flags }) catch return .{ .ptr = null, .len = 0 };
+                buffer.appendSlice(alloc, &[_]u8{ style_rec.fg_r, style_rec.fg_g, style_rec.fg_b, style_rec.bg_r, style_rec.bg_g, style_rec.bg_b, style_rec.flags, style_rec.color_flags, style_rec.fg_palette_idx, style_rec.bg_palette_idx }) catch return .{ .ptr = null, .len = 0 };
                 idx += 1;
             }
             // Fill remaining cells
             while (idx < cols) : (idx += 1) {
-                buffer.appendSlice(alloc, &[_]u8{ default_fg.r, default_fg.g, default_fg.b, default_bg.r, default_bg.g, default_bg.b, 0, 0x03 }) catch return .{ .ptr = null, .len = 0 };
+                buffer.appendSlice(alloc, &[_]u8{ default_fg.r, default_fg.g, default_fg.b, default_bg.r, default_bg.g, default_bg.b, 0, 0x03, 0, 0 }) catch return .{ .ptr = null, .len = 0 };
             }
         } else {
             var idx: usize = 0;
             while (idx < cols) : (idx += 1) {
-                buffer.appendSlice(alloc, &[_]u8{ default_fg.r, default_fg.g, default_fg.b, default_bg.r, default_bg.g, default_bg.b, 0, 0x03 }) catch return .{ .ptr = null, .len = 0 };
+                buffer.appendSlice(alloc, &[_]u8{ default_fg.r, default_fg.g, default_fg.b, default_bg.r, default_bg.g, default_bg.b, 0, 0x03, 0, 0 }) catch return .{ .ptr = null, .len = 0 };
             }
         }
     }
