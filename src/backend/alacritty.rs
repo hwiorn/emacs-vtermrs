@@ -14,7 +14,7 @@ use alacritty_terminal::index::{Column, Line, Point};
 #[cfg(feature = "backend-alacritty")]
 use alacritty_terminal::term::cell::Flags;
 #[cfg(feature = "backend-alacritty")]
-use alacritty_terminal::term::{Config, Term};
+use alacritty_terminal::term::{Config, Term, TermDamage};
 #[cfg(feature = "backend-alacritty")]
 use alacritty_terminal::vte::ansi::Processor;
 #[cfg(feature = "backend-alacritty")]
@@ -55,19 +55,33 @@ impl Dimensions for TermSize {
     }
 }
 
-/// Void event listener that discards all events
+/// Shared event listener that captures title changes via interior mutability
 #[cfg(feature = "backend-alacritty")]
-#[derive(Debug, Clone, Copy)]
-struct VoidListener;
+#[derive(Debug, Clone)]
+struct SharedListener {
+    title: Arc<RwLock<Option<String>>>,
+}
 
 #[cfg(feature = "backend-alacritty")]
-impl alacritty_terminal::event::EventListener for VoidListener {
-    fn send_event(&self, _event: alacritty_terminal::event::Event) {}
+impl alacritty_terminal::event::EventListener for SharedListener {
+    fn send_event(&self, event: alacritty_terminal::event::Event) {
+        match event {
+            alacritty_terminal::event::Event::Title(title) => {
+                *self.title.write() = Some(title);
+            }
+            alacritty_terminal::event::Event::ResetTitle => {
+                *self.title.write() = None;
+            }
+            _ => {}
+        }
+    }
 }
 
 pub struct AlacrittyBackend {
     #[cfg(feature = "backend-alacritty")]
-    term: Arc<RwLock<Term<VoidListener>>>,
+    term: Arc<RwLock<Term<SharedListener>>>,
+    #[cfg(feature = "backend-alacritty")]
+    listener: SharedListener,
     #[cfg(feature = "backend-alacritty")]
     parser: RwLock<Processor>,
     rows: u16,
@@ -75,7 +89,7 @@ pub struct AlacrittyBackend {
     #[cfg(feature = "backend-alacritty")]
     output_buffer: Vec<u8>,
     #[cfg(feature = "backend-alacritty")]
-    is_invalidated: bool,
+    damage: Option<DamageRegion>,
     #[cfg(feature = "backend-alacritty")]
     event_tx: Option<EventSender>,
     #[cfg(feature = "backend-alacritty")]
@@ -91,11 +105,11 @@ impl AlacrittyBackend {
     }
 
     pub fn is_invalidated(&self) -> bool {
-        self.is_invalidated
+        self.damage.is_some()
     }
 
     pub fn clear_invalidated(&mut self) {
-        self.is_invalidated = false;
+        self.damage = None;
     }
 
     fn convert_color(color: &alacritty_terminal::vte::ansi::Color) -> Color {
@@ -156,6 +170,12 @@ impl AlacrittyBackend {
         if flags.contains(Flags::INVERSE) {
             attrs |= CellAttrs::REVERSE;
         }
+        if flags.contains(Flags::DIM) {
+            attrs |= CellAttrs::DIM;
+        }
+        if flags.contains(Flags::HIDDEN) {
+            attrs |= CellAttrs::CONCEAL;
+        }
 
         attrs
     }
@@ -209,6 +229,8 @@ impl AlacrittyBackend {
             char_count = 0;
         }
 
+        let underline_color = cell.underline_color().map(|c| Self::convert_color(&c));
+
         Cell {
             chars,
             char_count,
@@ -217,7 +239,7 @@ impl AlacrittyBackend {
             bg,
             attrs,
             underline_style,
-            underline_color: None,
+            underline_color,
         }
     }
 }
@@ -227,15 +249,23 @@ impl VtBackend for AlacrittyBackend {
     fn new(rows: u16, cols: u16) -> Result<Self> {
         let size = TermSize::new(cols as usize, rows as usize);
         let config = Config::default();
-        let term = Term::new(config, &size, VoidListener);
+        let listener = SharedListener {
+            title: Arc::new(RwLock::new(None)),
+        };
+        let term = Term::new(config, &size, listener.clone());
 
         Ok(Self {
             term: Arc::new(RwLock::new(term)),
+            listener,
             parser: RwLock::new(Processor::new()),
             rows,
             cols,
             output_buffer: Vec::with_capacity(256),
-            is_invalidated: true,
+            damage: Some(DamageRegion {
+                start_row: 0,
+                end_row: rows,
+                is_full_redraw: true,
+            }),
             event_tx: None,
             prev_scrollback_len: 0,
             prev_alt_screen: false,
@@ -269,9 +299,13 @@ impl VtBackend for AlacrittyBackend {
                         cells.push(Self::cell_from_alacritty(cell));
                     }
 
+                    // Check WRAPLINE flag on the last column of this line
+                    let last_col_point = Point::new(line, Column(cols.saturating_sub(1)));
+                    let wrapped = grid[last_col_point].flags.contains(Flags::WRAPLINE);
+
                     lines_to_send.push(ScrollbackLine {
                         cells,
-                        wrapped: false,
+                        wrapped,
                     });
                 }
 
@@ -291,7 +325,66 @@ impl VtBackend for AlacrittyBackend {
             self.prev_alt_screen = current_alt_screen;
         }
 
-        self.is_invalidated = true;
+        // Collect per-line damage from alacritty's damage tracking API.
+        {
+            let mut term = self.term.write();
+            let new_damage = match term.damage() {
+                TermDamage::Full => DamageRegion {
+                    start_row: 0,
+                    end_row: self.rows,
+                    is_full_redraw: true,
+                },
+                TermDamage::Partial(iter) => {
+                    let mut start_row = u16::MAX;
+                    let mut end_row: u16 = 0;
+                    let mut any_damaged = false;
+                    for bounds in iter {
+                        let line = bounds.line as u16;
+                        if line < start_row {
+                            start_row = line;
+                        }
+                        if line + 1 > end_row {
+                            end_row = line + 1;
+                        }
+                        any_damaged = true;
+                    }
+                    if any_damaged {
+                        DamageRegion {
+                            start_row,
+                            end_row: end_row.min(self.rows),
+                            is_full_redraw: false,
+                        }
+                    } else {
+                        DamageRegion::default()
+                    }
+                }
+            };
+            term.reset_damage();
+
+            // Merge with any existing damage (e.g. from a previous uncleared damage).
+            self.damage = Some(match self.damage.take() {
+                None => new_damage,
+                Some(prev) => {
+                    if prev.is_full_redraw || new_damage.is_full_redraw {
+                        DamageRegion {
+                            start_row: 0,
+                            end_row: self.rows,
+                            is_full_redraw: true,
+                        }
+                    } else if new_damage.start_row == new_damage.end_row {
+                        // new_damage is empty (no damage), keep previous
+                        prev
+                    } else {
+                        DamageRegion {
+                            start_row: prev.start_row.min(new_damage.start_row),
+                            end_row: prev.end_row.max(new_damage.end_row),
+                            is_full_redraw: false,
+                        }
+                    }
+                }
+            });
+        }
+
         Ok(())
     }
 
@@ -348,7 +441,12 @@ impl VtBackend for AlacrittyBackend {
         let size = TermSize::new(cols as usize, rows as usize);
         let mut term = self.term.write();
         term.resize(size);
-        self.is_invalidated = true;
+        term.reset_damage();
+        self.damage = Some(DamageRegion {
+            start_row: 0,
+            end_row: rows,
+            is_full_redraw: true,
+        });
 
         Ok(())
     }
@@ -378,7 +476,7 @@ impl VtBackend for AlacrittyBackend {
     }
 
     fn get_title(&self) -> Option<String> {
-        None
+        self.listener.title.read().clone()
     }
 
     fn get_directory(&self) -> Option<String> {
@@ -386,19 +484,11 @@ impl VtBackend for AlacrittyBackend {
     }
 
     fn get_damage(&self) -> DamageRegion {
-        if self.is_invalidated {
-            DamageRegion {
-                start_row: 0,
-                end_row: self.rows,
-                is_full_redraw: true,
-            }
-        } else {
-            DamageRegion::default()
-        }
+        self.damage.clone().unwrap_or_default()
     }
 
     fn clear_damage(&mut self) {
-        self.is_invalidated = false;
+        self.damage = None;
     }
 
     fn is_alt_screen(&self) -> bool {
@@ -442,66 +532,111 @@ impl VtBackend for AlacrittyBackend {
         use alacritty_terminal::term::TermMode;
 
         let app_cursor = self.term.read().mode().contains(TermMode::APP_CURSOR);
+        let shift = modifiers.contains(Modifiers::SHIFT);
+        let alt = modifiers.contains(Modifiers::ALT);
+        let ctrl = modifiers.contains(Modifiers::CTRL);
+        let mod_param: u8 = 1 + (shift as u8) + (alt as u8 * 2) + (ctrl as u8 * 4);
+        let has_csi_mod = mod_param > 1;
 
-        let base_seq: &[u8] = match key {
-            TermKey::Enter => b"\r",
-            TermKey::Tab => b"\t",
-            TermKey::Backspace => b"\x7f",
-            TermKey::Escape => b"\x1b",
-            TermKey::Up if app_cursor => b"\x1bOA",
-            TermKey::Down if app_cursor => b"\x1bOB",
-            TermKey::Right if app_cursor => b"\x1bOC",
-            TermKey::Left if app_cursor => b"\x1bOD",
-            TermKey::Up => b"\x1b[A",
-            TermKey::Down => b"\x1b[B",
-            TermKey::Right => b"\x1b[C",
-            TermKey::Left => b"\x1b[D",
-            TermKey::Insert => b"\x1b[2~",
-            TermKey::Delete => b"\x1b[3~",
-            TermKey::Home if app_cursor => b"\x1bOH",
-            TermKey::End if app_cursor => b"\x1bOF",
-            TermKey::Home => b"\x1b[H",
-            TermKey::End => b"\x1b[F",
-            TermKey::PageUp => b"\x1b[5~",
-            TermKey::PageDown => b"\x1b[6~",
-            TermKey::Function(1) => b"\x1bOP",
-            TermKey::Function(2) => b"\x1bOQ",
-            TermKey::Function(3) => b"\x1bOR",
-            TermKey::Function(4) => b"\x1bOS",
-            TermKey::Function(5) => b"\x1b[15~",
-            TermKey::Function(6) => b"\x1b[17~",
-            TermKey::Function(7) => b"\x1b[18~",
-            TermKey::Function(8) => b"\x1b[19~",
-            TermKey::Function(9) => b"\x1b[20~",
-            TermKey::Function(10) => b"\x1b[21~",
-            TermKey::Function(11) => b"\x1b[23~",
-            TermKey::Function(12) => b"\x1b[24~",
-            TermKey::Keypad(0) => b"\x1bOp",
-            TermKey::Keypad(1) => b"\x1bOq",
-            TermKey::Keypad(2) => b"\x1bOr",
-            TermKey::Keypad(3) => b"\x1bOs",
-            TermKey::Keypad(4) => b"\x1bOt",
-            TermKey::Keypad(5) => b"\x1bOu",
-            TermKey::Keypad(6) => b"\x1bOv",
-            TermKey::Keypad(7) => b"\x1bOw",
-            TermKey::Keypad(8) => b"\x1bOx",
-            TermKey::Keypad(9) => b"\x1bOy",
-            TermKey::KeypadPlus => b"\x1bOk",
-            TermKey::KeypadMinus => b"\x1bOm",
-            TermKey::KeypadMult => b"\x1bOj",
-            TermKey::KeypadDivide => b"\x1bOo",
-            TermKey::KeypadEqual => b"\x1bOX",
-            TermKey::KeypadPeriod => b"\x1bOn",
-            TermKey::KeypadComma => b"\x1bOl",
-            TermKey::KeypadEnter => b"\x1bOM",
-            _ => return,
-        };
-
-        if modifiers.contains(Modifiers::ALT) && !base_seq.starts_with(b"\x1b") {
-            self.output_buffer.push(0x1b);
+        // Simple keys (no modifier encoding)
+        match key {
+            TermKey::Enter => { self.output_buffer.push(0x0d); return; }
+            TermKey::Tab => { self.output_buffer.push(0x09); return; }
+            TermKey::Backspace => { self.output_buffer.push(0x7f); return; }
+            TermKey::Escape => { self.output_buffer.push(0x1b); return; }
+            _ => {}
         }
 
-        self.output_buffer.extend_from_slice(base_seq);
+        // Arrow/Home/End: DECCKM + CSI modifier encoding
+        match key {
+            TermKey::Up | TermKey::Down | TermKey::Right | TermKey::Left
+            | TermKey::Home | TermKey::End => {
+                let ch = match key {
+                    TermKey::Up => 'A', TermKey::Down => 'B',
+                    TermKey::Right => 'C', TermKey::Left => 'D',
+                    TermKey::Home => 'H', TermKey::End => 'F',
+                    _ => unreachable!(),
+                };
+                if has_csi_mod {
+                    self.output_buffer.extend_from_slice(
+                        format!("\x1b[1;{}{}", mod_param, ch).as_bytes(),
+                    );
+                } else if app_cursor {
+                    self.output_buffer.extend_from_slice(&[0x1b, b'O', ch as u8]);
+                } else {
+                    self.output_buffer.extend_from_slice(&[0x1b, b'[', ch as u8]);
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        // Tilde keys: Insert/Delete/PageUp/PageDown with modifier encoding
+        match key {
+            TermKey::Insert | TermKey::Delete | TermKey::PageUp | TermKey::PageDown => {
+                let num = match key {
+                    TermKey::Insert => 2, TermKey::Delete => 3,
+                    TermKey::PageUp => 5, TermKey::PageDown => 6,
+                    _ => unreachable!(),
+                };
+                if has_csi_mod {
+                    self.output_buffer.extend_from_slice(
+                        format!("\x1b[{};{}~", num, mod_param).as_bytes(),
+                    );
+                } else {
+                    self.output_buffer.extend_from_slice(
+                        format!("\x1b[{}~", num).as_bytes(),
+                    );
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        // Function keys F1-F20 with modifier encoding
+        if let TermKey::Function(n) = key {
+            let (code, is_ss3) = match n {
+                1 => (0, true), 2 => (1, true), 3 => (2, true), 4 => (3, true),
+                5 => (15, false), 6 => (17, false), 7 => (18, false), 8 => (19, false),
+                9 => (20, false), 10 => (21, false), 11 => (23, false), 12 => (24, false),
+                13 => (25, false), 14 => (26, false), 15 => (28, false), 16 => (29, false),
+                17 => (31, false), 18 => (32, false), 19 => (33, false), 20 => (34, false),
+                _ => return,
+            };
+            if is_ss3 && !has_csi_mod {
+                let ch = b"PQRS"[code as usize];
+                self.output_buffer.extend_from_slice(&[0x1b, b'O', ch]);
+            } else if is_ss3 && has_csi_mod {
+                let ch = b"PQRS"[code as usize];
+                self.output_buffer.extend_from_slice(
+                    format!("\x1b[1;{}{}", mod_param, ch as char).as_bytes(),
+                );
+            } else if has_csi_mod {
+                self.output_buffer.extend_from_slice(
+                    format!("\x1b[{};{}~", code, mod_param).as_bytes(),
+                );
+            } else {
+                self.output_buffer.extend_from_slice(
+                    format!("\x1b[{}~", code).as_bytes(),
+                );
+            }
+            return;
+        }
+
+        // Keypad keys (no modifier encoding)
+        let kp_seq: &[u8] = match key {
+            TermKey::Keypad(0) => b"\x1bOp", TermKey::Keypad(1) => b"\x1bOq",
+            TermKey::Keypad(2) => b"\x1bOr", TermKey::Keypad(3) => b"\x1bOs",
+            TermKey::Keypad(4) => b"\x1bOt", TermKey::Keypad(5) => b"\x1bOu",
+            TermKey::Keypad(6) => b"\x1bOv", TermKey::Keypad(7) => b"\x1bOw",
+            TermKey::Keypad(8) => b"\x1bOx", TermKey::Keypad(9) => b"\x1bOy",
+            TermKey::KeypadPlus => b"\x1bOk", TermKey::KeypadMinus => b"\x1bOm",
+            TermKey::KeypadMult => b"\x1bOj", TermKey::KeypadDivide => b"\x1bOo",
+            TermKey::KeypadEqual => b"\x1bOX", TermKey::KeypadPeriod => b"\x1bOn",
+            TermKey::KeypadComma => b"\x1bOl", TermKey::KeypadEnter => b"\x1bOM",
+            _ => return,
+        };
+        self.output_buffer.extend_from_slice(kp_seq);
     }
 
     fn keyboard_start_paste(&mut self) {

@@ -1438,6 +1438,20 @@ impl BatchRenderer {
             props.push(env.intern("t")?);
         }
 
+        if attrs.contains(CellAttrs::DIM) && !attrs.contains(CellAttrs::BOLD) {
+            props.push(env.intern(":weight")?);
+            props.push(env.intern("light")?);
+        }
+
+        if attrs.contains(CellAttrs::CONCEAL) {
+            props.push(env.intern(":foreground")?);
+            if let Some(bg_val) = self.color_to_value(env, bg)? {
+                props.push(bg_val);
+            } else {
+                props.push(env.intern("unspecified")?);
+            }
+        }
+
         if props.is_empty() {
             return env.intern("nil");
         }
@@ -1541,6 +1555,15 @@ impl BatchRenderer {
         }
         if attrs.contains(CellAttrs::REVERSE) {
             parts.push(":inverse-video t".to_string());
+        }
+        if attrs.contains(CellAttrs::DIM) && !attrs.contains(CellAttrs::BOLD) {
+            parts.push(":weight light".to_string());
+        }
+        if attrs.contains(CellAttrs::CONCEAL) {
+            if let Some(bg_str) = Self::color_to_string_static(bg) {
+                // Hide text by making foreground match background
+                parts.push(format!(":foreground \"{}\"", bg_str));
+            }
         }
 
         parts.join(" ")

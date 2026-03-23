@@ -142,6 +142,12 @@ impl GhosttyBackend {
             if s.flags & 0x40 != 0 {
                 attrs |= CellAttrs::STRIKE;
             }
+            if s.flags & 0x10 != 0 {
+                attrs |= CellAttrs::DIM;
+            }
+            if s.flags & 0x20 != 0 {
+                attrs |= CellAttrs::CONCEAL;
+            }
 
             (fg, bg, attrs, Self::underline_from_flags(s.color_flags))
         } else {
@@ -175,7 +181,9 @@ impl GhosttyBackend {
 
         cells_data
             .into_iter()
-            .map(|cell_data| {
+            .enumerate()
+            .map(|(col_idx, cell_data)| {
+                let col = col_idx as u16;
                 let fg = self.color_from_flags(cell_data.fg.r, cell_data.fg.g, cell_data.fg.b, cell_data.color_flags, true);
                 let bg = self.color_from_flags(cell_data.bg.r, cell_data.bg.g, cell_data.bg.b, cell_data.color_flags, false);
 
@@ -195,20 +203,34 @@ impl GhosttyBackend {
                 if cell_data.flags & 0x40 != 0 {
                     attrs |= CellAttrs::STRIKE;
                 }
+                if cell_data.flags & 0x10 != 0 {
+                    attrs |= CellAttrs::DIM;
+                }
+                if cell_data.flags & 0x20 != 0 {
+                    attrs |= CellAttrs::CONCEAL;
+                }
 
+                let underline_color = self.terminal.get_cell_underline_color(row, col)
+                    .map(|(r, g, b)| Color::Rgb(r, g, b));
+
+                let extra_cps = self.terminal.get_cell_grapheme(row, col);
                 let mut chars = ['\0'; 6];
                 chars[0] = cell_data.char;
+                let mut char_count: u8 = if cell_data.char == '\0' { 0 } else { 1 };
+                for (i, cp) in extra_cps.iter().enumerate().take(5) {
+                    chars[1 + i] = *cp;
+                    char_count += 1;
+                }
 
                 Cell {
                     chars,
-                    // Fix #18b: char_count=0 for null chars
-                    char_count: if cell_data.char == '\0' { 0 } else { 1 },
+                    char_count,
                     width: cell_data.width,
                     fg,
                     bg,
                     attrs,
                     underline_style: Self::underline_from_flags(cell_data.color_flags),
-                    underline_color: None,
+                    underline_color,
                 }
             })
             .collect()
@@ -306,9 +328,12 @@ impl VtBackend for GhosttyBackend {
                     cells.push(Cell::new(' '));
                 }
 
+                // Row 0 in viewport is the line about to scroll off.
+                // If it was wrapped, the scrollback line is a continuation.
+                let wrapped = self.terminal.row_is_wrapped(0);
                 let line = ScrollbackLine {
                     cells,
-                    wrapped: false,
+                    wrapped,
                 };
 
                 if let Some(ref tx) = self.event_tx {
@@ -367,19 +392,34 @@ impl VtBackend for GhosttyBackend {
         if cell_data.flags & 0x40 != 0 {
             attrs |= CellAttrs::STRIKE;
         }
+        if cell_data.flags & 0x10 != 0 {
+            attrs |= CellAttrs::DIM;
+        }
+        if cell_data.flags & 0x20 != 0 {
+            attrs |= CellAttrs::CONCEAL;
+        }
 
+        let underline_color = self.terminal.get_cell_underline_color(row as u16, col)
+            .map(|(r, g, b)| Color::Rgb(r, g, b));
+
+        let extra_cps = self.terminal.get_cell_grapheme(row as u16, col);
         let mut chars = ['\0'; 6];
         chars[0] = cell_data.char;
+        let mut char_count: u8 = if cell_data.char == '\0' { 0 } else { 1 };
+        for (i, cp) in extra_cps.iter().enumerate().take(5) {
+            chars[1 + i] = *cp;
+            char_count += 1;
+        }
 
         Cell {
             chars,
-            char_count: 1,
+            char_count,
             width: cell_data.width,
             fg,
             bg,
             attrs,
             underline_style: Self::underline_from_flags(cell_data.color_flags),
-            underline_color: None,
+            underline_color,
         }
     }
 
@@ -431,11 +471,24 @@ impl VtBackend for GhosttyBackend {
     }
 
     fn get_title(&self) -> Option<String> {
-        None
+        self.terminal.get_title()
     }
 
     fn get_directory(&self) -> Option<String> {
-        None
+        self.terminal.get_pwd().and_then(|url| {
+            // OSC 7 sends "file://hostname/path" — extract just the path
+            if let Some(rest) = url.strip_prefix("file://") {
+                // Skip the hostname part (find the next '/')
+                if let Some(slash_pos) = rest.find('/') {
+                    Some(rest[slash_pos..].to_string())
+                } else {
+                    Some(rest.to_string())
+                }
+            } else {
+                // Not a file:// URL, return as-is
+                Some(url)
+            }
+        })
     }
 
     fn get_damage(&self) -> DamageRegion {
@@ -519,6 +572,14 @@ impl VtBackend for GhosttyBackend {
                 10 => "f10",
                 11 => "f11",
                 12 => "f12",
+                13 => "f13",
+                14 => "f14",
+                15 => "f15",
+                16 => "f16",
+                17 => "f17",
+                18 => "f18",
+                19 => "f19",
+                20 => "f20",
                 _ => return,
             },
             _ => return,
@@ -530,6 +591,24 @@ impl VtBackend for GhosttyBackend {
             alt: modifiers.contains(Modifiers::ALT),
             super_key: false,
         };
+
+        // DECCKM: In application cursor mode, unmodified arrow keys use SS3 sequences
+        let app_cursor = self.terminal.is_app_cursor_keys();
+        if app_cursor && !mods.shift && !mods.control && !mods.alt {
+            let ss3_char = match key {
+                TermKey::Up => Some('A'),
+                TermKey::Down => Some('B'),
+                TermKey::Right => Some('C'),
+                TermKey::Left => Some('D'),
+                TermKey::Home => Some('H'),
+                TermKey::End => Some('F'),
+                _ => None,
+            };
+            if let Some(ch) = ss3_char {
+                self.output_buffer.extend_from_slice(&[0x1b, b'O', ch as u8]);
+                return;
+            }
+        }
 
         if let Some(encoded) = encode_key_named(key_name, mods) {
             self.output_buffer.extend_from_slice(&encoded);
@@ -621,10 +700,13 @@ impl VtBackend for GhosttyBackend {
 
         cells_data
             .chunks(cols as usize)
-            .map(|row_cells| {
+            .enumerate()
+            .map(|(row_offset, row_cells)| {
+                let cur_row = start_row + row_offset as u16;
                 let mut result = Vec::with_capacity(row_cells.len());
 
-                for cell_data in row_cells.iter() {
+                for (col_idx, cell_data) in row_cells.iter().enumerate() {
+                    let col = col_idx as u16;
                     let fg = self.color_from_flags(cell_data.fg.r, cell_data.fg.g, cell_data.fg.b, cell_data.color_flags, true);
                     let bg = self.color_from_flags(cell_data.bg.r, cell_data.bg.g, cell_data.bg.b, cell_data.color_flags, false);
 
@@ -644,19 +726,34 @@ impl VtBackend for GhosttyBackend {
                     if cell_data.flags & 0x40 != 0 {
                         attrs |= CellAttrs::STRIKE;
                     }
+                    if cell_data.flags & 0x10 != 0 {
+                        attrs |= CellAttrs::DIM;
+                    }
+                    if cell_data.flags & 0x20 != 0 {
+                        attrs |= CellAttrs::CONCEAL;
+                    }
 
+                    let underline_color = self.terminal.get_cell_underline_color(cur_row, col)
+                        .map(|(r, g, b)| Color::Rgb(r, g, b));
+
+                    let extra_cps = self.terminal.get_cell_grapheme(cur_row, col);
                     let mut chars = ['\0'; 6];
                     chars[0] = cell_data.char;
+                    let mut char_count: u8 = if cell_data.char == '\0' { 0 } else { 1 };
+                    for (i, cp) in extra_cps.iter().enumerate().take(5) {
+                        chars[1 + i] = *cp;
+                        char_count += 1;
+                    }
 
                     result.push(Cell {
                         chars,
-                        char_count: if cell_data.char == '\0' { 0 } else { 1 },
+                        char_count,
                         width: cell_data.width,
                         fg,
                         bg,
                         attrs,
                         underline_style: Self::underline_from_flags(cell_data.color_flags),
-                        underline_color: None,
+                        underline_color,
                     });
                 }
                 result

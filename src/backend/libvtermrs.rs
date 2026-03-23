@@ -10,14 +10,16 @@ use libvterm_rs::{
     vterm_input_write, vterm_obtain_screen, vterm_obtain_state, vterm_screen_enable_altscreen,
     vterm_screen_flush_damage, vterm_screen_get_cell, vterm_screen_is_eol, vterm_screen_reset,
     vterm_screen_set_callbacks, vterm_screen_set_damage_merge, vterm_set_size, vterm_set_utf8,
-    vterm_state_set_default_colors, VTerm, VTermColor, VTermDamageSize, VTermPos, VTermProp,
-    VTermRect, VTermScreen, VTermScreenCallbacks, VTermScreenCell, VTermState, VTermValue,
+    vterm_state_get_lineinfo, vterm_state_set_default_colors, VTerm, VTermColor, VTermDamageSize,
+    VTermPos, VTermProp, VTermRect, VTermScreen, VTermScreenCallbacks, VTermScreenCell, VTermState,
+    VTermValue,
 };
 
 use crate::event::{EventSender, TermEvent};
 use crate::scrollback::ScrollbackLine;
 use parking_lot::RwLock;
 use std::os::raw::{c_int, c_void};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 #[cfg(feature = "backend-libvtermrs")]
 struct CallbackContext {
@@ -25,6 +27,9 @@ struct CallbackContext {
     event_tx: RwLock<Option<EventSender>>,
     vterm_state: *mut VTermState,
     cols: u16,
+    /// Counts sb_pushline calls within a single process_input call, to know which
+    /// source row is being pushed (row 0, 1, ... n-1). Reset before vterm_input_write.
+    sb_push_count: AtomicU32,
 }
 
 #[cfg(feature = "backend-libvtermrs")]
@@ -34,6 +39,7 @@ struct BackendState {
     is_invalidated: bool,
     scrollback: Vec<ScrollbackLine>,
     alt_screen: bool,
+    title: Option<String>,
 }
 
 #[cfg(feature = "backend-libvtermrs")]
@@ -139,7 +145,12 @@ impl LibvtermrsBackend {
         if attrs.blink() {
             cell_attrs |= CellAttrs::BLINK;
         }
-        // Note: conceal/invisible is not in CellAttrs bitflags
+        if attrs.dim() {
+            cell_attrs |= CellAttrs::DIM;
+        }
+        if attrs.conceal() {
+            cell_attrs |= CellAttrs::CONCEAL;
+        }
 
         let underline_style = match attrs.underline() {
             0 => UnderlineStyle::None,
@@ -151,6 +162,13 @@ impl LibvtermrsBackend {
             _ => UnderlineStyle::Single,
         };
 
+        let underline_color = if cell.underline_color_set {
+            let c = Self::convert_color(&cell.underline_color);
+            if matches!(c, Color::Default) { None } else { Some(c) }
+        } else {
+            None
+        };
+
         Cell {
             chars,
             char_count,
@@ -159,7 +177,7 @@ impl LibvtermrsBackend {
             bg: Self::convert_color(&cell.bg),
             attrs: cell_attrs,
             underline_style,
-            underline_color: None,
+            underline_color,
         }
     }
 
@@ -167,8 +185,12 @@ impl LibvtermrsBackend {
     fn key_to_bytes(key: TermKey, mods: Modifiers, app_cursor: bool) -> Vec<u8> {
         let mut result = Vec::new();
         let alt = mods.contains(Modifiers::ALT);
+        let shift = mods.contains(Modifiers::SHIFT);
+        let ctrl = mods.contains(Modifiers::CTRL);
+        let mod_param = 1 + (shift as u8) + (alt as u8) * 2 + (ctrl as u8) * 4;
+        let has_csi_mod = mod_param > 1;
 
-        if alt {
+        if alt && !has_csi_mod {
             result.push(0x1b);
         }
 
@@ -177,39 +199,54 @@ impl LibvtermrsBackend {
             TermKey::Tab => result.push(0x09),
             TermKey::Backspace => result.push(0x7f),
             TermKey::Escape => result.push(0x1b),
-            TermKey::Up if app_cursor => result.extend_from_slice(b"\x1bOA"),
-            TermKey::Down if app_cursor => result.extend_from_slice(b"\x1bOB"),
-            TermKey::Right if app_cursor => result.extend_from_slice(b"\x1bOC"),
-            TermKey::Left if app_cursor => result.extend_from_slice(b"\x1bOD"),
-            TermKey::Up => result.extend_from_slice(b"\x1b[A"),
-            TermKey::Down => result.extend_from_slice(b"\x1b[B"),
-            TermKey::Right => result.extend_from_slice(b"\x1b[C"),
-            TermKey::Left => result.extend_from_slice(b"\x1b[D"),
-            TermKey::Home if app_cursor => result.extend_from_slice(b"\x1bOH"),
-            TermKey::End if app_cursor => result.extend_from_slice(b"\x1bOF"),
-            TermKey::Home => result.extend_from_slice(b"\x1b[H"),
-            TermKey::End => result.extend_from_slice(b"\x1b[F"),
-            TermKey::PageUp => result.extend_from_slice(b"\x1b[5~"),
-            TermKey::PageDown => result.extend_from_slice(b"\x1b[6~"),
-            TermKey::Insert => result.extend_from_slice(b"\x1b[2~"),
-            TermKey::Delete => result.extend_from_slice(b"\x1b[3~"),
-            TermKey::Function(n) => {
-                let seq = match n {
-                    1 => b"\x1bOP".as_slice(),
-                    2 => b"\x1bOQ",
-                    3 => b"\x1bOR",
-                    4 => b"\x1bOS",
-                    5 => b"\x1b[15~",
-                    6 => b"\x1b[17~",
-                    7 => b"\x1b[18~",
-                    8 => b"\x1b[19~",
-                    9 => b"\x1b[20~",
-                    10 => b"\x1b[21~",
-                    11 => b"\x1b[23~",
-                    12 => b"\x1b[24~",
-                    _ => b"",
+            TermKey::Up | TermKey::Down | TermKey::Right | TermKey::Left
+            | TermKey::Home | TermKey::End => {
+                let ch = match key {
+                    TermKey::Up => 'A', TermKey::Down => 'B',
+                    TermKey::Right => 'C', TermKey::Left => 'D',
+                    TermKey::Home => 'H', TermKey::End => 'F',
+                    _ => unreachable!(),
                 };
-                result.extend_from_slice(seq);
+                if has_csi_mod {
+                    result.extend_from_slice(format!("\x1b[1;{}{}", mod_param, ch).as_bytes());
+                } else if app_cursor {
+                    result.extend_from_slice(&[0x1b, b'O', ch as u8]);
+                } else {
+                    result.extend_from_slice(&[0x1b, b'[', ch as u8]);
+                }
+            }
+            TermKey::PageUp | TermKey::PageDown | TermKey::Insert | TermKey::Delete => {
+                let num = match key {
+                    TermKey::Insert => 2, TermKey::Delete => 3,
+                    TermKey::PageUp => 5, TermKey::PageDown => 6,
+                    _ => unreachable!(),
+                };
+                if has_csi_mod {
+                    result.extend_from_slice(format!("\x1b[{};{}~", num, mod_param).as_bytes());
+                } else {
+                    result.extend_from_slice(format!("\x1b[{}~", num).as_bytes());
+                }
+            }
+            TermKey::Function(n) => {
+                let (code, is_ss3) = match n {
+                    1 => (0, true), 2 => (1, true), 3 => (2, true), 4 => (3, true),
+                    5 => (15, false), 6 => (17, false), 7 => (18, false), 8 => (19, false),
+                    9 => (20, false), 10 => (21, false), 11 => (23, false), 12 => (24, false),
+                    13 => (25, false), 14 => (26, false), 15 => (28, false), 16 => (29, false),
+                    17 => (31, false), 18 => (32, false), 19 => (33, false), 20 => (34, false),
+                    _ => { return result; }
+                };
+                if is_ss3 && !has_csi_mod {
+                    let ch = b"PQRS"[code as usize];
+                    result.extend_from_slice(&[0x1b, b'O', ch]);
+                } else if is_ss3 && has_csi_mod {
+                    let ch = b"PQRS"[code as usize];
+                    result.extend_from_slice(format!("\x1b[1;{}{}", mod_param, ch as char).as_bytes());
+                } else if has_csi_mod {
+                    result.extend_from_slice(format!("\x1b[{};{}~", code, mod_param).as_bytes());
+                } else {
+                    result.extend_from_slice(format!("\x1b[{}~", code).as_bytes());
+                }
             }
             TermKey::Keypad(n) => {
                 result.push(b'0' + n);
@@ -338,6 +375,7 @@ unsafe extern "C" fn settermprop_callback(
             if !frag.str_.is_null() && frag.len > 0 {
                 let bytes = unsafe { std::slice::from_raw_parts(frag.str_ as *const u8, frag.len as usize) };
                 if let Ok(title) = std::str::from_utf8(bytes) {
+                    ctx.state.write().title = Some(title.to_string());
                     if let Some(ref tx) = *ctx.event_tx.read() {
                         let _ = tx.send(TermEvent::TitleChanged(title.to_string()));
                     }
@@ -385,7 +423,24 @@ unsafe extern "C" fn sb_pushline_callback(
     let ctx = unsafe { &*(user as *const CallbackContext) };
     let cells_slice = unsafe { std::slice::from_raw_parts(cells, cols as usize) };
 
-    let line = scrollback_line_from_libvtermrs_cells(cells_slice, ctx.vterm_state);
+    // Determine the wrapped flag: row i wraps if row i+1 has continuation != 0.
+    // sb_push_count tracks how many pushes have occurred in this scroll operation
+    // (rows 0, 1, 2, ... are pushed in order), so the next row is push_count + 1.
+    let push_count = ctx.sb_push_count.fetch_add(1, Ordering::Relaxed);
+    let next_row = (push_count + 1) as c_int;
+    let wrapped = if !ctx.vterm_state.is_null() {
+        let info_ptr = unsafe { vterm_state_get_lineinfo(ctx.vterm_state, next_row) };
+        if info_ptr.is_null() {
+            false
+        } else {
+            unsafe { (*info_ptr).continuation != 0 }
+        }
+    } else {
+        false
+    };
+
+    let mut line = scrollback_line_from_libvtermrs_cells(cells_slice, ctx.vterm_state);
+    line.wrapped = wrapped;
 
     if let Some(ref tx) = *ctx.event_tx.read() {
         let _ = tx.send(TermEvent::ScrollbackPush(line.clone()));
@@ -455,6 +510,23 @@ fn scrollback_line_from_libvtermrs_cells(
             let fg = convert_libvtermrs_color(&c.fg, &default_fg, true);
             let bg = convert_libvtermrs_color(&c.bg, &default_bg, false);
 
+            let underline_style = match c.attrs.underline() {
+                0 => UnderlineStyle::None,
+                1 => UnderlineStyle::Single,
+                2 => UnderlineStyle::Double,
+                3 => UnderlineStyle::Curly,
+                4 => UnderlineStyle::Dotted,
+                5 => UnderlineStyle::Dashed,
+                _ => UnderlineStyle::Single,
+            };
+
+            let underline_color = if c.underline_color_set {
+                let uc = convert_libvtermrs_color(&c.underline_color, &default_fg, true);
+                if matches!(uc, Color::Default) { None } else { Some(uc) }
+            } else {
+                None
+            };
+
             Cell {
                 chars,
                 char_count: char_count as u8,
@@ -462,8 +534,8 @@ fn scrollback_line_from_libvtermrs_cells(
                 fg,
                 bg,
                 attrs: convert_libvtermrs_attrs(&c.attrs),
-                underline_style: UnderlineStyle::None,
-                underline_color: None,
+                underline_style,
+                underline_color,
             }
         })
         .collect();
@@ -510,6 +582,12 @@ fn convert_libvtermrs_attrs(attrs: &libvterm_rs::VTermScreenCellAttrs) -> CellAt
     }
     if attrs.blink() {
         cell_attrs |= CellAttrs::BLINK;
+    }
+    if attrs.dim() {
+        cell_attrs |= CellAttrs::DIM;
+    }
+    if attrs.conceal() {
+        cell_attrs |= CellAttrs::CONCEAL;
     }
     cell_attrs
 }
@@ -576,10 +654,12 @@ impl VtBackend for LibvtermrsBackend {
                 is_invalidated: true,
                 scrollback: Vec::new(),
                 alt_screen: false,
+                title: None,
             }),
             event_tx: RwLock::new(None),
             vterm_state: state,
             cols,
+            sb_push_count: AtomicU32::new(0),
         });
         let ctx_ptr = Box::into_raw(ctx);
 
@@ -618,6 +698,9 @@ impl VtBackend for LibvtermrsBackend {
             data.len(),
             self.is_invalidated()
         );
+
+        // Reset push counter so sb_pushline_callback knows which row is being pushed.
+        self.ctx().sb_push_count.store(0, Ordering::Relaxed);
 
         vterm_input_write(
             self.vt,
@@ -696,7 +779,7 @@ impl VtBackend for LibvtermrsBackend {
     }
 
     fn get_title(&self) -> Option<String> {
-        None
+        self.ctx().state.read().title.clone()
     }
 
     fn get_directory(&self) -> Option<String> {

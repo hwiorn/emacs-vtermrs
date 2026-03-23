@@ -121,6 +121,9 @@ impl WeztermBackend {
         if attrs.intensity() == Intensity::Bold {
             cell_attrs |= CellAttrs::BOLD;
         }
+        if attrs.intensity() == Intensity::Half {
+            cell_attrs |= CellAttrs::DIM;
+        }
         if attrs.italic() {
             cell_attrs |= CellAttrs::ITALIC;
         }
@@ -136,7 +139,22 @@ impl WeztermBackend {
         if attrs.strikethrough() {
             cell_attrs |= CellAttrs::STRIKE;
         }
+        if attrs.invisible() {
+            cell_attrs |= CellAttrs::CONCEAL;
+        }
         cell_attrs
+    }
+
+    fn convert_underline_color(attrs: &wezterm_term::CellAttributes) -> Option<Color> {
+        match attrs.underline_color() {
+            wezterm_term::color::ColorAttribute::Default => None,
+            wezterm_term::color::ColorAttribute::PaletteIndex(idx) => Some(Color::Indexed(idx)),
+            wezterm_term::color::ColorAttribute::TrueColorWithDefaultFallback(c)
+            | wezterm_term::color::ColorAttribute::TrueColorWithPaletteFallback(c, _) => {
+                let (r, g, b, _) = c.to_srgb_u8();
+                Some(Color::Rgb(r, g, b))
+            }
+        }
     }
 
     #[cfg(feature = "backend-wezterm")]
@@ -242,7 +260,7 @@ impl VtBackend for WeztermBackend {
                             bg: Self::convert_color(attrs.background()),
                             attrs: Self::convert_attrs(attrs),
                             underline_style: Self::convert_underline_style(attrs.underline()),
-                            underline_color: None,
+                            underline_color: Self::convert_underline_color(attrs),
                         });
                         col += width as usize;
                     }
@@ -253,7 +271,7 @@ impl VtBackend for WeztermBackend {
 
                     lines_to_send.push(ScrollbackLine {
                         cells,
-                        wrapped: false,
+                        wrapped: line_ref.last_cell_was_wrapped(),
                     });
                 }
 
@@ -396,6 +414,83 @@ impl VtBackend for WeztermBackend {
     }
 
     fn keyboard_key(&mut self, key: TermKey, modifiers: Modifiers) {
+        // GAP-42 (fixed): query DECCKM state directly from wezterm_term.
+        let app_cursor_keys = self.terminal.read().is_application_cursor_keys();
+        let alt = modifiers.contains(Modifiers::ALT);
+        let shift = modifiers.contains(Modifiers::SHIFT);
+        let ctrl = modifiers.contains(Modifiers::CTRL);
+
+        // CSI modifier parameter: 1 + shift + alt*2 + ctrl*4
+        let mod_param: u8 = 1 + (shift as u8) + (alt as u8 * 2) + (ctrl as u8 * 4);
+        let has_csi_mod = mod_param > 1;
+
+        if app_cursor_keys {
+            let app_seq: Option<&[u8]> = match key {
+                TermKey::Up => Some(b"\x1bOA"),
+                TermKey::Down => Some(b"\x1bOB"),
+                TermKey::Right => Some(b"\x1bOC"),
+                TermKey::Left => Some(b"\x1bOD"),
+                TermKey::Home => Some(b"\x1bOH"),
+                TermKey::End => Some(b"\x1bOF"),
+                _ => None,
+            };
+            if let Some(seq) = app_seq {
+                if has_csi_mod {
+                    // Convert SS3 sequences to CSI with modifier when modifiers present
+                    let letter = seq[seq.len() - 1];
+                    let csi_seq = format!("\x1b[1;{}{}", mod_param, letter as char);
+                    self.output_buffer.extend_from_slice(csi_seq.as_bytes());
+                } else {
+                    if alt {
+                        self.output_buffer.push(0x1b);
+                    }
+                    self.output_buffer.extend_from_slice(seq);
+                }
+                return;
+            }
+        }
+
+        // CSI modifier sequences for arrow keys and cursor movement keys
+        if has_csi_mod {
+            let csi_seq: Option<String> = match key {
+                TermKey::Up => Some(format!("\x1b[1;{}A", mod_param)),
+                TermKey::Down => Some(format!("\x1b[1;{}B", mod_param)),
+                TermKey::Right => Some(format!("\x1b[1;{}C", mod_param)),
+                TermKey::Left => Some(format!("\x1b[1;{}D", mod_param)),
+                TermKey::Home => Some(format!("\x1b[1;{}H", mod_param)),
+                TermKey::End => Some(format!("\x1b[1;{}F", mod_param)),
+                TermKey::Insert => Some(format!("\x1b[2;{}~", mod_param)),
+                TermKey::Delete => Some(format!("\x1b[3;{}~", mod_param)),
+                TermKey::PageUp => Some(format!("\x1b[5;{}~", mod_param)),
+                TermKey::PageDown => Some(format!("\x1b[6;{}~", mod_param)),
+                TermKey::Function(n) => {
+                    let (code, is_ss3) = match n {
+                        1 => (0, true), 2 => (1, true), 3 => (2, true), 4 => (3, true),
+                        5 => (15, false), 6 => (17, false), 7 => (18, false), 8 => (19, false),
+                        9 => (20, false), 10 => (21, false), 11 => (23, false), 12 => (24, false),
+                        13 => (25, false), 14 => (26, false), 15 => (28, false), 16 => (29, false),
+                        17 => (31, false), 18 => (32, false), 19 => (33, false), 20 => (34, false),
+                        _ => (0, false),
+                    };
+                    if n >= 1 && n <= 20 {
+                        if is_ss3 {
+                            let ch = b"PQRS"[code as usize] as char;
+                            Some(format!("\x1b[1;{}{}", mod_param, ch))
+                        } else {
+                            Some(format!("\x1b[{};{}~", code, mod_param))
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(seq) = csi_seq {
+                self.output_buffer.extend_from_slice(seq.as_bytes());
+                return;
+            }
+        }
+
         let base_seq: &[u8] = match key {
             TermKey::Enter => b"\r",
             TermKey::Tab => b"\t",
@@ -423,6 +518,14 @@ impl VtBackend for WeztermBackend {
             TermKey::Function(10) => b"\x1b[21~",
             TermKey::Function(11) => b"\x1b[23~",
             TermKey::Function(12) => b"\x1b[24~",
+            TermKey::Function(13) => b"\x1b[25~",
+            TermKey::Function(14) => b"\x1b[26~",
+            TermKey::Function(15) => b"\x1b[28~",
+            TermKey::Function(16) => b"\x1b[29~",
+            TermKey::Function(17) => b"\x1b[31~",
+            TermKey::Function(18) => b"\x1b[32~",
+            TermKey::Function(19) => b"\x1b[33~",
+            TermKey::Function(20) => b"\x1b[34~",
             TermKey::Keypad(0) => b"\x1bOp",
             TermKey::Keypad(1) => b"\x1bOq",
             TermKey::Keypad(2) => b"\x1bOr",
@@ -522,7 +625,7 @@ impl VtBackend for WeztermBackend {
                         bg: Self::convert_color(attrs.background()),
                         attrs: Self::convert_attrs(attrs),
                         underline_style: Self::convert_underline_style(attrs.underline()),
-                        underline_color: None,
+                        underline_color: Self::convert_underline_color(attrs),
                     };
 
                     col += 1;
