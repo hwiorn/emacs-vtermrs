@@ -337,6 +337,37 @@ impl Terminal {
         Some(s)
     }
 
+    /// Get the current window title set via OSC 0/2, if any.
+    pub fn get_title(&self) -> Option<String> {
+        let bytes = unsafe {
+            ghostty_vt_sys::ghostty_vt_terminal_get_title(self.ptr.as_ptr())
+        };
+        if bytes.ptr.is_null() || bytes.len == 0 {
+            return None;
+        }
+
+        let slice = unsafe { std::slice::from_raw_parts(bytes.ptr, bytes.len) };
+        let s = String::from_utf8_lossy(slice).into_owned();
+        unsafe { ghostty_vt_sys::ghostty_vt_bytes_free(bytes) };
+        Some(s)
+    }
+
+    /// Get the current working directory set via OSC 7, if any.
+    /// Returns the raw URL string (e.g. "file:///home/user/dir").
+    pub fn get_pwd(&self) -> Option<String> {
+        let bytes = unsafe {
+            ghostty_vt_sys::ghostty_vt_terminal_get_pwd(self.ptr.as_ptr())
+        };
+        if bytes.ptr.is_null() || bytes.len == 0 {
+            return None;
+        }
+
+        let slice = unsafe { std::slice::from_raw_parts(bytes.ptr, bytes.len) };
+        let s = String::from_utf8_lossy(slice).into_owned();
+        unsafe { ghostty_vt_sys::ghostty_vt_bytes_free(bytes) };
+        Some(s)
+    }
+
     pub fn scroll_viewport(&mut self, delta_lines: i32) -> Result<(), Error> {
         let rc = unsafe {
             ghostty_vt_sys::ghostty_vt_terminal_scroll_viewport(self.ptr.as_ptr(), delta_lines)
@@ -662,6 +693,48 @@ impl Terminal {
 
     pub fn is_alt_screen(&self) -> bool {
         unsafe { ghostty_vt_sys::ghostty_vt_terminal_is_alt_screen(self.ptr.as_ptr()) }
+    }
+
+    /// Returns the underline color for the cell at (row, col), if one is set.
+    /// Returns None if the cell uses the default (no explicit underline color).
+    pub fn get_cell_underline_color(&self, row: u16, col: u16) -> Option<(u8, u8, u8)> {
+        let result = unsafe {
+            ghostty_vt_sys::ghostty_vt_terminal_get_cell_underline_color(self.ptr.as_ptr(), row, col)
+        };
+        if result.has_color != 0 {
+            Some((result.r, result.g, result.b))
+        } else {
+            None
+        }
+    }
+
+    /// Returns extra combining codepoints for the cell at (row, col).
+    /// Returns an empty Vec if the cell has no combining characters.
+    /// The returned codepoints are BEYOND the primary codepoint.
+    pub fn get_cell_grapheme(&self, row: u16, col: u16) -> Vec<char> {
+        let result = unsafe {
+            ghostty_vt_sys::ghostty_vt_terminal_get_cell_grapheme(self.ptr.as_ptr(), row, col)
+        };
+        if result.count == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(result.count as usize);
+        for i in 0..result.count as usize {
+            if let Some(c) = char::from_u32(result.codepoints[i]) {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// Query DECCKM (application cursor keys) mode state.
+    pub fn is_app_cursor_keys(&self) -> bool {
+        unsafe { ghostty_vt_sys::ghostty_vt_terminal_is_app_cursor_keys(self.ptr.as_ptr()) }
+    }
+
+    /// Check if a viewport row ends with a soft wrap (line continuation).
+    pub fn row_is_wrapped(&self, row: u16) -> bool {
+        unsafe { ghostty_vt_sys::ghostty_vt_terminal_row_is_wrapped(self.ptr.as_ptr(), row) }
     }
 }
 

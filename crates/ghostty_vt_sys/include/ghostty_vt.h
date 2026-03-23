@@ -81,6 +81,9 @@ int32_t ghostty_vt_terminal_take_viewport_scroll_delta(ghostty_vt_terminal_t ter
 ghostty_vt_bytes_t ghostty_vt_terminal_hyperlink_at(ghostty_vt_terminal_t terminal,
                                                     uint16_t col,
                                                     uint16_t row);
+ghostty_vt_bytes_t ghostty_vt_terminal_get_title(ghostty_vt_terminal_t terminal);
+ghostty_vt_bytes_t ghostty_vt_terminal_get_pwd(ghostty_vt_terminal_t terminal);
+
 ghostty_vt_bytes_t ghostty_vt_encode_key_named(const uint8_t* name,
                                                size_t name_len,
                                                uint16_t modifiers);
@@ -98,6 +101,27 @@ bool ghostty_vt_terminal_get_size(ghostty_vt_terminal_t terminal,
                                   uint16_t* cols_out,
                                   uint16_t* rows_out);
 bool ghostty_vt_terminal_is_alt_screen(ghostty_vt_terminal_t terminal);
+
+typedef struct {
+    uint8_t has_color; /* 0 = no underline color, 1 = has color */
+    uint8_t r;
+    uint8_t g;
+    uint8_t b;
+} ghostty_vt_underline_color_t;
+
+ghostty_vt_underline_color_t ghostty_vt_terminal_get_cell_underline_color(
+    ghostty_vt_terminal_t terminal, uint16_t row, uint16_t col);
+
+typedef struct {
+    uint8_t count;          /* number of extra codepoints (0 = no combining chars) */
+    uint32_t codepoints[8]; /* extra codepoints beyond the primary one */
+} ghostty_vt_grapheme_data_t;
+
+ghostty_vt_grapheme_data_t ghostty_vt_terminal_get_cell_grapheme(
+    ghostty_vt_terminal_t terminal, uint16_t row, uint16_t col);
+
+bool ghostty_vt_terminal_is_app_cursor_keys(ghostty_vt_terminal_t terminal);
+bool ghostty_vt_terminal_row_is_wrapped(ghostty_vt_terminal_t terminal, uint16_t row);
 
 #ifdef __cplusplus
 }

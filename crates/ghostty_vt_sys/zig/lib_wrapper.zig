@@ -3,10 +3,73 @@ const terminal = @import("ghostty_src/terminal/main.zig");
 
 const Allocator = std.mem.Allocator;
 
+/// A handler that wraps ReadonlyHandler but also captures window_title events.
+const TitleCapturingHandler = struct {
+    inner: terminal.ReadonlyHandler,
+    handle: *TerminalHandle,
+
+    pub fn init(t: *terminal.Terminal, handle: *TerminalHandle) TitleCapturingHandler {
+        return .{
+            .inner = terminal.ReadonlyHandler.init(t),
+            .handle = handle,
+        };
+    }
+
+    pub fn deinit(self: *TitleCapturingHandler) void {
+        self.inner.deinit();
+    }
+
+    pub fn vt(
+        self: *TitleCapturingHandler,
+        comptime action: terminal.StreamAction.Tag,
+        value: terminal.StreamAction.Value(action),
+    ) !void {
+        if (action == .window_title) {
+            // Capture the title into TerminalHandle storage
+            const title_slice = value.title;
+            const alloc = std.heap.c_allocator;
+            // Free previous title if any
+            if (self.handle.last_title) |old| {
+                alloc.free(old);
+            }
+            // Allocate and copy the new title
+            const new_title = alloc.alloc(u8, title_slice.len) catch {
+                self.handle.last_title = null;
+                return;
+            };
+            @memcpy(new_title, title_slice);
+            self.handle.last_title = new_title;
+            return;
+        }
+        if (action == .report_pwd) {
+            // Capture the pwd (OSC 7) into TerminalHandle storage
+            const url_slice = value.url;
+            const alloc = std.heap.c_allocator;
+            // Free previous pwd if any
+            if (self.handle.last_pwd) |old| {
+                alloc.free(old);
+            }
+            // Allocate and copy the new pwd URL
+            const new_pwd = alloc.alloc(u8, url_slice.len) catch {
+                self.handle.last_pwd = null;
+                return;
+            };
+            @memcpy(new_pwd, url_slice);
+            self.handle.last_pwd = new_pwd;
+            return;
+        }
+        // Delegate everything else to the original ReadonlyHandler
+        try self.inner.vt(action, value);
+    }
+};
+
+const TitleCapturingStream = terminal.Stream(*TitleCapturingHandler);
+
 const TerminalHandle = struct {
     alloc: Allocator,
     terminal: terminal.Terminal,
-    stream: terminal.ReadonlyStream,
+    stream: TitleCapturingStream,
+    title_handler: TitleCapturingHandler,
     default_fg: terminal.color.RGB,
     default_bg: terminal.color.RGB,
     viewport_top_y_screen: u32,
@@ -14,6 +77,10 @@ const TerminalHandle = struct {
     // Track scrollback changes
     prev_scrollback_len: u32,
     scrollback_delta: i32,
+    // Persisted window title from OSC 0/2
+    last_title: ?[]u8,
+    // Persisted pwd from OSC 7
+    last_pwd: ?[]u8,
 
     fn init(alloc: Allocator, cols: u16, rows: u16) !*TerminalHandle {
         const handle = try alloc.create(TerminalHandle);
@@ -29,20 +96,32 @@ const TerminalHandle = struct {
             .alloc = alloc,
             .terminal = t,
             .stream = undefined,
+            .title_handler = undefined,
             .default_fg = .{ .r = 0xFF, .g = 0xFF, .b = 0xFF },
             .default_bg = .{ .r = 0x00, .g = 0x00, .b = 0x00 },
             .viewport_top_y_screen = 0,
             .has_viewport_top_y_screen = true,
             .prev_scrollback_len = 0,
             .scrollback_delta = 0,
+            .last_title = null,
+            .last_pwd = null,
         };
-        handle.stream = terminal.ReadonlyStream.initAlloc(alloc, handle.terminal.vtHandler());
+        handle.title_handler = TitleCapturingHandler.init(&handle.terminal, handle);
+        handle.stream = TitleCapturingStream.initAlloc(alloc, &handle.title_handler);
         return handle;
     }
 
     fn deinit(self: *TerminalHandle) void {
         self.stream.deinit();
         self.terminal.deinit(self.alloc);
+        // Free stored title
+        if (self.last_title) |title| {
+            std.heap.c_allocator.free(title);
+        }
+        // Free stored pwd
+        if (self.last_pwd) |pwd| {
+            std.heap.c_allocator.free(pwd);
+        }
         self.alloc.destroy(self);
     }
 
@@ -729,6 +808,34 @@ export fn ghostty_vt_terminal_hyperlink_at(
     return .{ .ptr = null, .len = 0 };
 }
 
+export fn ghostty_vt_terminal_get_title(terminal_ptr: ?*anyopaque) callconv(.c) ghostty_vt_bytes_t {
+    if (terminal_ptr == null) return .{ .ptr = null, .len = 0 };
+    const handle: *TerminalHandle = @ptrCast(@alignCast(terminal_ptr.?));
+
+    const title = handle.last_title orelse return .{ .ptr = null, .len = 0 };
+    if (title.len == 0) return .{ .ptr = null, .len = 0 };
+
+    const alloc = std.heap.c_allocator;
+    const out = alloc.alloc(u8, title.len) catch return .{ .ptr = null, .len = 0 };
+    @memcpy(out, title);
+
+    return .{ .ptr = out.ptr, .len = out.len };
+}
+
+export fn ghostty_vt_terminal_get_pwd(terminal_ptr: ?*anyopaque) callconv(.c) ghostty_vt_bytes_t {
+    if (terminal_ptr == null) return .{ .ptr = null, .len = 0 };
+    const handle: *TerminalHandle = @ptrCast(@alignCast(terminal_ptr.?));
+
+    const pwd = handle.last_pwd orelse return .{ .ptr = null, .len = 0 };
+    if (pwd.len == 0) return .{ .ptr = null, .len = 0 };
+
+    const alloc = std.heap.c_allocator;
+    const out = alloc.alloc(u8, pwd.len) catch return .{ .ptr = null, .len = 0 };
+    @memcpy(out, pwd);
+
+    return .{ .ptr = out.ptr, .len = out.len };
+}
+
 export fn ghostty_vt_encode_key_named(
     name: [*]const u8,
     name_len: usize,
@@ -1107,4 +1214,94 @@ export fn ghostty_vt_terminal_dump_viewport_rows_batch(
 
     const slice = buffer.toOwnedSlice(alloc) catch return .{ .ptr = null, .len = 0 };
     return .{ .ptr = slice.ptr, .len = slice.len };
+}
+
+// ============================================================
+// Feature A: Underline Color per Cell
+// ============================================================
+
+const UnderlineColor = extern struct {
+    has_color: u8, // 0 = no color (default), 1 = has color
+    r: u8,
+    g: u8,
+    b: u8,
+};
+
+export fn ghostty_vt_terminal_get_cell_underline_color(
+    terminal_ptr: ?*anyopaque,
+    row: u16,
+    col: u16,
+) callconv(.c) UnderlineColor {
+    const no_color: UnderlineColor = .{ .has_color = 0, .r = 0, .g = 0, .b = 0 };
+    if (terminal_ptr == null) return no_color;
+    const handle: *TerminalHandle = @ptrCast(@alignCast(terminal_ptr.?));
+
+    const pt: terminal.point.Point = .{ .viewport = .{ .x = col, .y = row } };
+    const pin = handle.terminal.screens.active.pages.pin(pt) orelse return no_color;
+    const rac = pin.rowAndCell();
+    const cell = rac.cell;
+
+    const s = pin.style(cell);
+    const palette = &handle.terminal.colors.palette.current;
+    const ul_color = s.underlineColor(palette) orelse return no_color;
+
+    return .{ .has_color = 1, .r = ul_color.r, .g = ul_color.g, .b = ul_color.b };
+}
+
+// ============================================================
+// Feature B: Combining Characters (Grapheme Clusters)
+// ============================================================
+
+const GraphemeData = extern struct {
+    count: u8, // number of extra codepoints (0 = no combining chars)
+    codepoints: [8]u32, // extra codepoints beyond the primary one (u21 padded to u32)
+};
+
+export fn ghostty_vt_terminal_get_cell_grapheme(
+    terminal_ptr: ?*anyopaque,
+    row: u16,
+    col: u16,
+) callconv(.c) GraphemeData {
+    const empty: GraphemeData = .{ .count = 0, .codepoints = [_]u32{0} ** 8 };
+    if (terminal_ptr == null) return empty;
+    const handle: *TerminalHandle = @ptrCast(@alignCast(terminal_ptr.?));
+
+    const pt: terminal.point.Point = .{ .viewport = .{ .x = col, .y = row } };
+    const pin = handle.terminal.screens.active.pages.pin(pt) orelse return empty;
+    const rac = pin.rowAndCell();
+    const cell = rac.cell;
+
+    const extra_cps = pin.grapheme(cell) orelse return empty;
+    if (extra_cps.len == 0) return empty;
+
+    var result: GraphemeData = .{ .count = 0, .codepoints = [_]u32{0} ** 8 };
+    const limit = @min(extra_cps.len, 8);
+    for (extra_cps[0..limit], 0..) |cp, i| {
+        result.codepoints[i] = @as(u32, cp);
+    }
+    result.count = @intCast(limit);
+    return result;
+}
+
+// ============================================================
+// Feature C: DECCKM (Application Cursor Keys) State
+// ============================================================
+
+export fn ghostty_vt_terminal_is_app_cursor_keys(terminal_ptr: ?*anyopaque) callconv(.c) bool {
+    if (terminal_ptr == null) return false;
+    const handle: *TerminalHandle = @ptrCast(@alignCast(terminal_ptr.?));
+    return handle.terminal.modes.get(.cursor_keys);
+}
+
+// ============================================================
+// Feature D: Scrollback Line Wrapped Flag
+// ============================================================
+
+export fn ghostty_vt_terminal_row_is_wrapped(terminal_ptr: ?*anyopaque, row: u16) callconv(.c) bool {
+    if (terminal_ptr == null) return false;
+    const handle: *TerminalHandle = @ptrCast(@alignCast(terminal_ptr.?));
+    const pt: terminal.point.Point = .{ .viewport = .{ .x = 0, .y = row } };
+    const pin = handle.terminal.screens.active.pages.pin(pt) orelse return false;
+    const rac = pin.rowAndCell();
+    return rac.row.wrap;
 }

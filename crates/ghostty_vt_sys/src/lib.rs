@@ -116,6 +116,14 @@ unsafe extern "C" {
         row: u16,
     ) -> ghostty_vt_bytes_t;
 
+    pub fn ghostty_vt_terminal_get_title(
+        terminal: *mut core::ffi::c_void,
+    ) -> ghostty_vt_bytes_t;
+
+    pub fn ghostty_vt_terminal_get_pwd(
+        terminal: *mut core::ffi::c_void,
+    ) -> ghostty_vt_bytes_t;
+
     pub fn ghostty_vt_encode_key_named(
         name: *const u8,
         name_len: usize,
@@ -187,4 +195,47 @@ unsafe extern "C" {
 
     /// Check if terminal is in alternate screen mode
     pub fn ghostty_vt_terminal_is_alt_screen(terminal: *mut core::ffi::c_void) -> bool;
+
+    /// Get the underline color for a cell. has_color=0 means no underline color set.
+    pub fn ghostty_vt_terminal_get_cell_underline_color(
+        terminal: *mut core::ffi::c_void,
+        row: u16,
+        col: u16,
+    ) -> ghostty_vt_underline_color_t;
+
+    /// Get extra combining codepoints for a cell (grapheme cluster data).
+    /// count=0 means no combining characters. codepoints are beyond the primary one.
+    pub fn ghostty_vt_terminal_get_cell_grapheme(
+        terminal: *mut core::ffi::c_void,
+        row: u16,
+        col: u16,
+    ) -> ghostty_vt_grapheme_data_t;
+
+    pub fn ghostty_vt_terminal_is_app_cursor_keys(
+        terminal: *mut core::ffi::c_void,
+    ) -> bool;
+
+    pub fn ghostty_vt_terminal_row_is_wrapped(
+        terminal: *mut core::ffi::c_void,
+        row: u16,
+    ) -> bool;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ghostty_vt_underline_color_t {
+    /// 0 = no underline color (default), 1 = has color
+    pub has_color: u8,
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ghostty_vt_grapheme_data_t {
+    /// Number of extra codepoints (0 = no combining chars)
+    pub count: u8,
+    /// Extra codepoints beyond the primary one (u21 values stored as u32)
+    pub codepoints: [u32; 8],
 }
