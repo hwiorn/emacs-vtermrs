@@ -980,6 +980,9 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
                 scrollback_count += batch_len as i64;
             }
             crate::event::TermEvent::AltScreenChanged(active) => alt_screen_change = Some(active),
+            crate::event::TermEvent::DirectoryChanged(ref dir) => {
+                term.set_directory(dir.clone());
+            }
             _ => {}
         }
     }
@@ -1329,6 +1332,24 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                 }
                 TermEvent::AltScreenChanged(active) => {
                     alt_screen_change = Some(*active);
+                }
+                TermEvent::DirectoryChanged(dir) => {
+                    macro_rules! set_dir {
+                        ($handle:expr) => {{
+                            $handle.read().set_directory(dir.clone())
+                        }};
+                    }
+                    match handle_enum {
+                        TermHandleEnum::Libvterm(h) => set_dir!(h),
+                        #[cfg(feature = "backend-ghostty")]
+                        TermHandleEnum::Ghostty(h) => set_dir!(h),
+                        #[cfg(feature = "backend-wezterm")]
+                        TermHandleEnum::Wezterm(h) => set_dir!(h),
+                        #[cfg(feature = "backend-libvtermrs")]
+                        TermHandleEnum::Libvtermrs(h) => set_dir!(h),
+                        #[cfg(feature = "backend-alacritty")]
+                        TermHandleEnum::Alacritty(h) => set_dir!(h),
+                    }
                 }
                 _ => {}
             }
@@ -2246,6 +2267,9 @@ fn do_redraw_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
                 scrollback_count += batch_len as i64;
             }
             crate::event::TermEvent::AltScreenChanged(active) => alt_screen_change = Some(active),
+            crate::event::TermEvent::DirectoryChanged(ref dir) => {
+                term.set_directory(dir.clone());
+            }
             _ => {}
         }
     }
@@ -2337,6 +2361,9 @@ fn do_redraw_char_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
                 scrollback_count += batch_len as i64;
             }
             crate::event::TermEvent::AltScreenChanged(active) => alt_screen_change = Some(active),
+            crate::event::TermEvent::DirectoryChanged(ref dir) => {
+                term.set_directory(dir.clone());
+            }
             _ => {}
         }
     }

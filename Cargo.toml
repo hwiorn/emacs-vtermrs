@@ -95,6 +95,9 @@ inherits = "release"
 debug = true
 strip = false
 
+[patch.crates-io]
+tattoy-wezterm-term = { path = "vendor/tattoy-wezterm-term" }
+
 [[bin]]
 name = "backend_bench"
 path = "benches/backend_bench.rs"

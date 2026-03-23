@@ -25,6 +25,7 @@ pub struct Term<B: BackendExt + Send + Sync + 'static> {
     pub interceptor: Mutex<OscInterceptor>,
     pub width: u16,
     pub height: u16,
+    pub directory: RwLock<Option<String>>,
 }
 
 impl<B: BackendExt + Send + Sync + 'static> Term<B> {
@@ -56,6 +57,7 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
             interceptor: Mutex::new(interceptor),
             width: cols,
             height: rows,
+            directory: RwLock::new(None),
         })
     }
 
@@ -151,6 +153,14 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
 
     pub fn set_mouse_mode(&self, mode: u16, enabled: bool) {
         self.interceptor.lock().set_mouse_mode(mode, enabled);
+    }
+
+    pub fn set_directory(&self, dir: String) {
+        *self.directory.write() = Some(dir);
+    }
+
+    pub fn get_directory(&self) -> Option<String> {
+        self.directory.read().clone()
     }
 }
 
