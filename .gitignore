@@ -21,6 +21,7 @@ emacs-vtermrs.dylib
 .zig-cache/
 zig-out/
 
+refs/
 *.txt
 *.log
 

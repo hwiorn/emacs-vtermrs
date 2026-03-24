@@ -794,6 +794,18 @@ ARGS is ignored (for compatibility)."
   "Schedule a redraw of the terminal."
   (vtermrs--schedule-render))
 
+(defun vtermrs--remove-overlays (&optional beg end name val)
+  "Remove overlays in BEG..END, preserving kitty image overlays.
+When NAME and VAL are given, only remove overlays where NAME equals VAL.
+Called from the Rust renderer instead of bare `remove-overlays'."
+  (let ((b (or beg (point-min)))
+        (e (or end (point-max))))
+    (dolist (ov (overlays-in b e))
+      (unless (overlay-get ov 'vtermrs-kitty-image)
+        (when (or (null name)
+                  (equal (overlay-get ov name) val))
+          (delete-overlay ov))))))
+
 ;;; ============================================================
 ;;; Async Channel (Emacs 28+)
 ;;; ============================================================
@@ -966,7 +978,11 @@ Returns non-nil if successful."
       (pcase vtermrs-render-method
         ('normal (vtermrs--redraw vtermrs--term))
         ('row-diff (vtermrs--redraw-diff vtermrs--term))
-        ('char-diff (vtermrs--redraw-char-diff vtermrs--term))))
+        ('char-diff (vtermrs--redraw-char-diff vtermrs--term)))
+      ;; Place any pending Kitty images now that the buffer matches the grid
+      (vtermrs--place-pending-kitty-images)
+      ;; Restore image overlays that were removed by buffer resyncs
+      (vtermrs--restore-kitty-image-placements))
     (redisplay t)
     (vtermrs--maybe-trigger-virtual-scroll)))
 
@@ -1743,9 +1759,25 @@ Returns parsed JSON response or nil on error."
 (defalias 'vtermrs--session-send 'vtermrs--session-server-send-message)
 
 (defun vtermrs--session-server-running-p ()
-  "Check if vtermrs server is running.
-Returns t if the Unix socket exists."
-  (file-exists-p (vtermrs--session-socket-path)))
+  "Check if vtermrs server is actually running.
+Tries to connect to the Unix socket. If the socket file exists but
+the server is dead, deletes the stale socket and returns nil."
+  (let ((socket-path (vtermrs--session-socket-path)))
+    (when (file-exists-p socket-path)
+      (condition-case nil
+          (let ((proc (make-network-process
+                       :name "vtermrs-server-check"
+                       :buffer nil
+                       :family 'local
+                       :service socket-path
+                       :noquery t)))
+            (delete-process proc)
+            t)
+        (error
+         ;; Socket exists but can't connect — server is dead
+         (delete-file socket-path)
+         (message "vtermrs: Removed stale server socket %s" socket-path)
+         nil)))))
 
 (defun vtermrs--session-server-list-sessions ()
   "List available sessions from vtermrs server."
@@ -2637,8 +2669,15 @@ This bypasses server detection and always uses the Rust module directly."
         ;; Set up async channel for Emacs 28+ (before starting shell process)
         (when (vtermrs--setup-async-channel)
           (message "vtermrs: Using async channel for event notification"))
-        (let* ((process-environment
-                (append (list (format "TERM=%s" vtermrs-term-name))
+        (let* ((backend (vtermrs--effective-backend))
+               (term-program (pcase backend
+                               ('ghostty "ghostty")
+                               ('wezterm "WezTerm")
+                               ('alacritty "Alacritty")
+                               (_ "vtermrs")))
+               (process-environment
+                (append (list (format "TERM=%s" vtermrs-term-name)
+                              (format "TERM_PROGRAM=%s" term-program))
                         process-environment))
                (proc (make-process
                       :name "vtermrs"
@@ -2764,7 +2803,8 @@ The function receives the URL as its argument.")
           ('kitty-image
            (vtermrs--handle-kitty-image (nth 1 event) (nth 2 event) (nth 3 event)
                                         (nth 4 event) (nth 5 event) (nth 6 event)
-                                        (nth 7 event)))
+                                        (nth 7 event) (nth 8 event)
+                                        (nth 9 event) (nth 10 event)))
           ('icon-name-changed
            (vtermrs--handle-icon-name-changed (nth 1 event)))
           ('window-title-changed
@@ -2790,6 +2830,8 @@ The function receives the URL as its argument.")
            (vtermrs--handle-cursor-visibility-changed (nth 1 event)))
           ('reverse-video-changed
            (vtermrs--handle-reverse-video-changed (nth 1 event)))
+          ('sixel-image
+           (vtermrs--handle-sixel-image (nth 1 event) (nth 2 event) (nth 3 event)))
           ('emacs-shell-command
            (vtermrs--handle-emacs-shell-command (nth 1 event) (nth 2 event)))
           ('color-stack-push
@@ -3243,15 +3285,167 @@ SOURCE-TYPE is one of: \"inline\" (base64 data), \"file\" (file path),
       (start-process "vtermrs-audio" nil vtermrs-audio-player file-path)
     (message "vtermrs: No audio player found")))
 
+(defvar-local vtermrs--pending-kitty-images nil
+  "List of (IMAGE ID) pending placement after render.")
+
+(defvar-local vtermrs--kitty-image-placements nil
+  "List of (IMAGE UID LINES-FROM-END-START OVERLAY-HEIGHT) for active images.
+UID is a unique placement ID (not the Kitty image ID, which can repeat).
+Stores placement info so images can be restored after full buffer resyncs.")
+
+(defvar vtermrs--kitty-uid-counter 0
+  "Counter for generating unique kitty image placement IDs.")
+
+(defun vtermrs--place-pending-kitty-images ()
+  "Place pending Kitty images using block scanning.
+Scans entire buffer for whitespace blocks, assigns the LAST (newest)
+unoccupied block to each pending image.  This is independent of cursor
+position, avoiding timing issues with partial renders."
+  (when vtermrs--pending-kitty-images
+    (let ((inhibit-read-only t)
+          (deferred-images nil))
+      ;; Find all whitespace blocks >= 3 lines
+      (let ((blocks nil))
+        (save-excursion
+          (goto-char (point-min))
+          (while (< (point) (point-max))
+            (if (looking-at-p "^[[:space:]]*$")
+                (let ((bs (point)) (n 0))
+                  (while (and (< (point) (point-max))
+                              (looking-at-p "^[[:space:]]*$"))
+                    (setq n (1+ n))
+                    (forward-line 1))
+                  (when (>= n 3)
+                    (push (list bs (point) n) blocks)))
+              (forward-line 1))))
+        (setq blocks (nreverse blocks))
+        ;; Collect occupied block ranges (existing kitty overlays)
+        (let ((occupied nil))
+          (dolist (ov (overlays-in (point-min) (point-max)))
+            (when (and (overlay-get ov 'vtermrs-kitty-image)
+                       (> (overlay-end ov) (overlay-start ov)))
+              (push (cons (overlay-start ov) (overlay-end ov)) occupied)))
+          ;; Filter out occupied blocks
+          (let ((free-blocks
+                 (seq-filter
+                  (lambda (blk)
+                    (let ((bs (nth 0 blk)) (be (nth 1 blk)))
+                      (not (seq-find (lambda (r) (and (<= (car r) bs) (>= (cdr r) be)))
+                                     occupied))))
+                  blocks)))
+            ;; Assign LAST free block to each pending image (newest = bottom)
+            (dolist (entry (nreverse vtermrs--pending-kitty-images))
+              (let* ((image (car entry))
+                     (id (cadr entry))
+                     (block (car (last free-blocks))))
+                (if block
+                    (let* ((bs (nth 0 block))
+                           (be (nth 1 block))
+                           (bl (nth 2 block))
+                           ;; Clamp overlay to image height (from drows),
+                           ;; never cover more lines than the image needs
+                           (max-lines (or (and (nth 2 entry) (> (nth 2 entry) 0)
+                                               (nth 2 entry))
+                                          bl))
+                           (clamped-end (save-excursion
+                                          (goto-char bs)
+                                          (forward-line (min bl max-lines))
+                                          (point)))
+                           (ov-end (max bs (1- (min be clamped-end))))
+                           (uid (setq vtermrs--kitty-uid-counter
+                                      (1+ vtermrs--kitty-uid-counter)))
+                           (ov (make-overlay bs ov-end nil t nil)))
+                      (overlay-put ov 'display image)
+                      (overlay-put ov 'vtermrs-kitty-image uid)
+                      (overlay-put ov 'priority 200)
+                      (push (list image uid 0 (min bl max-lines))
+                            vtermrs--kitty-image-placements)
+                      (setq free-blocks (butlast free-blocks)))
+                  ;; No free block — defer to next render
+                  (push entry deferred-images)))))))
+      (setq vtermrs--pending-kitty-images deferred-images))))
+
+(defun vtermrs--restore-kitty-image-placements ()
+  "Ensure all tracked kitty images have overlays.
+Called after each render pass.  Removes stale overlays, then scans the
+buffer for whitespace blocks and matches them to tracked images.
+Each render pass can destroy overlays, so this re-creates them fresh."
+  (when vtermrs--kitty-image-placements
+    (let ((inhibit-read-only t)
+          (existing-ids nil))
+      ;; Step 1: Collect IDs of valid kitty overlays.
+      ;; Remove zero-width overlays (stale from erase-buffer).
+      (dolist (ov (overlays-in (point-min) (point-max)))
+        (when (overlay-get ov 'vtermrs-kitty-image)
+          (if (= (overlay-start ov) (overlay-end ov))
+              (delete-overlay ov)  ;; zero-width = stale
+            (push (overlay-get ov 'vtermrs-kitty-image) existing-ids))))
+      ;; Step 2: Find all whitespace blocks in the buffer
+      (let ((blocks nil))
+        (save-excursion
+          (goto-char (point-min))
+          (while (< (point) (point-max))
+            (if (looking-at-p "^[[:space:]]*$")
+                (let ((block-start (point))
+                      (block-lines 0))
+                  (while (and (< (point) (point-max))
+                              (looking-at-p "^[[:space:]]*$"))
+                    (setq block-lines (1+ block-lines))
+                    (forward-line 1))
+                  (when (>= block-lines 3)  ;; minimum 3 lines to be an image block
+                    (push (list block-start (point) block-lines) blocks)))
+              (forward-line 1))))
+        (setq blocks (nreverse blocks))
+        ;; Step 3: Match placements to blocks (oldest images → top blocks)
+        (let ((remaining nil)
+              (available-blocks (copy-sequence blocks)))
+          (dolist (placement vtermrs--kitty-image-placements)
+            (let* ((image (nth 0 placement))
+                   (id (nth 1 placement))
+                   ;; Skip if overlay for this ID already exists
+                   (already-exists (member id existing-ids))
+                   ;; Oldest image gets topmost available block
+                   (best-block (unless already-exists (car available-blocks))))
+              (if already-exists
+                  (push placement remaining)
+                (if best-block
+                  (let* ((bs (nth 0 best-block))
+                         (be (nth 1 best-block))
+                         (bl (nth 2 best-block))
+                         (img-height (nth 3 placement))
+                         ;; Clamp to stored image height
+                         (max-lines (if (and img-height (> img-height 0))
+                                        (min bl img-height) bl))
+                         (clamped-end (save-excursion
+                                        (goto-char bs)
+                                        (forward-line max-lines)
+                                        (point)))
+                         (ov-end (max bs (1- (min be clamped-end))))
+                         (ov (make-overlay bs ov-end nil t nil)))
+                    (overlay-put ov 'display image)
+                    (overlay-put ov 'vtermrs-kitty-image id)
+                    (overlay-put ov 'priority 200)
+                    ;; Remove used block (from front)
+                    (setq available-blocks (cdr available-blocks))
+                    (push placement remaining))
+                  ;; No matching block yet — keep for future restore attempts.
+                  ;; The block may reappear after scrollback re-render.
+                  (push placement remaining)))))
+          (setq vtermrs--kitty-image-placements remaining))))))
+
 (defvar-local vtermrs--kitty-images (make-hash-table :test 'equal)
   "Hash table of Kitty images by ID.")
 
-(defun vtermrs--handle-kitty-image (action format source-type source-data width height id)
+(defun vtermrs--handle-kitty-image (action format source-type source-data width height id quiet
+                                          &optional display-rows display-cols)
   "Handle Kitty graphics protocol image.
+DISPLAY-ROWS and DISPLAY-COLS are the terminal cell dimensions for display.
 ACTION is the action type, FORMAT is the image format,
 SOURCE-TYPE is \"inline\", \"file\", \"shm\", or \"rejected\",
 SOURCE-DATA is base64 data, file path, shm name, or error reason,
-WIDTH and HEIGHT are dimensions, ID is image id."
+WIDTH and HEIGHT are dimensions, ID is image id, QUIET is suppression level.
+Note: The Kitty protocol OK response is sent immediately from Rust via
+vtermrs--flush-output during write-input, so no response is sent here."
   (when vtermrs-enable-inline-images
     (cond
      ((string= source-type "rejected")
@@ -3263,53 +3457,89 @@ WIDTH and HEIGHT are dimensions, ID is image id."
                                  (error nil)))
                      (_ nil)))
              (file-path (when (string= source-type "file") source-data))
-             (max-w (or width (window-body-width nil t)))
-             (max-h (or height (/ (window-body-height nil t) 2))))
+             ;; Use display-rows (from Kitty r= param) to calculate max height.
+             ;; This ensures the Emacs image fits exactly within the terminal
+             ;; rows allocated for it, preventing overflow that hides the prompt.
+             (drows (and display-rows (> display-rows 0) display-rows))
+             (max-w (window-body-width nil t))
+             (max-h (if drows
+                        (* drows (default-line-height))
+                      (/ (window-body-height nil t) 2))))
         (pcase action
           ("Transmit"
            (when (or data file-path)
              (puthash (or id 0) (or data file-path) vtermrs--kitty-images)))
           ("TransmitAndDisplay"
-           (vtermrs--kitty-display-image data file-path max-w max-h id t))
+           (vtermrs--kitty-display-image data file-path max-w max-h id t drows))
           ("Display"
            (let ((stored (gethash (or id 0) vtermrs--kitty-images)))
              (when stored
                (if (stringp stored)
-                   (vtermrs--kitty-display-image nil stored max-w max-h id nil)
-                 (vtermrs--kitty-display-image stored nil max-w max-h id nil)))))
+                   (vtermrs--kitty-display-image nil stored max-w max-h id nil drows)
+                 (vtermrs--kitty-display-image stored nil max-w max-h id nil drows)))))
           ("Delete"
            (let ((stored (gethash (or id 0) vtermrs--kitty-images)))
              (when (and stored (stringp stored) (file-exists-p stored)
                         (string-prefix-p (temporary-file-directory) stored))
                (delete-file stored))
              (remhash (or id 0) vtermrs--kitty-images)))
+          ("Query" nil)
           (_
-           (vtermrs--kitty-display-image data file-path max-w max-h id nil))))))))
+           (vtermrs--kitty-display-image data file-path max-w max-h id nil drows))))))))
 
-(defun vtermrs--kitty-display-image (data file-path max-w max-h id store-p)
+(defun vtermrs--kitty-display-image (data file-path max-w max-h id store-p
+                                         &optional display-rows)
   "Display a Kitty image with DATA or FILE-PATH.
 MAX-W and MAX-H are maximum dimensions, ID is image id.
-If STORE-P is non-nil, store the image data in the hash table."
-  (when (or data file-path)
+DISPLAY-ROWS is the number of terminal rows the image occupies (from Kitty r= param).
+If STORE-P is non-nil, store the image data in the hash table.
+Uses an overlay with display property to avoid disrupting the terminal grid."
+  (when (and (display-graphic-p) (or data file-path))
     (condition-case err
         (let ((image (cond
                       (data (create-image data nil t
                                           :max-width max-w
-                                          :max-height max-h))
+                                          :max-height max-h
+                                          :scale 1.0))
                       (file-path (create-image file-path nil nil
                                                :max-width max-w
-                                               :max-height max-h)))))
+                                               :max-height max-h
+                                               :scale 1.0)))))
           (when image
             (when store-p
               (puthash (or id 0) (or data file-path) vtermrs--kitty-images))
-            (let ((inhibit-read-only t))
-              (goto-char (point-max))
-              (insert-image image (format "[kitty:%d]" (or id 0)))
-              (insert "\n")
-              (when file-path
-                (put-text-property (1- (point)) (point)
-                                   'vtermrs-image-file file-path)))))
+            ;; Defer image display to after the next render pass completes.
+            ;; During event processing, (point) doesn't reflect the correct
+            ;; buffer position.  Store the image and place it in the post-render
+            ;; hook where the buffer content matches the terminal grid.
+            ;; Include display-rows so the placement code knows the exact
+            ;; overlay height (matching the LFs injected by the interceptor).
+            (push (list image id display-rows) vtermrs--pending-kitty-images)))
       (error (message "vtermrs: Failed to display Kitty image: %s" (error-message-string err))))))
+
+(defun vtermrs--handle-sixel-image (file-path width height)
+  "Handle a sixel image event.
+FILE-PATH is the PPM file, WIDTH and HEIGHT are pixel dimensions."
+  (when (and vtermrs-enable-inline-images (display-graphic-p) file-path
+             (file-exists-p file-path))
+    (condition-case err
+        (let* ((drows (and height (> height 0)
+                          (ceiling height (default-line-height))))
+               (max-w (window-body-width nil t))
+               (max-h (if drows
+                          (* drows (default-line-height))
+                        (/ (window-body-height nil t) 2)))
+               (image (create-image file-path nil nil
+                                    :max-width max-w
+                                    :max-height max-h
+                                    :scale 1.0)))
+          (when image
+            (push (list image nil drows) vtermrs--pending-kitty-images)
+            ;; Clean up temp file after creating the image object
+            (when (string-prefix-p (temporary-file-directory) file-path)
+              (delete-file file-path))))
+      (error (message "vtermrs: Failed to display sixel image: %s"
+                      (error-message-string err))))))
 
 ;;; ============================================================
 ;;; Mouse Support

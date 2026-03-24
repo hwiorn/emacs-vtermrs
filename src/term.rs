@@ -102,6 +102,18 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
         Ok(())
     }
 
+    pub fn take_pending_responses(&self) -> Vec<Vec<u8>> {
+        self.interceptor.lock().take_pending_responses()
+    }
+
+    pub fn set_supports_graphics(&self, supports: bool) {
+        self.interceptor.lock().set_supports_graphics(supports);
+    }
+
+    pub fn set_cell_height(&self, height: u32) {
+        self.interceptor.lock().set_cell_height(height);
+    }
+
     pub fn read_output(&self, buf: &mut [u8]) -> usize {
         self.backend.write().output_read(buf)
     }

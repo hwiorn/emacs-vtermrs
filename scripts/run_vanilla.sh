@@ -95,7 +95,7 @@ echo ""
 if [ -n "$BUILD_MODE" ]; then
 	echo "Building vtermrs module..."
 	cd "$PROJECT_ROOT"
-	cargo build --release --no-default-features --features "backend-libvtermrs,backend-wezterm,backend-alacritty"
+	PATH="/home/timlee/.local/share/mise/installs/zig/0.15.2/bin:$PATH" cargo build --release --no-default-features --features "backend-libvtermrs,backend-wezterm,backend-alacritty,backend-ghostty"
 	echo -e "${GREEN}Build complete${NC}"
 	echo ""
 fi
@@ -131,7 +131,7 @@ else
 	echo ""
 	echo "Attempting to build..."
 	cd "$PROJECT_ROOT"
-	cargo build --release --no-default-features --features "backend-libvtermrs,backend-wezterm,backend-alacritty"
+	PATH="/home/timlee/.local/share/mise/installs/zig/0.15.2/bin:$PATH" cargo build --release --no-default-features --features "backend-libvtermrs,backend-wezterm,backend-alacritty,backend-ghostty"
 	MODULE_PATH="$PROJECT_ROOT/target/release/libemacs_vtermrs$MODULE_EXT"
 	if [ -f "$MODULE_PATH" ]; then
 		echo -e "${GREEN}✓ Build successful${NC}"
@@ -182,9 +182,10 @@ VTERMRS_BACKEND_CONFIG
 
 (add-hook 'emacs-startup-hook
           (lambda ()
+            (setq server-name "vtermrs-vanilla")
             (server-start)
             (vtermrs)
-            (message "vtermrs ready. Backend: %s" (or vtermrs-backend "auto"))))
+            (message "vtermrs ready. Backend: %s  Server: %s" (or vtermrs-backend "auto") server-name)))
 ELISP
 
 if [ "$(uname)" = "Darwin" ]; then

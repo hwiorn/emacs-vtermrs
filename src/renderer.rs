@@ -42,6 +42,11 @@ pub(crate) struct RowHash {
     pub hash: u64,
     pub content: String,
     pub spans: Vec<(usize, usize, String)>,
+    /// Whether the last non-default background span originally reached the
+    /// full terminal row width (before trailing-space trimming).  Only rows
+    /// where this is true should have their bg overlay extended to cover `\n`
+    /// for `:extend t`.
+    pub bg_fills_to_end: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -611,16 +616,24 @@ impl BatchRenderer {
             for i in 0..sb_len {
                 let sb_index = sb_len - 1 - i;
                 if let Some(line) = scrollback.get(sb_index) {
-                    self.render_line_from_cells(env, &line.cells, cols)?;
+                    let last_ov = self.render_line_from_cells(env, &line.cells, cols)?;
+                    let line_content_end: i64 = env.call("point", [])?.into_rust()?;
                     env.call("insert", ["\n".into_lisp(env)?])?;
+                    if let Some(ov) = last_ov {
+                        self.extend_overlay_for_newline(env, ov, line_content_end)?;
+                    }
                 }
             }
 
             let all_rows = backend.get_screen_rows_batch(0, height as u16);
             for (row_idx, row_cells) in all_rows.iter().enumerate() {
-                self.render_line_from_cells(env, row_cells, cols)?;
+                let last_ov = self.render_line_from_cells(env, row_cells, cols)?;
                 if row_idx < all_rows.len() - 1 {
+                    let line_content_end: i64 = env.call("point", [])?.into_rust()?;
                     env.call("insert", ["\n".into_lisp(env)?])?;
+                    if let Some(ov) = last_ov {
+                        self.extend_overlay_for_newline(env, ov, line_content_end)?;
+                    }
                 }
             }
 
@@ -684,7 +697,14 @@ impl BatchRenderer {
             )?;
             env.call("delete-region", [line_start, line_end])?;
 
-            self.render_line_from_cells(env, cells, cols)?;
+            let last_ov = self.render_line_from_cells(env, cells, cols)?;
+            // \n already exists in buffer; extend last bg overlay to cover it
+            if row < height - 1 {
+                if let Some(ov) = last_ov {
+                    let line_content_end: i64 = env.call("line-end-position", [])?.into_rust()?;
+                    self.extend_overlay_for_newline(env, ov, line_content_end)?;
+                }
+            }
         }
 
         let max_linenum = self.sb_current + height;
@@ -729,7 +749,14 @@ impl BatchRenderer {
             )?;
             env.call("delete-region", [line_start, line_end])?;
 
-            self.render_line_from_cells(env, cells, cols)?;
+            let last_ov = self.render_line_from_cells(env, cells, cols)?;
+            // \n already exists in buffer; extend last bg overlay to cover it
+            if (row as i64) < height - 1 {
+                if let Some(ov) = last_ov {
+                    let line_content_end: i64 = env.call("line-end-position", [])?.into_rust()?;
+                    self.extend_overlay_for_newline(env, ov, line_content_end)?;
+                }
+            }
         }
 
         let max_linenum = self.sb_current + height;
@@ -771,7 +798,14 @@ impl BatchRenderer {
             env.call("remove-overlays", [line_start.into_lisp(env)?, line_end])?;
             env.call("delete-region", [line_start.into_lisp(env)?, line_end])?;
 
-            self.render_line_from_cells(env, row_cells, cols)?;
+            let last_ov = self.render_line_from_cells(env, row_cells, cols)?;
+            // \n already in buffer; extend last bg overlay to cover it
+            if (row as u16) < backend.get_rows() - 1 {
+                if let Some(ov) = last_ov {
+                    let line_content_end: i64 = env.call("line-end-position", [])?.into_rust()?;
+                    self.extend_overlay_for_newline(env, ov, line_content_end)?;
+                }
+            }
         }
 
         Ok(())
@@ -789,9 +823,13 @@ impl BatchRenderer {
 
         let all_rows = backend.get_screen_rows_batch(0, rows as u16);
         for (row_idx, row_cells) in all_rows.iter().enumerate() {
-            self.render_line_from_cells(env, row_cells, cols)?;
+            let last_ov = self.render_line_from_cells(env, row_cells, cols)?;
             if row_idx < rows as usize - 1 {
+                let line_content_end: i64 = env.call("point", [])?.into_rust()?;
                 env.call("insert", ["\n".into_lisp(env)?])?;
+                if let Some(ov) = last_ov {
+                    self.extend_overlay_for_newline(env, ov, line_content_end)?;
+                }
             }
         }
 
@@ -1280,27 +1318,54 @@ impl BatchRenderer {
             None => return Ok(()),
         };
 
-        self.render_line_from_cells(env, &row_cells, cols)
+        self.render_line_from_cells(env, &row_cells, cols)?;
+        Ok(())
     }
 
-    fn render_line_from_cells(&self, env: &Env, row_cells: &[Cell], cols: u16) -> Result<()> {
+    /// Extend an overlay by 1 position to cover `\n`, making `:extend t` effective.
+    /// Only extends when the overlay reaches the end of the line content
+    /// (`line_content_end`).  Partial bg overlays (e.g., colored text in the
+    /// middle of a line) should NOT extend to the window edge.
+    fn extend_overlay_for_newline(
+        &self,
+        env: &Env,
+        overlay: Value<'_>,
+        line_content_end: i64,
+    ) -> Result<()> {
+        let ov_end: i64 = env.call("overlay-end", [overlay])?.into_rust()?;
+        if ov_end >= line_content_end {
+            let ov_start = env.call("overlay-start", [overlay])?;
+            env.call("move-overlay", [overlay, ov_start, (ov_end + 1).into_lisp(env)?])?;
+        }
+        Ok(())
+    }
+
+    /// Render a row's cells into the buffer with overlays.
+    /// Returns the last overlay that has a background color, so callers
+    /// can extend it to cover `\n` for `:extend t` to work at EOL.
+    fn render_line_from_cells<'a>(&self, env: &'a Env, row_cells: &[Cell], cols: u16) -> Result<Option<Value<'a>>> {
         if row_cells.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
 
         let result = cells_to_text_and_spans(row_cells, Some(cols));
+        let full_row_len = result.text.len();
 
         // Trim trailing whitespace but preserve trailing spaces with non-default
         // background color (used by alt-screen apps for row background fill).
         let text_end = result.text.trim_end().len();
-        let bg_end = result
+        let non_default_bg_spans = result
             .spans
             .iter()
-            .filter(|span| !matches!(span.bg, Color::Default))
-            .map(|span| span.end)
-            .max()
-            .unwrap_or(0);
-        let trimmed_len = text_end.max(bg_end).min(result.text.len());
+            .filter(|span| !matches!(span.bg, Color::Default));
+        let bg_start = non_default_bg_spans.clone().map(|s| s.start).min().unwrap_or(full_row_len);
+        let bg_end = non_default_bg_spans.map(|s| s.end).max().unwrap_or(0);
+        let trimmed_len = text_end.max(bg_end).min(full_row_len);
+
+        // Check if non-default bg fills the ENTIRE row (from column 0 to end).
+        // Partial bg that only reaches the end (e.g., autocomplete BCE from mid-row)
+        // must NOT extend — only full-row bg fills (vim/htop status bars) should.
+        let bg_fills_to_end = bg_start == 0 && bg_end >= full_row_len && full_row_len > 0;
         let content = &result.text[..trimmed_len];
 
         let start_pos: i64 = env.call("point", [])?.into_rust()?;
@@ -1323,6 +1388,8 @@ impl BatchRenderer {
         } else {
             None
         };
+
+        let mut last_bg_overlay: Option<Value> = None;
 
         for span in &result.spans {
             if span.start >= trimmed_len {
@@ -1353,10 +1420,13 @@ impl BatchRenderer {
                     "overlay-put",
                     [overlay, env.intern("vtermrs")?, true.into_lisp(env)?],
                 )?;
+                if !matches!(span.bg, Color::Default) && bg_fills_to_end && self.alt_screen {
+                    last_bg_overlay = Some(overlay);
+                }
             }
         }
 
-        Ok(())
+        Ok(last_bg_overlay)
     }
 
     fn create_overlay(
@@ -1411,6 +1481,9 @@ impl BatchRenderer {
         if let Some(bg_val) = self.color_to_value(env, bg)? {
             props.push(env.intern(":background")?);
             props.push(bg_val);
+            // Extend background to window edge at end of line (Emacs 27+)
+            props.push(env.intern(":extend")?);
+            props.push(env.intern("t")?);
         }
 
         if attrs.contains(CellAttrs::BOLD) {
@@ -1501,6 +1574,7 @@ impl BatchRenderer {
         }
         if let Some(bg_str) = Self::color_to_string_static(bg) {
             parts.push(format!(":background \"{}\"", bg_str));
+            parts.push(":extend t".to_string());
         }
         if attrs.contains(CellAttrs::BOLD) {
             parts.push(":weight bold".to_string());
@@ -1575,13 +1649,10 @@ impl BatchRenderer {
             Color::Indexed(idx) => {
                 let i = *idx as i32;
                 if i < 16 {
-                    // Must match vtermrs--default-colors in vtermrs.el
-                    const COLORS: [&str; 16] = [
-                        "#2B2B2B", "#E00000", "#00E000", "#E0E000", "#0000E0", "#E000E0",
-                        "#00E0E0", "#F0F0F0", "#5F5F5F", "#FF5F5F", "#5FFF5F", "#FFFF5F",
-                        "#5F5FFF", "#FF5FFF", "#5FFFFF", "#FFFFFF",
-                    ];
-                    COLORS.get(i as usize).map(|s| s.to_string())
+                    // Use idx:N format so parse_face_string resolves via
+                    // vtermrs--get-color (Emacs palette), ensuring consistency
+                    // with the overlay path and the user's terminal theme.
+                    Some(format!("idx:{}", i))
                 } else if i < 232 {
                     let idx = i - 16;
                     let r = idx / 36;
@@ -1616,18 +1687,23 @@ impl BatchRenderer {
 
     pub fn render_cells_to_hash_static(cells: &[Cell]) -> RowHash {
         let result = cells_to_text_and_spans(cells, None);
+        let full_row_len = result.text.len();
 
         // Preserve trailing spaces that have non-default background color.
         // Alt-screen apps (vim, htop) use background-colored spaces to fill rows.
         let text_end = result.text.trim_end().len();
-        let bg_end = result
+        let non_default_bg_spans = result
             .spans
             .iter()
-            .filter(|span| !matches!(span.bg, Color::Default))
-            .map(|span| span.end)
-            .max()
-            .unwrap_or(0);
-        let trimmed_len = text_end.max(bg_end).min(result.text.len());
+            .filter(|span| !matches!(span.bg, Color::Default));
+        let bg_start = non_default_bg_spans.clone().map(|s| s.start).min().unwrap_or(full_row_len);
+        let bg_end = non_default_bg_spans.map(|s| s.end).max().unwrap_or(0);
+        let trimmed_len = text_end.max(bg_end).min(full_row_len);
+
+        // Check if non-default bg fills the ENTIRE row (from column 0 to end).
+        // Partial bg that only reaches the end (e.g., autocomplete BCE from mid-row)
+        // must NOT extend — only full-row bg fills (vim/htop status bars) should.
+        let bg_fills_to_end = bg_start == 0 && bg_end >= full_row_len && full_row_len > 0;
         let content_trimmed = result.text[..trimmed_len].to_string();
 
         let spans: Vec<(usize, usize, String)> = result
@@ -1660,6 +1736,7 @@ impl BatchRenderer {
             hash,
             content: content_trimmed,
             spans,
+            bg_fills_to_end,
         }
     }
 
@@ -1718,16 +1795,32 @@ impl BatchRenderer {
         let mut pos = 0usize;
 
         for (row_idx, row_hash) in row_hashes.iter().enumerate() {
+            let row_span_start = spans.len();
             for (start, end, face_str) in &row_hash.spans {
                 spans.push((pos + start, pos + end, face_str.clone()));
             }
 
             text.push_str(&row_hash.content);
             pos += row_hash.content.len();
-
             if row_idx < rows as usize - 1 {
                 text.push('\n');
                 pos += 1;
+
+                // Extend the last overlay with :background on this row to cover
+                // the '\n' character.  This makes Emacs's `:extend t` fill the
+                // EOL area with the row's background color (needed for htop etc.).
+                // Only extend when the bg originally filled to the full terminal
+                // row width — partial bg segments (like htop's "I/O" label) must
+                // NOT extend to the window edge.
+                if row_hash.bg_fills_to_end && self.alt_screen {
+                    if let Some(last_bg) = spans[row_span_start..]
+                        .iter_mut()
+                        .rev()
+                        .find(|(_, _, face)| face.contains(":background"))
+                    {
+                        last_bg.1 = pos; // end now includes the '\n'
+                    }
+                }
             }
         }
 
@@ -1932,7 +2025,66 @@ impl BatchRenderer {
                         i += 1;
                     }
                 }
-                ":underline" | ":strike-through" | ":inverse-video" => {
+                ":underline" => {
+                    if i + 1 < parts.len() {
+                        if parts[i + 1] == "t" {
+                            props.push(env.intern(":underline")?);
+                            props.push(env.intern("t")?);
+                            i += 2;
+                        } else if parts[i + 1].starts_with('(') {
+                            // Complex underline spec: (:style wave), (:color "#FF" :style wave)
+                            // Collect tokens until closing paren
+                            let mut j = i + 1;
+                            while j < parts.len() {
+                                if parts[j].ends_with(')') {
+                                    break;
+                                }
+                                j += 1;
+                            }
+                            // Parse inner spec
+                            let mut ul_props: Vec<Value> = Vec::new();
+                            let mut k = i + 1;
+                            while k <= j && k < parts.len() {
+                                let token = parts[k].trim_matches(|c| c == '(' || c == ')');
+                                match token {
+                                    ":style" => {
+                                        if k + 1 <= j && k + 1 < parts.len() {
+                                            let style = parts[k + 1].trim_end_matches(')');
+                                            ul_props.push(env.intern(":style")?);
+                                            ul_props.push(env.intern(style)?);
+                                            k += 2;
+                                        } else {
+                                            k += 1;
+                                        }
+                                    }
+                                    ":color" => {
+                                        if k + 1 <= j && k + 1 < parts.len() {
+                                            let color = parts[k + 1]
+                                                .trim_matches('"')
+                                                .trim_end_matches(')');
+                                            ul_props.push(env.intern(":color")?);
+                                            ul_props.push(color.into_lisp(env)?);
+                                            k += 2;
+                                        } else {
+                                            k += 1;
+                                        }
+                                    }
+                                    _ => k += 1,
+                                }
+                            }
+                            if !ul_props.is_empty() {
+                                props.push(env.intern(":underline")?);
+                                props.push(env.call("list", &ul_props)?);
+                            }
+                            i = j + 1;
+                        } else {
+                            i += 1;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                ":strike-through" | ":inverse-video" | ":extend" => {
                     if i + 1 < parts.len() && parts[i + 1] == "t" {
                         props.push(env.intern(parts[i])?);
                         props.push(env.intern("t")?);
@@ -2214,6 +2366,7 @@ impl BatchRenderer {
 
                 // Create overlays matching char-diff format
                 let has_mb = hash.content.len() != hash.content.chars().count();
+                let mut last_bg_overlay: Option<Value> = None;
                 for (s, e, face_str) in &hash.spans {
                     if !face_str.is_empty() {
                         let (cs, ce) = if has_mb {
@@ -2233,12 +2386,19 @@ impl BatchRenderer {
                                 [span_start.into_lisp(env)?, span_end.into_lisp(env)?],
                             )?;
                             env.call("overlay-put", [overlay, env.intern("face")?, face_val])?;
+                            if face_str.contains(":background") && hash.bg_fills_to_end && self.alt_screen {
+                                last_bg_overlay = Some(overlay);
+                            }
                         }
                     }
                 }
 
                 if (row_idx as i32) < rows as i32 - 1 {
+                    let line_content_end: i64 = env.call("point", [])?.into_rust()?;
                     env.call("insert", ["\n".into_lisp(env)?])?;
+                    if let Some(ov) = last_bg_overlay {
+                        self.extend_overlay_for_newline(env, ov, line_content_end)?;
+                    }
                 }
 
                 self.prev_rows[row_idx] = Some(hash);
@@ -2330,6 +2490,7 @@ impl BatchRenderer {
                 env.call("insert", [new_hash.content.as_str().into_lisp(env)?])?;
                 // Add new overlays with byte-to-char conversion
                 let new_line_end: i64 = env.call("line-end-position", [])?.into_rust()?;
+                let mut last_bg_overlay: Option<Value> = None;
                 for (s, e, face_str) in &new_hash.spans {
                     if !face_str.is_empty() && *s < new_hash.content.len() {
                         let se = (*e).min(new_hash.content.len());
@@ -2348,8 +2509,18 @@ impl BatchRenderer {
                                     [span_start.into_lisp(env)?, span_end.into_lisp(env)?],
                                 )?;
                                 env.call("overlay-put", [overlay, env.intern("face")?, face_val])?;
+                                if face_str.contains(":background") && new_hash.bg_fills_to_end && self.alt_screen {
+                                    last_bg_overlay = Some(overlay);
+                                }
                             }
                         }
+                    }
+                }
+                // Extend last bg overlay to cover \n (already in buffer)
+                if row < rows as i32 - 1 {
+                    if let Some(ov) = last_bg_overlay {
+                        let line_content_end: i64 = env.call("line-end-position", [])?.into_rust()?;
+                        self.extend_overlay_for_newline(env, ov, line_content_end)?;
                     }
                 }
                 self.prev_rows[row as usize] = Some(new_hash);
@@ -2411,6 +2582,7 @@ impl BatchRenderer {
 
             // Phase 3: Add overlays at new (post-text-op) positions (ASCII-only)
             let point_max_after_ops: i64 = env.call("point-max", [])?.into_rust()?;
+            let mut last_bg_overlay: Option<Value> = None;
             for op in &char_diff.overlay_ops {
                 if let OverlayOp::Add { start, end, face } = op {
                     if !face.is_empty() {
@@ -2429,8 +2601,18 @@ impl BatchRenderer {
                                 [span_start.into_lisp(env)?, span_end.into_lisp(env)?],
                             )?;
                             env.call("overlay-put", [overlay, env.intern("face")?, face_val])?;
+                            if face.contains(":background") && new_hash.bg_fills_to_end && self.alt_screen {
+                                last_bg_overlay = Some(overlay);
+                            }
                         }
                     }
+                }
+            }
+            // Extend last bg overlay to cover \n (already in buffer)
+            if row < rows as i32 - 1 {
+                if let Some(ov) = last_bg_overlay {
+                    let line_content_end: i64 = env.call("line-end-position", [])?.into_rust()?;
+                    self.extend_overlay_for_newline(env, ov, line_content_end)?;
                 }
             }
 
@@ -2727,11 +2909,13 @@ mod tests {
             hash: 0,
             content: "hello".to_string(),
             spans: vec![],
+            bg_fills_to_end: false,
         };
         let curr = RowHash {
             hash: 1,
             content: "hello!".to_string(),
             spans: vec![],
+            bg_fills_to_end: false,
         };
         let diff = BatchRenderer::compute_char_diff(&prev, &curr);
         assert!(!diff.text_ops.is_empty());
@@ -2744,11 +2928,13 @@ mod tests {
             hash: 0,
             content: "hello".to_string(),
             spans: vec![],
+            bg_fills_to_end: false,
         };
         let curr = RowHash {
             hash: 0,
             content: "hello".to_string(),
             spans: vec![(0, 5, "bold".to_string())],
+            bg_fills_to_end: false,
         };
         let diff = BatchRenderer::compute_char_diff(&prev, &curr);
         assert!(diff.text_ops.is_empty());
@@ -2761,11 +2947,13 @@ mod tests {
             hash: 0,
             content: "hello".to_string(),
             spans: vec![(0, 5, "red".to_string())],
+            bg_fills_to_end: false,
         };
         let curr = RowHash {
             hash: 1,
             content: "hello world".to_string(),
             spans: vec![(0, 5, "red".to_string()), (6, 11, "blue".to_string())],
+            bg_fills_to_end: false,
         };
         let diff = BatchRenderer::compute_char_diff(&prev, &curr);
         assert!(!diff.text_ops.is_empty());
@@ -2778,11 +2966,13 @@ mod tests {
             hash: 0,
             content: "[####      ] 40%".to_string(),
             spans: vec![(1, 5, ":foreground \"green\"".to_string())],
+            bg_fills_to_end: false,
         };
         let curr = RowHash {
             hash: 1,
             content: "[#####     ] 50%".to_string(),
             spans: vec![(1, 6, ":foreground \"green\"".to_string())],
+            bg_fills_to_end: false,
         };
         let diff = BatchRenderer::compute_char_diff(&prev, &curr);
         assert!(!diff.text_ops.is_empty() || !diff.overlay_ops.is_empty());
@@ -2794,11 +2984,13 @@ mod tests {
             hash: 0,
             content: "command_".to_string(),
             spans: vec![],
+            bg_fills_to_end: false,
         };
         let curr = RowHash {
             hash: 1,
             content: "command_x".to_string(),
             spans: vec![],
+            bg_fills_to_end: false,
         };
         let diff = BatchRenderer::compute_char_diff(&prev, &curr);
         assert_eq!(diff.text_ops.len(), 1);
@@ -2811,11 +3003,13 @@ mod tests {
             hash: 0,
             content: "hello".to_string(),
             spans: vec![],
+            bg_fills_to_end: false,
         };
         let curr = RowHash {
             hash: 1,
             content: "hell".to_string(),
             spans: vec![],
+            bg_fills_to_end: false,
         };
         let diff = BatchRenderer::compute_char_diff(&prev, &curr);
         assert_eq!(diff.text_ops.len(), 1);
@@ -2835,6 +3029,7 @@ mod tests {
                 (4, 9, "green".to_string()),
                 (10, 14, "blue".to_string()),
             ],
+            bg_fills_to_end: false,
         };
         let curr = RowHash {
             hash: 1,
@@ -2844,6 +3039,7 @@ mod tests {
                 (5, 10, "green".to_string()),
                 (11, 15, "blue".to_string()),
             ],
+            bg_fills_to_end: false,
         };
         let diff = BatchRenderer::compute_char_diff(&prev, &curr);
         assert!(!diff.text_ops.is_empty());
@@ -3089,7 +3285,7 @@ mod empty_cell_tests {
 #[cfg(test)]
 mod span_offset_tests {
     use super::*;
-    use crate::backend::{Cell, CellAttrs, Color, UnderlineStyle};
+    use crate::backend::{Cell, Color};
 
     fn make_cell(ch: char, width: u8, fg: Color) -> Cell {
         let mut cell = Cell::new(ch);

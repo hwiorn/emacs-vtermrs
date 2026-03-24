@@ -55,11 +55,13 @@ impl Dimensions for TermSize {
     }
 }
 
-/// Shared event listener that captures title changes via interior mutability
+/// Shared event listener that captures title/bell/cursor changes via interior mutability
 #[cfg(feature = "backend-alacritty")]
 #[derive(Debug, Clone)]
 struct SharedListener {
     title: Arc<RwLock<Option<String>>>,
+    bell_pending: Arc<std::sync::atomic::AtomicBool>,
+    cursor_blinking_changed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(feature = "backend-alacritty")]
@@ -71,6 +73,12 @@ impl alacritty_terminal::event::EventListener for SharedListener {
             }
             alacritty_terminal::event::Event::ResetTitle => {
                 *self.title.write() = None;
+            }
+            alacritty_terminal::event::Event::Bell => {
+                self.bell_pending.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            alacritty_terminal::event::Event::CursorBlinkingChange => {
+                self.cursor_blinking_changed.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             _ => {}
         }
@@ -96,6 +104,14 @@ pub struct AlacrittyBackend {
     prev_scrollback_len: usize,
     #[cfg(feature = "backend-alacritty")]
     prev_alt_screen: bool,
+    #[cfg(feature = "backend-alacritty")]
+    prev_cursor_visible: bool,
+    #[cfg(feature = "backend-alacritty")]
+    prev_cursor_shape: u8,
+    #[cfg(feature = "backend-alacritty")]
+    default_fg: Option<(u8, u8, u8)>,
+    #[cfg(feature = "backend-alacritty")]
+    default_bg: Option<(u8, u8, u8)>,
 }
 
 #[cfg(feature = "backend-alacritty")]
@@ -110,6 +126,11 @@ impl AlacrittyBackend {
 
     pub fn clear_invalidated(&mut self) {
         self.damage = None;
+    }
+
+    pub fn set_default_colors(&mut self, fg: (u8, u8, u8), bg: (u8, u8, u8)) {
+        self.default_fg = Some(fg);
+        self.default_bg = Some(bg);
     }
 
     fn convert_color(color: &alacritty_terminal::vte::ansi::Color) -> Color {
@@ -251,6 +272,8 @@ impl VtBackend for AlacrittyBackend {
         let config = Config::default();
         let listener = SharedListener {
             title: Arc::new(RwLock::new(None)),
+            bell_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cursor_blinking_changed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         let term = Term::new(config, &size, listener.clone());
 
@@ -269,6 +292,10 @@ impl VtBackend for AlacrittyBackend {
             event_tx: None,
             prev_scrollback_len: 0,
             prev_alt_screen: false,
+            prev_cursor_visible: true,
+            prev_cursor_shape: 1, // Block
+            default_fg: None,
+            default_bg: None,
         })
     }
 
@@ -323,6 +350,47 @@ impl VtBackend for AlacrittyBackend {
                 let _ = tx.send(TermEvent::AltScreenChanged(current_alt_screen));
             }
             self.prev_alt_screen = current_alt_screen;
+        }
+
+        // Emit bell event if triggered during this input
+        if self.listener.bell_pending.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            if let Some(ref tx) = self.event_tx {
+                let _ = tx.send(TermEvent::Bell);
+            }
+        }
+
+        // Detect cursor visibility changes (DECTCEM)
+        {
+            use alacritty_terminal::term::TermMode;
+            let cursor_visible = self.term.read().mode().contains(TermMode::SHOW_CURSOR);
+            if cursor_visible != self.prev_cursor_visible {
+                if let Some(ref tx) = self.event_tx {
+                    let _ = tx.send(TermEvent::CursorVisibilityChanged(cursor_visible));
+                }
+                self.prev_cursor_visible = cursor_visible;
+            }
+        }
+
+        // Detect cursor shape changes (DECSCUSR)
+        {
+            use alacritty_terminal::vte::ansi::CursorShape as ACursorShape;
+            let style = self.term.read().cursor_style();
+            let shape_val: u8 = match style.shape {
+                ACursorShape::Underline => 2,
+                ACursorShape::Beam => 3,
+                _ => 1, // Block, HollowBlock, Hidden → default block
+            };
+            if shape_val != self.prev_cursor_shape {
+                let shape = match shape_val {
+                    2 => crate::osc_interceptor::CursorShape::Underline,
+                    3 => crate::osc_interceptor::CursorShape::Bar,
+                    _ => crate::osc_interceptor::CursorShape::Block,
+                };
+                if let Some(ref tx) = self.event_tx {
+                    let _ = tx.send(TermEvent::CursorShapeChanged(shape));
+                }
+                self.prev_cursor_shape = shape_val;
+            }
         }
 
         // Collect per-line damage from alacritty's damage tracking API.
@@ -679,6 +747,7 @@ impl AlacrittyBackend {
         false
     }
     pub fn clear_invalidated(&mut self) {}
+    pub fn set_default_colors(&mut self, _fg: (u8, u8, u8), _bg: (u8, u8, u8)) {}
 }
 
 #[cfg(not(feature = "backend-alacritty"))]

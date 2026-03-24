@@ -500,6 +500,79 @@ impl Drop for ImageStorage {
 }
 
 // =============================================================================
+// Raw pixel data → PPM conversion
+// =============================================================================
+
+/// Convert raw RGBA pixel data to PPM (P6) format that Emacs can display.
+/// PPM format: "P6\n<width> <height>\n255\n" + raw RGB bytes.
+/// Returns None if dimensions don't match data length.
+pub fn rgba_to_ppm(data: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+    let expected = (width as usize) * (height as usize) * 4;
+    if data.len() != expected {
+        return None;
+    }
+
+    let header = format!("P6\n{} {}\n255\n", width, height);
+    let rgb_len = (width as usize) * (height as usize) * 3;
+    let mut ppm = Vec::with_capacity(header.len() + rgb_len);
+    ppm.extend_from_slice(header.as_bytes());
+
+    // Strip alpha channel: take R, G, B, skip A for each pixel
+    for pixel in data.chunks_exact(4) {
+        ppm.push(pixel[0]);
+        ppm.push(pixel[1]);
+        ppm.push(pixel[2]);
+    }
+
+    Some(ppm)
+}
+
+/// Convert raw RGB pixel data to PPM (P6) format.
+/// Returns None if dimensions don't match data length.
+pub fn rgb_to_ppm(data: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+    let expected = (width as usize) * (height as usize) * 3;
+    if data.len() != expected {
+        return None;
+    }
+
+    let header = format!("P6\n{} {}\n255\n", width, height);
+    let mut ppm = Vec::with_capacity(header.len() + data.len());
+    ppm.extend_from_slice(header.as_bytes());
+    ppm.extend_from_slice(data);
+
+    Some(ppm)
+}
+
+/// Convert raw pixel data to PPM, writing result to a temp file.
+/// Returns the path to the new PPM file, or None on failure.
+pub fn raw_to_ppm_file(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    is_rgba: bool,
+) -> Option<PathBuf> {
+    let ppm = if is_rgba {
+        rgba_to_ppm(data, width, height)?
+    } else {
+        rgb_to_ppm(data, width, height)?
+    };
+
+    let temp_dir = std::env::temp_dir().join("vtermrs-images");
+    let _ = fs::create_dir_all(&temp_dir);
+    let path = temp_dir.join(format!(
+        "img-{}-{}.ppm",
+        std::process::id(),
+        GLOBAL_PPM_COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+
+    let mut file = File::create(&path).ok()?;
+    file.write_all(&ppm).ok()?;
+    Some(path)
+}
+
+static GLOBAL_PPM_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+// =============================================================================
 // Tests
 // =============================================================================
 
@@ -675,5 +748,41 @@ mod tests {
         );
 
         assert!(id.is_none());
+    }
+
+    #[test]
+    fn test_rgba_to_ppm() {
+        // 2x2 RGBA image: red, green, blue, white
+        let rgba = vec![
+            255, 0, 0, 255, // red
+            0, 255, 0, 255, // green
+            0, 0, 255, 255, // blue
+            255, 255, 255, 255, // white
+        ];
+        let ppm = rgba_to_ppm(&rgba, 2, 2).unwrap();
+        assert!(ppm.starts_with(b"P6\n2 2\n255\n"));
+        let header_len = b"P6\n2 2\n255\n".len();
+        // RGB data should be 2*2*3 = 12 bytes
+        assert_eq!(ppm.len() - header_len, 12);
+        // Check pixels (alpha stripped)
+        assert_eq!(&ppm[header_len..header_len + 3], &[255, 0, 0]);
+        assert_eq!(&ppm[header_len + 3..header_len + 6], &[0, 255, 0]);
+        assert_eq!(&ppm[header_len + 6..header_len + 9], &[0, 0, 255]);
+        assert_eq!(&ppm[header_len + 9..header_len + 12], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn test_rgb_to_ppm() {
+        let rgb = vec![255, 0, 0, 0, 255, 0]; // 2x1: red, green
+        let ppm = rgb_to_ppm(&rgb, 2, 1).unwrap();
+        assert!(ppm.starts_with(b"P6\n2 1\n255\n"));
+        let header_len = b"P6\n2 1\n255\n".len();
+        assert_eq!(&ppm[header_len..], &[255, 0, 0, 0, 255, 0]);
+    }
+
+    #[test]
+    fn test_rgba_to_ppm_wrong_size() {
+        // Wrong size: 3 bytes for a 1x1 RGBA (should be 4)
+        assert!(rgba_to_ppm(&[1, 2, 3], 1, 1).is_none());
     }
 }

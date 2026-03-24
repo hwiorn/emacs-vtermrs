@@ -28,6 +28,9 @@ pub struct GhosttyBackend {
     default_fg: (u8, u8, u8),
     default_bg: (u8, u8, u8),
     prev_alt_screen: bool,
+    prev_cursor_visible: bool,
+    prev_cursor_shape: u8,
+    prev_reverse_video: bool,
 }
 
 #[cfg(not(feature = "backend-ghostty"))]
@@ -67,17 +70,26 @@ impl GhosttyBackend {
         );
     }
 
-    fn color_from_flags(&self, r: u8, g: u8, b: u8, color_flags: u8, palette_idx: u8, is_fg: bool) -> Color {
+    fn color_from_flags(&self, r: u8, g: u8, b: u8, color_flags: u8, _palette_idx: u8, is_fg: bool) -> Color {
         let default_bit = if is_fg { 0x01 } else { 0x02 };
         if color_flags & default_bit != 0 {
-            Color::Default
-        } else {
+            // Use Ghostty's palette flag to distinguish true default from BCE:
+            // - default_bit=1 + palette_bit=1: BCE (background color erase) — use RGB
+            // - default_bit=1 + palette_bit=0: truly default color
+            // This avoids fragile RGB equality checks that could false-positive
+            // if a theme color coincidentally matches the default.
             let palette_bit = if is_fg { 0x04 } else { 0x08 };
             if color_flags & palette_bit != 0 {
-                Color::Indexed(palette_idx)
-            } else {
                 Color::Rgb(r, g, b)
+            } else {
+                Color::Default
             }
+        } else {
+            // Always use the resolved RGB values from Ghostty's theme.
+            // Color::Indexed would be resolved through vtermrs's hardcoded palette
+            // which doesn't match Ghostty's actual theme colors (e.g., Ghostty green
+            // index 2 = (181,189,104) vs hardcoded #00E000).
+            Color::Rgb(r, g, b)
         }
     }
 
@@ -269,6 +281,9 @@ impl VtBackend for GhosttyBackend {
             default_fg: (255, 255, 255),
             default_bg: (0, 0, 0),
             prev_alt_screen: false,
+            prev_cursor_visible: true,
+            prev_cursor_shape: 1, // block
+            prev_reverse_video: false,
         })
     }
 
@@ -358,6 +373,45 @@ impl VtBackend for GhosttyBackend {
             self.full_redraw = true;
         }
 
+        // Detect cursor visibility changes (DECTCEM)
+        {
+            let cursor_visible = self.terminal.is_cursor_visible();
+            if cursor_visible != self.prev_cursor_visible {
+                if let Some(ref tx) = self.event_tx {
+                    tx.send(crate::event::TermEvent::CursorVisibilityChanged(cursor_visible));
+                }
+                self.prev_cursor_visible = cursor_visible;
+            }
+        }
+
+        // Detect cursor shape changes (DECSCUSR)
+        {
+            let style = self.terminal.cursor_style();
+            if style != self.prev_cursor_shape {
+                let shape = match style {
+                    1 => crate::osc_interceptor::CursorShape::Block,
+                    2 => crate::osc_interceptor::CursorShape::Underline,
+                    3 => crate::osc_interceptor::CursorShape::Bar,
+                    _ => crate::osc_interceptor::CursorShape::Default,
+                };
+                if let Some(ref tx) = self.event_tx {
+                    tx.send(crate::event::TermEvent::CursorShapeChanged(shape));
+                }
+                self.prev_cursor_shape = style;
+            }
+        }
+
+        // Detect reverse video changes (DECSCNM)
+        {
+            let reverse_video = self.terminal.is_reverse_video();
+            if reverse_video != self.prev_reverse_video {
+                if let Some(ref tx) = self.event_tx {
+                    tx.send(crate::event::TermEvent::ReverseVideoChanged(reverse_video));
+                }
+                self.prev_reverse_video = reverse_video;
+            }
+        }
+
         if let Ok(dirty) = self.terminal.take_dirty_viewport_rows(self.rows) {
             if !dirty.is_empty() {
                 // Filter out invalid row numbers
@@ -369,63 +423,6 @@ impl VtBackend for GhosttyBackend {
         }
 
         Ok(())
-    }
-
-    fn get_cell(&self, row: i32, col: u16) -> Cell {
-        if row < 0 || row >= self.rows as i32 {
-            return Cell::new(' ');
-        }
-
-        let cell_data = self.terminal.get_cell_at(row as u16, col);
-
-        let fg = self.color_from_flags(cell_data.fg.r, cell_data.fg.g, cell_data.fg.b, cell_data.color_flags, cell_data.fg_palette_idx, true);
-        let bg = self.color_from_flags(cell_data.bg.r, cell_data.bg.g, cell_data.bg.b, cell_data.color_flags, cell_data.bg_palette_idx, false);
-
-        let mut attrs = CellAttrs::empty();
-        if cell_data.flags & 0x02 != 0 {
-            attrs |= CellAttrs::BOLD;
-        }
-        if cell_data.flags & 0x04 != 0 {
-            attrs |= CellAttrs::ITALIC;
-        }
-        if cell_data.flags & 0x08 != 0 {
-            attrs |= CellAttrs::UNDERLINE;
-        }
-        if cell_data.flags & 0x01 != 0 {
-            attrs |= CellAttrs::REVERSE;
-        }
-        if cell_data.flags & 0x40 != 0 {
-            attrs |= CellAttrs::STRIKE;
-        }
-        if cell_data.flags & 0x10 != 0 {
-            attrs |= CellAttrs::DIM;
-        }
-        if cell_data.flags & 0x20 != 0 {
-            attrs |= CellAttrs::CONCEAL;
-        }
-
-        let underline_color = self.terminal.get_cell_underline_color(row as u16, col)
-            .map(|(r, g, b)| Color::Rgb(r, g, b));
-
-        let extra_cps = self.terminal.get_cell_grapheme(row as u16, col);
-        let mut chars = ['\0'; 6];
-        chars[0] = cell_data.char;
-        let mut char_count: u8 = if cell_data.char == '\0' { 0 } else { 1 };
-        for (i, cp) in extra_cps.iter().enumerate().take(5) {
-            chars[1 + i] = *cp;
-            char_count += 1;
-        }
-
-        Cell {
-            chars,
-            char_count,
-            width: cell_data.width,
-            fg,
-            bg,
-            attrs,
-            underline_style: Self::underline_from_flags(cell_data.color_flags),
-            underline_color,
-        }
     }
 
     fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
@@ -454,25 +451,6 @@ impl VtBackend for GhosttyBackend {
             row: pos.row.min(self.rows.saturating_sub(1)),
             col: pos.col.min(self.cols.saturating_sub(1)),
         }
-    }
-
-    fn is_eol(&self, row: i32, col: u16) -> bool {
-        if row < 0 || row >= self.rows as i32 {
-            return true;
-        }
-
-        let row_text = self
-            .terminal
-            .dump_viewport_row(row as u16)
-            .unwrap_or_default();
-        let chars: Vec<char> = row_text.chars().collect();
-
-        for i in (col as usize)..chars.len() {
-            if chars.get(i).copied().unwrap_or(' ') != ' ' {
-                return false;
-            }
-        }
-        true
     }
 
     fn get_title(&self) -> Option<String> {
@@ -676,12 +654,13 @@ impl VtBackend for GhosttyBackend {
         if row >= self.rows {
             return true;
         }
-
-        let row_text = self.terminal.dump_viewport_row(row).unwrap_or_default();
-        let chars: Vec<char> = row_text.chars().collect();
-
-        for i in (col as usize)..chars.len() {
-            if chars.get(i).copied().unwrap_or(' ') != ' ' {
+        for c in col..self.cols {
+            let cell = self.terminal.get_cell_at(row, c);
+            if cell.char != ' ' && cell.char != '\0' {
+                return false;
+            }
+            let bg_default = cell.color_flags & 0x02 != 0;
+            if !bg_default {
                 return false;
             }
         }
@@ -843,3 +822,153 @@ impl VtBackend for GhosttyBackend {
 unsafe impl Send for GhosttyBackend {}
 #[cfg(feature = "backend-ghostty")]
 unsafe impl Sync for GhosttyBackend {}
+
+#[cfg(all(test, feature = "backend-ghostty"))]
+mod ghostty_tests {
+    use super::*;
+
+    #[test]
+    fn test_ghostty_color_flags_indexed() {
+        // Feed ANSI indexed color sequences and check color_flags
+        let mut backend = GhosttyBackend::new(80, 24).unwrap();
+        // \e[31m = fg red (ANSI index 1), \e[42m = bg green (ANSI index 2)
+        // \e[38;5;9m = fg bright red (index 9), \e[48;5;4m = bg blue (index 4)
+        // \e[38;2;255;128;0m = fg true color RGB
+        backend
+            .process_input(b"\x1b[31mA\x1b[42mB\x1b[0m \x1b[38;5;9mD\x1b[48;5;4mE\x1b[0m \x1b[38;2;255;128;0mG\x1b[0m")
+            .unwrap();
+
+        let cells = backend.get_viewport_row_cells(0);
+        for (i, cell) in cells.iter().take(8).enumerate() {
+            let c = if cell.char_count > 0 { cell.chars[0] } else { ' ' };
+            eprintln!(
+                "col={} char={:?} fg={:?} bg={:?}",
+                i, c, cell.fg, cell.bg
+            );
+        }
+
+        // col 0: 'A' - fg should be Rgb (resolved from palette index 1), bg Default
+        assert!(
+            matches!(cells[0].fg, Color::Rgb(_, _, _)),
+            "Expected Rgb for \\e[31m (palette index 1), got {:?}",
+            cells[0].fg
+        );
+
+        // col 1: 'B' - fg Rgb (index 1), bg Rgb (index 2)
+        assert!(
+            matches!(cells[1].bg, Color::Rgb(_, _, _)),
+            "Expected bg Rgb for \\e[42m (palette index 2), got {:?}",
+            cells[1].bg
+        );
+
+        // col 3: 'D' - fg Rgb (resolved from palette index 9) via \e[38;5;9m
+        assert!(
+            matches!(cells[3].fg, Color::Rgb(_, _, _)),
+            "Expected Rgb for \\e[38;5;9m (palette index 9), got {:?}",
+            cells[3].fg
+        );
+
+        // col 4: 'E' - bg Rgb (resolved from palette index 4) via \e[48;5;4m
+        assert!(
+            matches!(cells[4].bg, Color::Rgb(_, _, _)),
+            "Expected bg Rgb for \\e[48;5;4m (palette index 4), got {:?}",
+            cells[4].bg
+        );
+
+        // col 6: 'G' - fg should be Rgb(255, 128, 0) or similar true color
+        assert!(
+            matches!(cells[6].fg, Color::Rgb(255, 128, 0)),
+            "Expected Rgb(255,128,0) for \\e[38;2;255;128;0m, got {:?}",
+            cells[6].fg
+        );
+    }
+
+    #[test]
+    fn test_ghostty_bce_color_consistency() {
+        // BCE (Background Color Erase): set bg color, write text, erase to EOL
+        // The erased cells should have the SAME color type as the text cells
+        let mut backend = GhosttyBackend::new(80, 24).unwrap();
+        // \e[42m = bg green (index 2), write "AB", then \e[K = erase to end of line
+        backend
+            .process_input(b"\x1b[42mAB\x1b[K")
+            .unwrap();
+
+        let cells = backend.get_viewport_row_cells(0);
+
+        // col 0: 'A' with bg green
+        eprintln!("col=0 char=A bg={:?}", cells[0].bg);
+        // col 1: 'B' with bg green
+        eprintln!("col=1 char=B bg={:?}", cells[1].bg);
+        // col 2: ' ' (BCE erased) with bg green
+        eprintln!("col=2 char=<space> bg={:?}", cells[2].bg);
+        // col 10: ' ' (BCE erased) with bg green
+        eprintln!("col=10 char=<space> bg={:?}", cells[10].bg);
+
+        // Text cell bg
+        let text_bg = &cells[0].bg;
+        // BCE erased cell bg
+        let bce_bg = &cells[2].bg;
+
+        // Both should be the same color representation
+        eprintln!("text_bg={:?} bce_bg={:?}", text_bg, bce_bg);
+
+        // Raw cell data check
+        let raw_text = backend.terminal.get_cell_at(0, 0);
+        let raw_bce = backend.terminal.get_cell_at(0, 2);
+        eprintln!(
+            "raw text: color_flags=0x{:02x} bg_palette_idx={} bg=({},{},{})",
+            raw_text.color_flags, raw_text.bg_palette_idx,
+            raw_text.bg.r, raw_text.bg.g, raw_text.bg.b
+        );
+        eprintln!(
+            "raw bce:  color_flags=0x{:02x} bg_palette_idx={} bg=({},{},{})",
+            raw_bce.color_flags, raw_bce.bg_palette_idx,
+            raw_bce.bg.r, raw_bce.bg.g, raw_bce.bg.b
+        );
+
+        // The critical assertion: text and BCE cells must produce the same Color
+        assert_eq!(
+            format!("{:?}", text_bg),
+            format!("{:?}", bce_bg),
+            "BCE cell bg color must match text cell bg color"
+        );
+    }
+
+    #[test]
+    fn test_ghostty_bce_256color_and_truecolor() {
+        let mut backend = GhosttyBackend::new(80, 24).unwrap();
+        // Row 0: 256-color bg (index 208 = orange) + BCE
+        // Row 1: True color bg + BCE
+        backend
+            .process_input(b"\x1b[48;5;208mX\x1b[K\r\n\x1b[48;2;100;150;200mY\x1b[K")
+            .unwrap();
+
+        let row0 = backend.get_viewport_row_cells(0);
+        let row1 = backend.get_viewport_row_cells(1);
+
+        let raw_text_r0 = backend.terminal.get_cell_at(0, 0);
+        let raw_bce_r0 = backend.terminal.get_cell_at(0, 5);
+        let raw_text_r1 = backend.terminal.get_cell_at(1, 0);
+        let raw_bce_r1 = backend.terminal.get_cell_at(1, 5);
+
+        eprintln!("--- 256-color (index 208) ---");
+        eprintln!("text: bg={:?} flags=0x{:02x} palette_idx={}", row0[0].bg, raw_text_r0.color_flags, raw_text_r0.bg_palette_idx);
+        eprintln!("bce:  bg={:?} flags=0x{:02x} palette_idx={}", row0[5].bg, raw_bce_r0.color_flags, raw_bce_r0.bg_palette_idx);
+
+        eprintln!("--- True color (100,150,200) ---");
+        eprintln!("text: bg={:?} flags=0x{:02x} palette_idx={}", row1[0].bg, raw_text_r1.color_flags, raw_text_r1.bg_palette_idx);
+        eprintln!("bce:  bg={:?} flags=0x{:02x} palette_idx={}", row1[5].bg, raw_bce_r1.color_flags, raw_bce_r1.bg_palette_idx);
+
+        // 256-color: text and BCE should match
+        assert_eq!(
+            format!("{:?}", row0[0].bg), format!("{:?}", row0[5].bg),
+            "256-color BCE mismatch: text={:?} bce={:?}", row0[0].bg, row0[5].bg
+        );
+
+        // True color: text and BCE should match
+        assert_eq!(
+            format!("{:?}", row1[0].bg), format!("{:?}", row1[5].bg),
+            "True color BCE mismatch: text={:?} bce={:?}", row1[0].bg, row1[5].bg
+        );
+    }
+}

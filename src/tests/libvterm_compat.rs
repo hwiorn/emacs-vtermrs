@@ -1029,8 +1029,13 @@ mod libvterm_compat_tests {
     #[cfg(feature = "backend-wezterm")]
     libvterm_compat_tests!(wezterm, crate::backend::wezterm::WeztermBackend, []);
 
+    // Ghostty resolves palette colors to RGB via its theme before exposing them,
+    // so Color::Indexed is never returned — always Color::Rgb with theme values.
     #[cfg(feature = "backend-ghostty")]
-    libvterm_compat_tests!(ghostty, crate::backend::ghostty::GhosttyBackend, []);
+    libvterm_compat_tests!(ghostty, crate::backend::ghostty::GhosttyBackend, [
+        "test_indexed_fg_color",
+        "test_indexed_bg_color"
+    ]);
 
     #[cfg(feature = "backend-alacritty")]
     libvterm_compat_tests!(

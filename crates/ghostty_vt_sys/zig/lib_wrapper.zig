@@ -1366,3 +1366,50 @@ export fn ghostty_vt_terminal_row_is_wrapped(terminal_ptr: ?*anyopaque, row: u16
     const rac = pin.rowAndCell();
     return rac.row.wrap;
 }
+
+// ============================================================
+// Feature E: Cursor Visibility (DECTCEM, mode 25)
+// ============================================================
+
+export fn ghostty_vt_terminal_is_cursor_visible(terminal_ptr: ?*anyopaque) callconv(.c) bool {
+    if (terminal_ptr == null) return true;
+    const handle: *TerminalHandle = @ptrCast(@alignCast(terminal_ptr.?));
+    return handle.terminal.modes.get(.cursor_visible);
+}
+
+// ============================================================
+// Feature F: Cursor Style (DECSCUSR)
+// Returns: 0=default, 1=block, 2=underline, 3=bar
+// ============================================================
+
+export fn ghostty_vt_terminal_cursor_style(terminal_ptr: ?*anyopaque) callconv(.c) u8 {
+    if (terminal_ptr == null) return 0;
+    const handle: *TerminalHandle = @ptrCast(@alignCast(terminal_ptr.?));
+    return switch (handle.terminal.screens.active.cursor.cursor_style) {
+        .block => 1,
+        .underline => 2,
+        .bar => 3,
+        else => 0,
+    };
+}
+
+// ============================================================
+// Feature G: Reverse Video (DECSCNM, mode 5)
+// ============================================================
+
+export fn ghostty_vt_terminal_is_reverse_video(terminal_ptr: ?*anyopaque) callconv(.c) bool {
+    if (terminal_ptr == null) return false;
+    const handle: *TerminalHandle = @ptrCast(@alignCast(terminal_ptr.?));
+    return handle.terminal.modes.get(.reverse_colors);
+}
+
+// ============================================================
+// Feature H: Generic Mode Query
+// ============================================================
+
+export fn ghostty_vt_terminal_is_mode_enabled(terminal_ptr: ?*anyopaque, mode_num: u16, is_ansi: bool) callconv(.c) bool {
+    if (terminal_ptr == null) return false;
+    const handle: *TerminalHandle = @ptrCast(@alignCast(terminal_ptr.?));
+    const mode = terminal.modes.modeFromInt(mode_num, is_ansi) orelse return false;
+    return handle.terminal.modes.get(mode);
+}

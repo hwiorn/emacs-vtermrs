@@ -193,6 +193,8 @@ pub struct KittyImage {
     pub height: Option<u32>,
     pub x_offset: Option<u32>,
     pub y_offset: Option<u32>,
+    pub display_cols: Option<u32>,
+    pub display_rows: Option<u32>,
     pub data: Vec<u8>,
     pub more_data: bool,
     pub source: Option<ImageSource>,
@@ -213,6 +215,7 @@ pub struct KittyImage {
     pub src_y: Option<u32>,
     pub dst_x: Option<u32>,
     pub dst_y: Option<u32>,
+    pub quiet: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -620,7 +623,22 @@ pub struct OscInterceptor {
     kitty_keyboard_flags: KittyKeyboardFlags,
     kitty_keyboard_stack: Vec<KittyKeyboardFlags>,
     kitty_image_chunks: HashMap<u32, ChunkedImageBuilder>,
+    /// Stores the first chunk's image metadata (display_rows, display_cols,
+    /// action, etc.) so they're available when the final chunk is processed.
+    kitty_image_first_params: HashMap<u32, KittyImage>,
+    /// Tracks the image ID of the most recent chunked transmission.
+    /// Continuation chunks (m=1) often omit i=ID; per Kitty protocol,
+    /// the most recently used image ID is assumed.
+    kitty_current_chunk_id: Option<u32>,
     image_limits: ImageLimits,
+    pending_responses: Vec<Vec<u8>>,
+    /// When false, kitty graphics OK responses are suppressed so programs
+    /// like viu fall back to half-block Unicode rendering.
+    /// Set based on `display-graphic-p` in Emacs.
+    supports_graphics: bool,
+    /// Terminal cell height in pixels, used to calculate display_rows
+    /// from image pixel height. Set from `frame-char-height` in Emacs.
+    cell_height: u32,
 }
 
 impl Default for OscInterceptor {
@@ -649,7 +667,22 @@ impl OscInterceptor {
             kitty_keyboard_flags: KittyKeyboardFlags::default(),
             kitty_keyboard_stack: Vec::new(),
             kitty_image_chunks: HashMap::new(),
+            kitty_image_first_params: HashMap::new(),
+            kitty_current_chunk_id: None,
             image_limits: limits,
+            pending_responses: Vec::new(),
+            supports_graphics: true,
+            cell_height: 20, // default, updated from frame-char-height
+        }
+    }
+
+    pub fn set_supports_graphics(&mut self, supports: bool) {
+        self.supports_graphics = supports;
+    }
+
+    pub fn set_cell_height(&mut self, height: u32) {
+        if height > 0 {
+            self.cell_height = height;
         }
     }
 
@@ -663,6 +696,10 @@ impl OscInterceptor {
 
     pub fn set_event_sender(&mut self, sender: EventSender) {
         self.event_sender = Some(sender);
+    }
+
+    pub fn take_pending_responses(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.pending_responses)
     }
 
     pub fn mouse_mode(&self) -> &MouseMode {
@@ -900,6 +937,35 @@ impl OscInterceptor {
                 if let Some(ref sender) = self.event_sender {
                     sender.send(TermEvent::CursorShapeChanged(shape));
                 }
+                true
+            }
+            // DA1: CSI c — Primary Device Attributes (query has no params)
+            (b'c', false, false, false) if self.csi_params.is_empty()
+                || self.csi_params == [0] =>
+            {
+                self.pending_responses.push(b"\x1b[?62;22c".to_vec());
+                true
+            }
+            // DA1 response echo: CSI ? Ps c — suppress PTY echo of our own response
+            (b'c', true, false, false) => true,
+            // DA2: CSI > c — Secondary Device Attributes (query has no params)
+            (b'c', false, true, false) if self.csi_params.is_empty()
+                || self.csi_params == [0] =>
+            {
+                self.pending_responses.push(b"\x1b[>1;0;0c".to_vec());
+                true
+            }
+            // DA2 response echo: CSI > 1;0;0 c — suppress (has params)
+            (b'c', false, true, false) => true,
+            // DSR: CSI 5 n — Device Status Report
+            (b'n', false, false, false) if self.csi_params.first() == Some(&5) => {
+                self.pending_responses.push(b"\x1b[0n".to_vec());
+                true
+            }
+            // DSR: CSI 6 n — Cursor Position Report
+            (b'n', false, false, false) if self.csi_params.first() == Some(&6) => {
+                // Report cursor at (1,1) — programs use this for terminal detection
+                self.pending_responses.push(b"\x1b[1;1R".to_vec());
                 true
             }
             _ => false,
@@ -2089,6 +2155,24 @@ impl OscInterceptor {
             Some(ImageSource::Inline(data.clone()))
         };
 
+        // Inject cursor-down for inline images (same issue as kitty/sixel).
+        // The OSC is consumed, so the backend never moves the cursor.
+        if inline {
+            let rows = match &height {
+                Some(ImageDimension::Cells(n)) => *n,
+                Some(ImageDimension::Pixels(px)) if self.cell_height > 0 => {
+                    (*px + self.cell_height - 1) / self.cell_height
+                }
+                _ => 1, // Fallback: at least 1 row for the image
+            };
+            if rows > 0 {
+                for _ in 0..rows {
+                    self.passthrough.push(b'\n');
+                }
+                self.passthrough.push(b'\r');
+            }
+        }
+
         if let Some(ref sender) = self.event_sender {
             if inline {
                 sender.send(TermEvent::InlineImage(InlineImage {
@@ -2277,6 +2361,19 @@ impl OscInterceptor {
             Err(_) => return false,
         };
 
+        // Suppress PTY echo of our own kitty OK/error responses.
+        // Pattern: "Gi=N;OK" or "Gi=N;ENOENT:..." — these are responses,
+        // not image commands. Consume silently to prevent infinite loops.
+        if let Some(semi_pos) = payload.find(';') {
+            let after_semi = &payload[semi_pos + 1..];
+            if after_semi.starts_with("OK") || after_semi.starts_with("E") {
+                let before_semi = &payload[..semi_pos];
+                if before_semi.starts_with("i=") || before_semi == "i" {
+                    return true; // Suppress echo
+                }
+            }
+        }
+
         let parts: Vec<&str> = payload.splitn(2, ';').collect();
         let params_str = parts.first().unwrap_or(&"");
         let base64_data = parts.get(1).unwrap_or(&"");
@@ -2293,6 +2390,8 @@ impl OscInterceptor {
             height: None,
             x_offset: None,
             y_offset: None,
+            display_cols: None,
+            display_rows: None,
             data: Vec::new(),
             more_data: false,
             source: None,
@@ -2313,6 +2412,7 @@ impl OscInterceptor {
             src_y: None,
             dst_x: None,
             dst_y: None,
+            quiet: 0,
         };
 
         for param in params_str.split(',') {
@@ -2398,8 +2498,11 @@ impl OscInterceptor {
                     "r" => {
                         if image.action == KittyImageAction::Compose {
                             image.src_frame = value.parse().ok();
-                        } else {
+                        } else if image.action == KittyImageAction::AnimationControl {
                             image.frame_number = value.parse().ok();
+                        } else {
+                            // Display rows for Transmit/TransmitAndDisplay/Display
+                            image.display_rows = value.parse().ok();
                         }
                     }
                     "c" => {
@@ -2408,7 +2511,8 @@ impl OscInterceptor {
                         {
                             image.dst_frame = value.parse().ok();
                         } else {
-                            image.base_frame = value.parse().ok();
+                            // Display columns for Transmit/TransmitAndDisplay/Display
+                            image.display_cols = value.parse().ok();
                         }
                     }
                     "z" => image.frame_gap = value.parse().ok(),
@@ -2423,6 +2527,7 @@ impl OscInterceptor {
                     "w" => image.compose_width = value.parse().ok(),
                     "h" => image.compose_height = value.parse().ok(),
                     "C" => image.compose_mode = value.parse().ok(),
+                    "q" => image.quiet = value.parse().unwrap_or(0),
                     _ => {}
                 }
             }
@@ -2434,9 +2539,19 @@ impl OscInterceptor {
             None
         };
 
-        let id = image.image_id.unwrap_or(0);
+        // For continuation chunks that lack i=ID, use the most recently used
+        // image ID (per Kitty protocol spec).
+        let id = image.image_id.unwrap_or_else(|| {
+            self.kitty_current_chunk_id.unwrap_or(0)
+        });
+        // Update image_id on the struct so downstream code sees the resolved ID
+        if image.image_id.is_none() {
+            image.image_id = Some(id);
+        }
 
         if image.more_data {
+            // Track current image ID for continuation chunks that omit i=
+            self.kitty_current_chunk_id = Some(id);
             let builder = self
                 .kitty_image_chunks
                 .entry(id)
@@ -2444,8 +2559,42 @@ impl OscInterceptor {
             if let Some(data) = decoded_data {
                 let _ = builder.add_chunk(&data);
             }
+            // Save the first chunk's image metadata (display_rows, action, etc.)
+            // so it's available when the final chunk is processed.
+            self.kitty_image_first_params.entry(id).or_insert(image);
             return true;
         }
+
+        // For the final chunk of a multi-chunk image, restore metadata
+        // (display_rows, display_cols, action, etc.) from the first chunk.
+        if let Some(first_params) = self.kitty_image_first_params.remove(&id) {
+            if image.display_rows.is_none() {
+                image.display_rows = first_params.display_rows;
+            }
+            if image.display_cols.is_none() {
+                image.display_cols = first_params.display_cols;
+            }
+            if image.width.is_none() {
+                image.width = first_params.width;
+            }
+            if image.height.is_none() {
+                image.height = first_params.height;
+            }
+            if image.image_id.is_none() {
+                image.image_id = first_params.image_id;
+            }
+            // Restore action from first chunk (final chunk often lacks a= param,
+            // defaulting to Transmit instead of the original TransmitAndDisplay)
+            image.action = first_params.action;
+            // Restore format (final chunk lacks f= param, defaults to Rgba;
+            // the actual data format comes from the first chunk, e.g. f=100 = Png)
+            image.format = first_params.format;
+            // Restore transmission type (final chunk lacks t= param)
+            image.transmission = first_params.transmission;
+        }
+
+        // Clear the current chunk tracking — this image is complete
+        self.kitty_current_chunk_id = None;
 
         let source = match image.transmission {
             KittyTransmission::SharedMemory => {
@@ -2537,6 +2686,90 @@ impl OscInterceptor {
             image.data = data.clone();
         }
         image.source = Some(source);
+
+        // Generate Kitty graphics response immediately (before event processing)
+        // so it can be flushed to PTY in the same write_input call.
+        //
+        // IMPORTANT: Only respond to Query actions (a=q). For actual image
+        // transmissions, suppress the OK response. Reason: programs like viu use
+        // crossterm which can't parse APC responses (\x1b_Gi=N;OK\x1b\\).
+        // The unparseable APC bytes confuse crossterm's event loop, causing the
+        // program to hang waiting for a valid response. Query responses work
+        // because they're read between DA1 sandwich responses using raw byte
+        // parsing, not crossterm events.
+        // Do NOT send Kitty graphics APC responses (\x1b_Gi=N;OK\x1b\\).
+        // Programs like viu use crossterm which can't parse APC sequences.
+        // The APC bytes get consumed by crossterm's event parser as garbage,
+        // causing the program to either misdetect Kitty support or hang
+        // waiting for a parseable response.
+        //
+        // Instead, we silently process the image data and display it via
+        // Emacs create-image overlays. viu will fall back to half-block
+        // characters, which also display correctly in the terminal.
+
+        // Only send OK responses for Query actions (a=q).
+        // Query responses are safe because viuer reads them with raw byte
+        // parsing between DA1 sandwich responses, not via crossterm's event parser.
+        //
+        // For Transmit/TransmitAndDisplay: suppress OK responses.
+        // Programs like viu use crossterm which can't parse APC responses
+        // (\x1b_Gi=N;OK\x1b\\). The APC bytes confuse crossterm's event loop,
+        // causing the program to hang or eat subsequent shell output.
+        // The image data is still processed and displayed via TermEvent::KittyImage.
+        if matches!(image.action, KittyImageAction::Query) && image.quiet < 2 {
+            // Only respond OK if graphical display is available.
+            // When supports_graphics is false (e.g., terminal-mode Emacs),
+            // suppress the response so programs fall back to half-block rendering.
+            if self.supports_graphics {
+                let id = image.image_id.unwrap_or(0);
+                self.pending_responses
+                    .push(Self::encode_kitty_graphics_response(id, true, None));
+            }
+        }
+
+        // For TransmitAndDisplay/Display, inject cursor-down movement into the
+        // passthrough stream.  The interceptor consumes the Kitty APC, so the
+        // backend never sees the image and never moves the cursor.  Without this,
+        // the buffer has no empty lines for vtermrs--place-pending-kitty-images
+        // to place the overlay on.
+        //
+        // Real Kitty terminal behavior after image display:
+        //   1. Cursor moves down by display_rows
+        //   2. Cursor moves to column 0
+        // We emit LFs (scroll at bottom) then CR to match this.
+        if matches!(
+            image.action,
+            KittyImageAction::TransmitAndDisplay | KittyImageAction::Display
+        ) {
+            let rows = match image.display_rows {
+                Some(r) if r > 0 => r,
+                _ => {
+                    // viu and other tools often omit r= (display_rows).
+                    // Estimate from image pixel height using cell_height
+                    // (from frame-char-height). This ensures the cursor moves
+                    // below the image so the prompt doesn't appear next to it.
+                    if let Some(h) = image.height {
+                        if h > 0 && self.cell_height > 0 {
+                            let ch = self.cell_height;
+                            let estimated = (h + ch - 1) / ch; // ceil(h / cell_height)
+                            image.display_rows = Some(estimated);
+                            estimated
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    }
+                }
+            };
+            if rows > 0 {
+                for _ in 0..rows {
+                    self.passthrough.push(b'\n');
+                }
+                // Reset cursor to column 0 (matches real Kitty behavior)
+                self.passthrough.push(b'\r');
+            }
+        }
 
         if let Some(ref sender) = self.event_sender {
             sender.send(TermEvent::KittyImage(image));
@@ -2645,6 +2878,17 @@ impl OscInterceptor {
 
         match self.parse_sixel(sixel_data) {
             Some(image) => {
+                // Inject cursor-down movement for sixel images (same as kitty).
+                // The DCS is consumed, so the backend never moves the cursor.
+                if image.height > 0 && self.cell_height > 0 {
+                    let rows = (image.height + self.cell_height - 1) / self.cell_height;
+                    if rows > 0 {
+                        for _ in 0..rows {
+                            self.passthrough.push(b'\n');
+                        }
+                        self.passthrough.push(b'\r');
+                    }
+                }
                 if let Some(ref sender) = self.event_sender {
                     sender.send(TermEvent::SixelImage(image));
                 }
@@ -2856,6 +3100,7 @@ impl OscInterceptor {
         self.dcs_payload.clear();
         self.passthrough.clear();
         self.kitty_image_chunks.clear();
+        self.kitty_image_first_params.clear();
     }
 
     pub fn set_mouse_mode(&mut self, mode: u16, enable: bool) {
@@ -2926,6 +3171,15 @@ impl OscInterceptor {
 
     pub fn encode_kitty_keyboard_response(&self) -> Vec<u8> {
         format!("\x1b[?{}u", self.kitty_keyboard_flags.to_bits()).into_bytes()
+    }
+
+    pub fn encode_kitty_graphics_response(image_id: u32, ok: bool, msg: Option<&str>) -> Vec<u8> {
+        if ok {
+            format!("\x1b_Gi={};OK\x1b\\", image_id).into_bytes()
+        } else {
+            let err_msg = msg.unwrap_or("EINVAL:unknown error");
+            format!("\x1b_Gi={};{}\x1b\\", image_id, err_msg).into_bytes()
+        }
     }
 }
 
@@ -3106,7 +3360,9 @@ mod tests {
         );
         let output = interceptor.process(input.as_bytes());
 
-        assert!(output.is_empty());
+        // height=50 (cells) → 50 rows of \n + \r for cursor advancement
+        assert!(!output.is_empty(), "Expected cursor-down injection for inline image");
+        assert_eq!(output.len(), 51); // 50 newlines + 1 CR
         let event = rx.try_recv().unwrap();
         match event {
             TermEvent::InlineImage(img) => {
@@ -3169,7 +3425,9 @@ mod tests {
         let input = format!("\x1b_Ga=T,f=100,s=10,v=10;{}\x1b\\", data_b64);
         let output = interceptor.process(input.as_bytes());
 
-        assert!(output.is_empty());
+        // TransmitAndDisplay with v=10 (height=10px) injects cursor movement:
+        // ceil(10/20) = 1 row → "\n\r" (1 LF + CR)
+        assert_eq!(output, b"\n\r", "Expected cursor-down injection for display_rows");
         let event = rx.try_recv().unwrap();
         match event {
             TermEvent::KittyImage(img) => {
@@ -3177,6 +3435,7 @@ mod tests {
                 assert_eq!(img.format, KittyImageFormat::Png);
                 assert_eq!(img.width, Some(10));
                 assert_eq!(img.height, Some(10));
+                assert_eq!(img.display_rows, Some(1));
             }
             _ => panic!("Expected KittyImage event"),
         }
@@ -3278,6 +3537,222 @@ mod tests {
         let response =
             interceptor.encode_clipboard_response(&ClipboardSelection::Clipboard, "Hello");
         assert_eq!(response, b"\x1b]52;c;SGVsbG8=\x07".to_vec());
+    }
+
+    #[test]
+    fn test_kitty_graphics_pending_response_immediate() {
+        let (mut interceptor, _rx) = make_interceptor_with_sender();
+        let data_b64 = BASE64.encode_to_string(b"\x89PNG");
+        // Non-query actions (a=T) don't get OK responses to avoid
+        // confusing crossterm-based programs like viu.
+        let input = format!("\x1b_Ga=T,f=100,i=42;{}\x1b\\", data_b64);
+        interceptor.process(input.as_bytes());
+
+        let responses = interceptor.take_pending_responses();
+        assert!(responses.is_empty(), "Non-query actions should not get OK responses");
+    }
+
+    #[test]
+    fn test_kitty_graphics_pending_response_quiet_1() {
+        let (mut interceptor, _rx) = make_interceptor_with_sender();
+        let data_b64 = BASE64.encode_to_string(b"\x89PNG");
+        // q=1: suppress OK responses
+        let input = format!("\x1b_Ga=T,f=100,i=5,q=1;{}\x1b\\", data_b64);
+        interceptor.process(input.as_bytes());
+
+        let responses = interceptor.take_pending_responses();
+        assert!(responses.is_empty());
+    }
+
+    #[test]
+    fn test_kitty_graphics_pending_response_quiet_2() {
+        let (mut interceptor, _rx) = make_interceptor_with_sender();
+        let data_b64 = BASE64.encode_to_string(b"\x89PNG");
+        // q=2: never respond
+        let input = format!("\x1b_Ga=T,f=100,i=5,q=2;{}\x1b\\", data_b64);
+        interceptor.process(input.as_bytes());
+
+        let responses = interceptor.take_pending_responses();
+        assert!(responses.is_empty());
+    }
+
+    #[test]
+    fn test_kitty_graphics_chunked_no_intermediate_response() {
+        let (mut interceptor, _rx) = make_interceptor_with_sender();
+        let chunk1 = BASE64.encode_to_string(b"CHUNK1");
+        // Intermediate chunk: m=1, no response expected
+        let input1 = format!("\x1b_Ga=t,i=1,m=1;{}\x1b\\", chunk1);
+        interceptor.process(input1.as_bytes());
+        assert!(interceptor.take_pending_responses().is_empty());
+
+        // Final chunk: m=0, a=t (Transmit) — no OK response (non-query)
+        let chunk2 = BASE64.encode_to_string(b"CHUNK2");
+        let input2 = format!("\x1b_Ga=t,i=1,m=0;{}\x1b\\", chunk2);
+        interceptor.process(input2.as_bytes());
+        let responses = interceptor.take_pending_responses();
+        assert!(responses.is_empty(), "Non-query actions should not get OK responses");
+    }
+
+    #[test]
+    fn test_da1_response() {
+        let (mut interceptor, _rx) = make_interceptor_with_sender();
+        // CSI c (DA1) — intercepted because libvterm-rs doesn't handle it
+        let output = interceptor.process(b"\x1b[c");
+        assert!(output.is_empty(), "DA1 should be consumed");
+        let responses = interceptor.take_pending_responses();
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0], b"\x1b[?62;22c".to_vec());
+    }
+
+    #[test]
+    fn test_da2_response() {
+        let (mut interceptor, _rx) = make_interceptor_with_sender();
+        // CSI > c (DA2) — intercepted because libvterm-rs doesn't handle it
+        let output = interceptor.process(b"\x1b[>c");
+        assert!(output.is_empty(), "DA2 should be consumed");
+        let responses = interceptor.take_pending_responses();
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0], b"\x1b[>1;0;0c".to_vec());
+    }
+
+    #[test]
+    fn test_viu_query_flow() {
+        // Simulate the exact viu detection flow:
+        // DA1 + Kitty query (a=q) + DA1 → DA1 + Kitty OK + DA1 responses.
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let data_b64 = BASE64.encode_to_string(b"\x00\x00\x00");
+        let input = format!(
+            "\x1b[c\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;{}\x1b\\\x1b[c",
+            data_b64
+        );
+        let output = interceptor.process(input.as_bytes());
+        // All sequences should be consumed (not passed through)
+        assert!(output.is_empty());
+
+        let responses = interceptor.take_pending_responses();
+        assert_eq!(responses.len(), 3, "Expected DA1 + Kitty OK + DA1 responses");
+        assert_eq!(responses[0], b"\x1b[?62;22c".to_vec()); // DA1 response
+        assert_eq!(responses[1], b"\x1b_Gi=31;OK\x1b\\".to_vec()); // Kitty OK
+        assert_eq!(responses[2], b"\x1b[?62;22c".to_vec()); // DA1 response
+
+        // Kitty image event should still be emitted (for internal processing)
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::KittyImage(img) => {
+                assert_eq!(img.action, KittyImageAction::Query);
+                assert_eq!(img.image_id, Some(31));
+            }
+            _ => panic!("Expected KittyImage event"),
+        }
+    }
+
+    #[test]
+    fn test_encode_kitty_graphics_response_ok() {
+        let response = OscInterceptor::encode_kitty_graphics_response(42, true, None);
+        assert_eq!(response, b"\x1b_Gi=42;OK\x1b\\".to_vec());
+    }
+
+    #[test]
+    fn test_encode_kitty_graphics_response_error() {
+        let response =
+            OscInterceptor::encode_kitty_graphics_response(7, false, Some("ENOENT:file not found"));
+        assert_eq!(
+            response,
+            b"\x1b_Gi=7;ENOENT:file not found\x1b\\".to_vec()
+        );
+    }
+
+    #[test]
+    fn test_encode_kitty_graphics_response_zero_id() {
+        let response = OscInterceptor::encode_kitty_graphics_response(0, true, None);
+        assert_eq!(response, b"\x1b_Gi=0;OK\x1b\\".to_vec());
+    }
+
+    #[test]
+    fn test_kitty_graphics_quiet_parameter() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        // q=1 means suppress OK responses
+        let data_b64 = BASE64.encode_to_string(b"\x89PNG");
+        let input = format!("\x1b_Ga=T,f=100,q=1;{}\x1b\\", data_b64);
+        interceptor.process(input.as_bytes());
+
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::KittyImage(img) => {
+                assert_eq!(img.quiet, 1);
+                assert_eq!(img.action, KittyImageAction::TransmitAndDisplay);
+            }
+            _ => panic!("Expected KittyImage event"),
+        }
+    }
+
+    #[test]
+    fn test_kitty_graphics_quiet_default() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        // No q parameter = default quiet=0
+        let data_b64 = BASE64.encode_to_string(b"\x89PNG");
+        let input = format!("\x1b_Ga=T,f=100;{}\x1b\\", data_b64);
+        interceptor.process(input.as_bytes());
+
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::KittyImage(img) => {
+                assert_eq!(img.quiet, 0);
+            }
+            _ => panic!("Expected KittyImage event"),
+        }
+    }
+
+    #[test]
+    fn test_kitty_graphics_quiet_2_never_respond() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        // q=2 means never respond
+        let data_b64 = BASE64.encode_to_string(b"\x89PNG");
+        let input = format!("\x1b_Ga=T,f=100,q=2;{}\x1b\\", data_b64);
+        interceptor.process(input.as_bytes());
+
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::KittyImage(img) => {
+                assert_eq!(img.quiet, 2);
+            }
+            _ => panic!("Expected KittyImage event"),
+        }
+    }
+
+    #[test]
+    fn test_kitty_graphics_with_image_id() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let data_b64 = BASE64.encode_to_string(b"test");
+        let input = format!("\x1b_Ga=t,i=123,f=100;{}\x1b\\", data_b64);
+        interceptor.process(input.as_bytes());
+
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::KittyImage(img) => {
+                assert_eq!(img.image_id, Some(123));
+                assert_eq!(img.action, KittyImageAction::Transmit);
+                assert_eq!(img.quiet, 0);
+            }
+            _ => panic!("Expected KittyImage event"),
+        }
+    }
+
+    #[test]
+    fn test_kitty_graphics_query_action() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        let data_b64 = BASE64.encode_to_string(b"test");
+        let input = format!("\x1b_Ga=q,i=1,f=100;{}\x1b\\", data_b64);
+        interceptor.process(input.as_bytes());
+
+        let event = rx.try_recv().unwrap();
+        match event {
+            TermEvent::KittyImage(img) => {
+                assert_eq!(img.action, KittyImageAction::Query);
+                assert_eq!(img.image_id, Some(1));
+            }
+            _ => panic!("Expected KittyImage event"),
+        }
     }
 
     #[test]
@@ -4891,7 +5366,8 @@ mod tests {
         let input = b"\x1bP0;0;0q\"1;1;2;2#0;2;100;0;0??-??$\x1b\\";
         let output = interceptor.process(input);
 
-        assert!(output.is_empty());
+        // 2x2 sixel image → ceil(2/20)=1 row of \n + \r for cursor advancement
+        assert_eq!(output, b"\n\r", "Expected cursor-down injection for sixel image");
         let event = rx.try_recv().unwrap();
         match event {
             TermEvent::SixelImage(img) => {

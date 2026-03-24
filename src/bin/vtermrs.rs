@@ -1059,6 +1059,24 @@ impl Server {
                     let response =
                         self.handle_message(msg, &writer, &mut attached_session, &mut client_mode)?;
                     send_message(&writer, &response)?;
+
+                    // After Attach, send initial full frame so the client
+                    // sees the current viewport immediately.
+                    if matches!(response, ServerMessage::Attached { .. })
+                        && client_mode == ClientMode::Frame
+                    {
+                        if let Some(ref sid) = attached_session {
+                            let sessions = self.sessions.read();
+                            if let Some(session) = sessions.get(sid) {
+                                let frame = session.get_frame(true);
+                                let events = session.drain_events();
+                                let frame_msg =
+                                    ServerMessage::Frame { frame, events };
+                                drop(sessions);
+                                let _ = send_message(&writer, &frame_msg);
+                            }
+                        }
+                    }
                 }
                 Err(e) => {
                     eprintln!("[vtermrs] Read error: {}", e);

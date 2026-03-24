@@ -221,6 +221,22 @@ unsafe extern "C" {
         terminal: *mut core::ffi::c_void,
         row: u16,
     ) -> bool;
+
+    /// Check if cursor is visible (DECTCEM, mode 25)
+    pub fn ghostty_vt_terminal_is_cursor_visible(terminal: *mut core::ffi::c_void) -> bool;
+
+    /// Get cursor style: 0=default, 1=block, 2=underline, 3=bar
+    pub fn ghostty_vt_terminal_cursor_style(terminal: *mut core::ffi::c_void) -> u8;
+
+    /// Check if reverse video mode is active (DECSCNM, mode 5)
+    pub fn ghostty_vt_terminal_is_reverse_video(terminal: *mut core::ffi::c_void) -> bool;
+
+    /// Query arbitrary terminal mode by number
+    pub fn ghostty_vt_terminal_is_mode_enabled(
+        terminal: *mut core::ffi::c_void,
+        mode_num: u16,
+        is_ansi: bool,
+    ) -> bool;
 }
 
 #[repr(C)]

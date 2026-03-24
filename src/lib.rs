@@ -365,7 +365,8 @@ fn new<'a>(
         }
         #[cfg(feature = "backend-alacritty")]
         "alacritty" => {
-            let backend = AlacrittyBackend::new(rows, cols)?;
+            let mut backend = AlacrittyBackend::new(rows, cols)?;
+            backend.set_default_colors(fg_color, bg_color);
             let term = Term::with_scrollback(backend, rows, cols, sb_cap)?;
             TermHandleEnum::Alacritty(Arc::new(RwLock::new(term)))
         }
@@ -381,6 +382,40 @@ fn new<'a>(
             TermHandleEnum::Libvterm(Arc::new(RwLock::new(term)))
         }
     };
+
+    // Check if Emacs has graphical display support for kitty image rendering.
+    // When false, kitty query responses are suppressed so programs like viu
+    // fall back to half-block Unicode rendering instead of kitty protocol.
+    let has_graphics = env
+        .call("display-graphic-p", [])
+        .map(|v| v.is_not_nil())
+        .unwrap_or(false);
+
+    let cell_height: u32 = env
+        .call("frame-char-height", [])
+        .ok()
+        .and_then(|v| v.into_rust::<i64>().ok())
+        .map(|h| h.max(1) as u32)
+        .unwrap_or(20);
+
+    macro_rules! set_display_config {
+        ($handle:expr) => {{
+            let term = $handle.read();
+            term.set_supports_graphics(has_graphics);
+            term.set_cell_height(cell_height);
+        }};
+    }
+    match &handle_enum {
+        TermHandleEnum::Libvterm(h) => set_display_config!(h),
+        #[cfg(feature = "backend-ghostty")]
+        TermHandleEnum::Ghostty(h) => set_display_config!(h),
+        #[cfg(feature = "backend-wezterm")]
+        TermHandleEnum::Wezterm(h) => set_display_config!(h),
+        #[cfg(feature = "backend-libvtermrs")]
+        TermHandleEnum::Libvtermrs(h) => set_display_config!(h),
+        #[cfg(feature = "backend-alacritty")]
+        TermHandleEnum::Alacritty(h) => set_display_config!(h),
+    }
 
     let boxed_handle = Box::new(handle_enum);
 
@@ -927,30 +962,44 @@ fn write_input<'a>(env: &'a Env, term_handle: Value<'a>, input: String) -> Resul
     let ptr = term_handle.get_user_ptr()?;
     let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
 
-    match handle_enum {
+    let responses: Vec<Vec<u8>> = match handle_enum {
         TermHandleEnum::Libvterm(handle) => {
             let term = handle.read();
             term.write_input(input.as_bytes())?;
+            term.take_pending_responses()
         }
         #[cfg(feature = "backend-ghostty")]
         TermHandleEnum::Ghostty(handle) => {
             let term = handle.read();
             term.write_input(input.as_bytes())?;
+            term.take_pending_responses()
         }
         #[cfg(feature = "backend-wezterm")]
         TermHandleEnum::Wezterm(handle) => {
             let term = handle.read();
             term.write_input(input.as_bytes())?;
+            term.take_pending_responses()
         }
         #[cfg(feature = "backend-libvtermrs")]
         TermHandleEnum::Libvtermrs(handle) => {
             let term = handle.read();
             term.write_input(input.as_bytes())?;
+            term.take_pending_responses()
         }
         #[cfg(feature = "backend-alacritty")]
         TermHandleEnum::Alacritty(handle) => {
             let term = handle.read();
             term.write_input(input.as_bytes())?;
+            term.take_pending_responses()
+        }
+    };
+
+    // Flush pending responses (e.g., Kitty graphics OK) to PTY immediately
+    if !responses.is_empty() {
+        let flush_fn = env.intern("vtermrs--flush-output")?;
+        for response in responses {
+            let response_str = String::from_utf8_lossy(&response).into_owned();
+            env.call(flush_fn, [response_str.into_lisp(env)?])?;
         }
     }
 
@@ -1599,19 +1648,61 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
             }
             TermEvent::KittyImage(img) => {
                 use crate::image_storage::ImageSource;
+                use crate::osc_interceptor::KittyImageFormat;
                 let action_str = format!("{:?}", img.action);
                 let format_str = format!("{:?}", img.format);
 
+                let is_raw = matches!(img.format, KittyImageFormat::Rgba | KittyImageFormat::Rgb);
+                let is_rgba = matches!(img.format, KittyImageFormat::Rgba);
+                let w = img.width.unwrap_or(0);
+                let h = img.height.unwrap_or(0);
+
                 let (source_type, source_data) = match &img.source {
+                    Some(ImageSource::TempFile(path)) if is_raw && w > 0 && h > 0 => {
+                        // Raw pixel data in temp file → convert to PPM
+                        if let Ok(raw_data) = std::fs::read(path) {
+                            if let Some(ppm_path) =
+                                crate::image_storage::raw_to_ppm_file(&raw_data, w, h, is_rgba)
+                            {
+                                ("file".to_string(), ppm_path.to_string_lossy().to_string())
+                            } else {
+                                ("file".to_string(), path.to_string_lossy().to_string())
+                            }
+                        } else {
+                            ("file".to_string(), path.to_string_lossy().to_string())
+                        }
+                    }
                     Some(ImageSource::TempFile(path)) => {
                         ("file".to_string(), path.to_string_lossy().to_string())
                     }
                     Some(ImageSource::LocalFile(path)) => {
                         ("file".to_string(), path.to_string_lossy().to_string())
                     }
+                    Some(ImageSource::Inline(data)) if is_raw && w > 0 && h > 0 => {
+                        // Raw pixel data inline → convert to PPM file
+                        if let Some(ppm_path) =
+                            crate::image_storage::raw_to_ppm_file(data, w, h, is_rgba)
+                        {
+                            ("file".to_string(), ppm_path.to_string_lossy().to_string())
+                        } else {
+                            use base64_simd::STANDARD as BASE64;
+                            ("inline".to_string(), BASE64.encode_to_string(data))
+                        }
+                    }
                     Some(ImageSource::Inline(data)) => {
                         use base64_simd::STANDARD as BASE64;
                         ("inline".to_string(), BASE64.encode_to_string(data))
+                    }
+                    None if is_raw && w > 0 && h > 0 => {
+                        // Raw pixel data in img.data → convert to PPM file
+                        if let Some(ppm_path) =
+                            crate::image_storage::raw_to_ppm_file(&img.data, w, h, is_rgba)
+                        {
+                            ("file".to_string(), ppm_path.to_string_lossy().to_string())
+                        } else {
+                            use base64_simd::STANDARD as BASE64;
+                            ("inline".to_string(), BASE64.encode_to_string(&img.data))
+                        }
                     }
                     None => {
                         use base64_simd::STANDARD as BASE64;
@@ -1636,6 +1727,9 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                         (img.width.unwrap_or(0) as i64).into_lisp(env)?,
                         (img.height.unwrap_or(0) as i64).into_lisp(env)?,
                         (img.image_id.unwrap_or(0) as i64).into_lisp(env)?,
+                        (img.quiet as i64).into_lisp(env)?,
+                        (img.display_rows.unwrap_or(0) as i64).into_lisp(env)?,
+                        (img.display_cols.unwrap_or(0) as i64).into_lisp(env)?,
                     ],
                 )?);
             }
@@ -1952,6 +2046,26 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                         },
                     ],
                 )?);
+            }
+            TermEvent::SixelImage(img) => {
+                // Sixel data is RGBA pixels — convert to PPM file for Emacs display
+                let w = img.width;
+                let h = img.height;
+                if w > 0 && h > 0 && !img.data.is_empty() {
+                    if let Some(ppm_path) =
+                        crate::image_storage::raw_to_ppm_file(&img.data, w, h, true)
+                    {
+                        result_events.push(env.call(
+                            "list",
+                            [
+                                env.intern("sixel-image")?,
+                                ppm_path.to_string_lossy().to_string().into_lisp(env)?,
+                                (w as i64).into_lisp(env)?,
+                                (h as i64).into_lisp(env)?,
+                            ],
+                        )?);
+                    }
+                }
             }
             _ => {}
         }

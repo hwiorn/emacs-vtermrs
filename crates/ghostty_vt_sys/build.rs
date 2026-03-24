@@ -29,6 +29,10 @@ fn main() {
         "cargo:rerun-if-changed={}",
         manifest_dir.join("zig/lib.zig").display()
     );
+    println!(
+        "cargo:rerun-if-changed={}",
+        manifest_dir.join("zig/lib_wrapper.zig").display()
+    );
 
     if !ghostty_dir.exists() {
         panic!(

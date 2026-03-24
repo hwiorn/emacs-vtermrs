@@ -754,6 +754,32 @@ impl Terminal {
     pub fn row_is_wrapped(&self, row: u16) -> bool {
         unsafe { ghostty_vt_sys::ghostty_vt_terminal_row_is_wrapped(self.ptr.as_ptr(), row) }
     }
+
+    /// Query cursor visibility (DECTCEM, mode 25).
+    pub fn is_cursor_visible(&self) -> bool {
+        unsafe { ghostty_vt_sys::ghostty_vt_terminal_is_cursor_visible(self.ptr.as_ptr()) }
+    }
+
+    /// Get cursor style: 0=default, 1=block, 2=underline, 3=bar.
+    pub fn cursor_style(&self) -> u8 {
+        unsafe { ghostty_vt_sys::ghostty_vt_terminal_cursor_style(self.ptr.as_ptr()) }
+    }
+
+    /// Query reverse video mode (DECSCNM, mode 5).
+    pub fn is_reverse_video(&self) -> bool {
+        unsafe { ghostty_vt_sys::ghostty_vt_terminal_is_reverse_video(self.ptr.as_ptr()) }
+    }
+
+    /// Query arbitrary terminal mode by number.
+    pub fn is_mode_enabled(&self, mode_num: u16, is_ansi: bool) -> bool {
+        unsafe {
+            ghostty_vt_sys::ghostty_vt_terminal_is_mode_enabled(
+                self.ptr.as_ptr(),
+                mode_num,
+                is_ansi,
+            )
+        }
+    }
 }
 
 impl Drop for Terminal {

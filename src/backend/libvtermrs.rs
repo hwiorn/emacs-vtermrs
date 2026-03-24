@@ -547,8 +547,15 @@ fn scrollback_line_from_libvtermrs_cells(
 }
 
 #[cfg(feature = "backend-libvtermrs")]
-fn convert_libvtermrs_color(color: &VTermColor, default_color: &VTermColor, is_fg: bool) -> Color {
+fn convert_libvtermrs_color(color: &VTermColor, default_color: &VTermColor, _is_fg: bool) -> Color {
     if color.is_default_fg() || color.is_default_bg() {
+        // Resolve the terminal's configured default color to explicit RGB,
+        // matching how Ghostty resolves theme colors.  This ensures alt-screen
+        // apps (vim, htop) that rely on the terminal's default background show
+        // the correct color instead of falling back to Emacs's face default.
+        if let Some((r, g, b)) = default_color.get_rgb() {
+            return Color::Rgb(r, g, b);
+        }
         return Color::Default;
     }
     if color.is_indexed() {

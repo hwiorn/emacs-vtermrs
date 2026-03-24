@@ -80,6 +80,12 @@ pub struct WeztermBackend {
     last_render_seqno: usize,
     #[cfg(feature = "backend-wezterm")]
     prev_alt_screen: bool,
+    #[cfg(feature = "backend-wezterm")]
+    prev_cursor_visible: bool,
+    #[cfg(feature = "backend-wezterm")]
+    prev_cursor_shape: u8,
+    #[cfg(feature = "backend-wezterm")]
+    prev_reverse_video: bool,
 }
 
 #[cfg(feature = "backend-wezterm")]
@@ -212,6 +218,9 @@ impl VtBackend for WeztermBackend {
             },
             last_render_seqno: 0,
             prev_alt_screen: false,
+            prev_cursor_visible: true,
+            prev_cursor_shape: 0,
+            prev_reverse_video: false,
         })
     }
 
@@ -289,6 +298,51 @@ impl VtBackend for WeztermBackend {
                 let _ = tx.send(TermEvent::AltScreenChanged(current_alt_screen));
             }
             self.prev_alt_screen = current_alt_screen;
+        }
+
+        // Detect cursor visibility, shape, and reverse video changes
+        {
+            let terminal = self.terminal.read();
+            let cursor = terminal.cursor_pos();
+
+            // Cursor visibility (DECTCEM)
+            let cursor_visible = cursor.visibility == wezterm_surface::CursorVisibility::Visible;
+            if cursor_visible != self.prev_cursor_visible {
+                if let Some(ref tx) = self.event_tx {
+                    let _ = tx.send(TermEvent::CursorVisibilityChanged(cursor_visible));
+                }
+                self.prev_cursor_visible = cursor_visible;
+            }
+
+            // Cursor shape (DECSCUSR)
+            let shape_val = match cursor.shape {
+                wezterm_surface::CursorShape::BlinkingUnderline
+                | wezterm_surface::CursorShape::SteadyUnderline => 2u8,
+                wezterm_surface::CursorShape::BlinkingBar
+                | wezterm_surface::CursorShape::SteadyBar => 3,
+                _ => 1, // Default, BlinkingBlock, SteadyBlock
+            };
+            if shape_val != self.prev_cursor_shape {
+                if let Some(ref tx) = self.event_tx {
+                    let shape = match shape_val {
+                        1 => crate::osc_interceptor::CursorShape::Block,
+                        2 => crate::osc_interceptor::CursorShape::Underline,
+                        3 => crate::osc_interceptor::CursorShape::Bar,
+                        _ => crate::osc_interceptor::CursorShape::Default,
+                    };
+                    let _ = tx.send(TermEvent::CursorShapeChanged(shape));
+                }
+                self.prev_cursor_shape = shape_val;
+            }
+
+            // Reverse video (DECSCNM)
+            let reverse_video = terminal.get_reverse_video();
+            if reverse_video != self.prev_reverse_video {
+                if let Some(ref tx) = self.event_tx {
+                    let _ = tx.send(TermEvent::ReverseVideoChanged(reverse_video));
+                }
+                self.prev_reverse_video = reverse_video;
+            }
         }
 
         self.is_invalidated = true;
