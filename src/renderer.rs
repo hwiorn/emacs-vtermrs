@@ -518,7 +518,7 @@ impl BatchRenderer {
             self.linenum = height;
             self.sb_current = 0;
             env.call("erase-buffer", [])?;
-            env.call("remove-overlays", [])?;
+            env.call("vtermrs--remove-overlays", [])?;
             self.refresh_lines(env, backend, 0, height as i32, cols)?;
             self.initialized = true;
             self.sb_window_start = 0;
@@ -611,7 +611,7 @@ impl BatchRenderer {
             let sb_len = scrollback.len();
 
             env.call("erase-buffer", [])?;
-            env.call("remove-overlays", [])?;
+            env.call("vtermrs--remove-overlays", [])?;
 
             for i in 0..sb_len {
                 let sb_index = sb_len - 1 - i;
@@ -687,7 +687,7 @@ impl BatchRenderer {
 
             // Remove overlays BEFORE deleting text (positions invalid after delete)
             env.call(
-                "remove-overlays",
+                "vtermrs--remove-overlays",
                 [
                     line_start,
                     line_end,
@@ -739,7 +739,7 @@ impl BatchRenderer {
 
             // Remove overlays BEFORE deleting text (positions invalid after delete)
             env.call(
-                "remove-overlays",
+                "vtermrs--remove-overlays",
                 [
                     line_start,
                     line_end,
@@ -795,7 +795,7 @@ impl BatchRenderer {
             let line_start: i64 = env.call("point", [])?.into_rust()?;
             let line_end = env.call("line-end-position", [])?;
 
-            env.call("remove-overlays", [line_start.into_lisp(env)?, line_end])?;
+            env.call("vtermrs--remove-overlays", [line_start.into_lisp(env)?, line_end])?;
             env.call("delete-region", [line_start.into_lisp(env)?, line_end])?;
 
             let last_ov = self.render_line_from_cells(env, row_cells, cols)?;
@@ -819,7 +819,7 @@ impl BatchRenderer {
         cols: u16,
     ) -> Result<()> {
         env.call("erase-buffer", [])?;
-        env.call("remove-overlays", [])?;
+        env.call("vtermrs--remove-overlays", [])?;
 
         let all_rows = backend.get_screen_rows_batch(0, rows as u16);
         for (row_idx, row_cells) in all_rows.iter().enumerate() {
@@ -841,7 +841,7 @@ impl BatchRenderer {
         let frame = self.prerender_frame(backend);
 
         env.call("erase-buffer", [])?;
-        env.call("remove-overlays", [])?;
+        env.call("vtermrs--remove-overlays", [])?;
         env.call("insert", [frame.text.as_str().into_lisp(env)?])?;
 
         // Build byte-to-char map for multi-byte text (overlay positions are char-based)
@@ -1049,7 +1049,7 @@ impl BatchRenderer {
             // apply_prerendered_frame uses overlays for full redraws; without this,
             // those overlays become zero-width zombies when delete-region shrinks them.
             env.call(
-                "remove-overlays",
+                "vtermrs--remove-overlays",
                 [line_start.into_lisp(env)?, line_end.into_lisp(env)?],
             )?;
             env.call(
@@ -1219,7 +1219,7 @@ impl BatchRenderer {
         self.goto_line(env, end_linenr)?;
         let end_pos = env.call("line-end-position", [])?;
 
-        env.call("remove-overlays", [start_pos, end_pos])?;
+        env.call("vtermrs--remove-overlays", [start_pos, end_pos])?;
         Ok(())
     }
 
@@ -1917,7 +1917,7 @@ impl BatchRenderer {
             self.linenum = height;
             self.sb_current = 0;
             env.call("erase-buffer", [])?;
-            env.call("remove-overlays", [])?;
+            env.call("vtermrs--remove-overlays", [])?;
             self.refresh_lines(env, backend, 0, height as i32, cols)?;
             self.initialized = true;
         }
@@ -1940,7 +1940,7 @@ impl BatchRenderer {
 
             let line_start: i64 = env.call("point", [])?.into_rust()?;
             let line_end = env.call("line-end-position", [])?;
-            env.call("remove-overlays", [line_start.into_lisp(env)?, line_end])?;
+            env.call("vtermrs--remove-overlays", [line_start.into_lisp(env)?, line_end])?;
             env.call("delete-region", [line_start.into_lisp(env)?, line_end])?;
 
             env.call("insert", [row_hash.content.as_str().into_lisp(env)?])?;
@@ -2350,7 +2350,7 @@ impl BatchRenderer {
             self.linenum = height;
             self.sb_current = 0;
             env.call("erase-buffer", [])?;
-            env.call("remove-overlays", [])?;
+            env.call("vtermrs--remove-overlays", [])?;
 
             // Render initial content using trimmed text — consistent with prev_rows
             // so that subsequent char-diffs apply correctly to the buffer.
@@ -2482,7 +2482,7 @@ impl BatchRenderer {
                 let line_end: i64 = env.call("line-end-position", [])?.into_rust()?;
                 let line_end = line_end.min(point_max);
                 // Remove overlays, delete old text, insert new text
-                env.call("remove-overlays", [line_start.into_lisp(env)?, line_end.into_lisp(env)?])?;
+                env.call("vtermrs--remove-overlays", [line_start.into_lisp(env)?, line_end.into_lisp(env)?])?;
                 if line_start < line_end {
                     env.call("delete-region", [line_start.into_lisp(env)?, line_end.into_lisp(env)?])?;
                 }
@@ -2538,7 +2538,7 @@ impl BatchRenderer {
                     let span_end = (line_start + *end as i64).clamp(line_start, line_end);
                     if span_start < span_end {
                         env.call(
-                            "remove-overlays",
+                            "vtermrs--remove-overlays",
                             [span_start.into_lisp(env)?, span_end.into_lisp(env)?],
                         )?;
                     }
