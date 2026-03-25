@@ -2209,6 +2209,30 @@ fn set_size<'a>(env: &'a Env, term_handle: Value<'a>, rows: i64, cols: i64) -> R
 }
 
 #[defun]
+fn clear_resize_pending<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
+    let ptr = term_handle.get_user_ptr()?;
+    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+
+    macro_rules! clear_rp {
+        ($handle:expr) => {{
+            $handle.read().clear_resize_pending()
+        }};
+    }
+    match handle_enum {
+        TermHandleEnum::Libvterm(h) => clear_rp!(h),
+        #[cfg(feature = "backend-ghostty")]
+        TermHandleEnum::Ghostty(h) => clear_rp!(h),
+        #[cfg(feature = "backend-wezterm")]
+        TermHandleEnum::Wezterm(h) => clear_rp!(h),
+        #[cfg(feature = "backend-libvtermrs")]
+        TermHandleEnum::Libvtermrs(h) => clear_rp!(h),
+        #[cfg(feature = "backend-alacritty")]
+        TermHandleEnum::Alacritty(h) => clear_rp!(h),
+    }
+    env.intern("nil")
+}
+
+#[defun]
 fn set_pty_name(_env: &Env, _term_handle: Value<'_>, _name: String) -> Result<()> {
     Ok(())
 }

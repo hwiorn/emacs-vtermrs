@@ -501,6 +501,10 @@ impl BatchRenderer {
         self.alt_screen
     }
 
+    pub fn clear_resize_pending(&mut self) {
+        self.resize_pending = false;
+    }
+
     pub fn clear_scrollback(&mut self) {
         self.sb_current = 0;
         self.sb_pending = 0;
@@ -541,7 +545,6 @@ impl BatchRenderer {
 
         // Clear resize flag after first render post-resize
         if self.resize_pending {
-            self.resize_pending = false;
             self.sb_pending = 0;
         }
 
@@ -1940,7 +1943,6 @@ impl BatchRenderer {
         }
 
         if self.resize_pending {
-            self.resize_pending = false;
             self.sb_pending = 0;
         }
 
@@ -2433,7 +2435,6 @@ impl BatchRenderer {
         }
 
         if self.resize_pending {
-            self.resize_pending = false;
             self.sb_pending = 0;
         }
 

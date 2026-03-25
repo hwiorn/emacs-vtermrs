@@ -114,6 +114,10 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
         self.interceptor.lock().set_cell_height(height);
     }
 
+    pub fn clear_resize_pending(&self) {
+        self.renderer.lock().clear_resize_pending();
+    }
+
     pub fn read_output(&self, buf: &mut [u8]) -> usize {
         self.backend.write().output_read(buf)
     }
