@@ -2706,6 +2706,17 @@ This bypasses server detection and always uses the Rust module directly."
           (let ((inhibit-read-only t))
             (vtermrs--redraw-force vtermrs--term)))))))
 
+(defun vtermrs--refresh-kitty-overlays ()
+  "Refresh display property on kitty image overlays.
+After resize, Emacs display engine may invalidate cached images.
+Re-applying the display property forces re-render."
+  (dolist (ov (overlays-in (point-min) (point-max)))
+    (when (overlay-get ov 'vtermrs-kitty-image)
+      (let ((img (overlay-get ov 'display)))
+        (when img
+          (overlay-put ov 'display nil)
+          (overlay-put ov 'display img))))))
+
 (defun vtermrs--window-size-change (frame)
   "Handle window size changes in FRAME."
   (dolist (win (window-list frame))
@@ -2714,7 +2725,8 @@ This bypasses server detection and always uses the Rust module directly."
         (when (buffer-live-p buf)
           (with-current-buffer buf
             (when (derived-mode-p 'vtermrs-mode)
-              (vtermrs--resize-to-window))))))))
+              (vtermrs--resize-to-window)
+              (vtermrs--refresh-kitty-overlays))))))))
 
 (add-hook 'window-size-change-functions #'vtermrs--window-size-change)
 
