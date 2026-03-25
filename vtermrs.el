@@ -3228,9 +3228,14 @@ Each function receives NAME and VALUE as arguments.")
 
 (defun vtermrs--parse-image-dimension (dim-str)
   "Parse image dimension string DIM-STR.
-Returns pixel value or nil. Supports: N (pixels), Npx, N%, Nauto."
+Returns pixel value or nil. Supports: Cells(N), Pixels(N), N, Npx, N%, auto."
   (when (and dim-str (not (string-empty-p dim-str)))
     (cond
+     ((string-match "^Cells(\\([0-9]+\\))$" dim-str)
+      ;; Terminal cells → convert to pixels
+      (* (string-to-number (match-string 1 dim-str)) (default-line-height)))
+     ((string-match "^Pixels(\\([0-9]+\\))$" dim-str)
+      (string-to-number (match-string 1 dim-str)))
      ((string-match "^\\([0-9]+\\)px$" dim-str)
       (string-to-number (match-string 1 dim-str)))
      ((string-match "^\\([0-9]+\\)%$" dim-str)
