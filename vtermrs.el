@@ -2758,11 +2758,7 @@ and destroys image overlays."
                                        (with-current-buffer b
                                          (setq vtermrs--resize-timer nil)
                                          (vtermrs--resize-to-window)
-                                         (vtermrs--refresh-kitty-overlays)
-                                         ;; Clear resize_pending flag after resize settles.
-                                         ;; This re-enables normal scrollback handling.
-                                         (when vtermrs--term
-                                           (vtermrs--clear-resize-pending vtermrs--term)))))))))))))))
+                                         (vtermrs--refresh-kitty-overlays))))))))))))))
 
 (add-hook 'window-size-change-functions #'vtermrs--window-size-change)
 
