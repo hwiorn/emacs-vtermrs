@@ -2736,31 +2736,28 @@ Recreate them with current window body dimensions."
   "Timer for debounced resize handling.")
 
 (defun vtermrs--window-size-change (frame)
-  "Handle window size changes in FRAME.
-Debounces rapid resize events (e.g., mouse drag) to avoid
-repeated erase-buffer + full resync which corrupts prompts
-and destroys image overlays."
+  "Resize backend immediately on window size change."
   (dolist (win (window-list frame))
     (with-selected-window win
       (let ((buf (window-buffer win)))
         (when (buffer-live-p buf)
           (with-current-buffer buf
-            (when (derived-mode-p 'vtermrs-mode)
-              ;; Cancel previous pending resize
+            (when (and (derived-mode-p 'vtermrs-mode) vtermrs--term)
+              (vtermrs--resize-to-window)
               (when vtermrs--resize-timer
                 (cancel-timer vtermrs--resize-timer))
-              ;; Debounce: process resize after 150ms of no further events
               (let ((b buf))
                 (setq vtermrs--resize-timer
-                      (run-at-time 0.15 nil
-                                   (lambda ()
-                                     (when (buffer-live-p b)
-                                       (with-current-buffer b
-                                         (setq vtermrs--resize-timer nil)
-                                         (vtermrs--resize-to-window)
-                                         (vtermrs--refresh-kitty-overlays))))))))))))))
+                      (run-at-time 0.3 nil
+                        (lambda ()
+                          (when (buffer-live-p b)
+                            (with-current-buffer b
+                              (setq vtermrs--resize-timer nil)
+                              (vtermrs--refresh-kitty-overlays))))))))))))))
 
-(add-hook 'window-size-change-functions #'vtermrs--window-size-change)
+
+(unless (memq 'vtermrs--window-size-change window-size-change-functions)
+  (push 'vtermrs--window-size-change window-size-change-functions))
 
 ;;; ============================================================
 ;;; Public API
