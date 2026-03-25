@@ -3269,13 +3269,13 @@ SOURCE-TYPE is one of: \"inline\" (base64 data), \"file\" (file path),
                         (message "vtermrs: Image rejected: %s" source-data)
                         nil))))
           (when image
-            (let ((inhibit-read-only t))
-              (goto-char (point-max))
-              (insert-image image (or name "[image]"))
-              (insert "\n")
-              (when file-path
-                (put-text-property (1- (point)) (point)
-                                   'vtermrs-image-file file-path)))))
+            ;; Use the same overlay mechanism as kitty images.
+            ;; The interceptor already injected cursor-down newlines,
+            ;; so we place the overlay on those whitespace lines.
+            (let ((drows (pcase parsed-height
+                           ((and (pred numberp) h) (/ h (default-line-height)))
+                           (_ nil))))
+              (push (list image nil drows) vtermrs--pending-kitty-images))))
       (error (message "vtermrs: Failed to display image: %s" (error-message-string err))))))
 
 (defun vtermrs--handle-file-transfer (name data-b64 size inline)
