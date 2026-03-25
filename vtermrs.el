@@ -2703,8 +2703,10 @@ This bypasses server detection and always uses the Rust module directly."
         (when (and vtermrs--process (process-live-p vtermrs--process))
           (set-process-window-size vtermrs--process height width)
           (vtermrs--set-size vtermrs--term height width)
-          (let ((inhibit-read-only t))
-            (vtermrs--redraw-force vtermrs--term)))))))
+          ;; Don't force full redraw (erase-buffer) on resize.
+          ;; Let the normal render cycle handle it via char-diff
+          ;; to avoid scrollback duplication from repeated full resyncs.
+          (vtermrs--schedule-render))))))
 
 (defun vtermrs--refresh-kitty-overlays ()
   "Recreate kitty image display properties with current window dimensions.
