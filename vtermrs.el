@@ -1052,6 +1052,19 @@ Returns non-nil if successful."
 (defvar-local vtermrs--undecoded-bytes nil
   "Undecoded bytes from previous filter call.")
 
+(defvar-local vtermrs--last-width 0 "Last known terminal width.")
+(defvar-local vtermrs--last-height 0 "Last known terminal height.")
+
+(defun vtermrs--check-size-change ()
+  "Detect window size change and resize backend if needed.
+Fallback for PGTK where window-size-change-functions may not fire."
+  (let ((w (window-body-width))
+        (h (window-body-height)))
+    (when (and vtermrs--term
+               (or (/= w vtermrs--last-width) (/= h vtermrs--last-height)))
+      (setq vtermrs--last-width w vtermrs--last-height h)
+      (vtermrs--resize-to-window))))
+
 (defun vtermrs--filter (process input)
   "Process filter for vtermrs."
   (when-let ((buf (process-buffer process)))
@@ -1059,6 +1072,7 @@ Returns non-nil if successful."
       (with-current-buffer buf
         (when vtermrs--term
           (let ((inhibit-read-only t))
+            (vtermrs--check-size-change)
             (vtermrs--update-activity-time)
             (vtermrs--write-input vtermrs--term input)
             (vtermrs--update vtermrs--term)
