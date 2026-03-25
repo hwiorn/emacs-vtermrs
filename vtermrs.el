@@ -2707,26 +2707,56 @@ This bypasses server detection and always uses the Rust module directly."
             (vtermrs--redraw-force vtermrs--term)))))))
 
 (defun vtermrs--refresh-kitty-overlays ()
-  "Refresh display property on kitty image overlays.
-After resize, Emacs display engine may invalidate cached images.
-Re-applying the display property forces re-render."
-  (dolist (ov (overlays-in (point-min) (point-max)))
-    (when (overlay-get ov 'vtermrs-kitty-image)
-      (let ((img (overlay-get ov 'display)))
-        (when img
-          (overlay-put ov 'display nil)
-          (overlay-put ov 'display img))))))
+  "Recreate kitty image display properties with current window dimensions.
+After resize, cached image objects may have stale :max-width/:max-height.
+Recreate them with current window body dimensions."
+  (let ((max-w (window-body-width nil t))
+        (max-h (window-body-height nil t)))
+    (dolist (ov (overlays-in (point-min) (point-max)))
+      (when (overlay-get ov 'vtermrs-kitty-image)
+        (let ((img (overlay-get ov 'display)))
+          (when (and img (consp img) (eq (car img) 'image))
+            (let* ((file (plist-get (cdr img) :file))
+                   (data (plist-get (cdr img) :data))
+                   (new-img (cond
+                             (file (create-image file nil nil
+                                                 :max-width max-w
+                                                 :max-height max-h
+                                                 :scale 1.0))
+                             (data (create-image data nil t
+                                                 :max-width max-w
+                                                 :max-height max-h
+                                                 :scale 1.0)))))
+              (when new-img
+                (overlay-put ov 'display new-img)))))))))
+
+(defvar-local vtermrs--resize-timer nil
+  "Timer for debounced resize handling.")
 
 (defun vtermrs--window-size-change (frame)
-  "Handle window size changes in FRAME."
+  "Handle window size changes in FRAME.
+Debounces rapid resize events (e.g., mouse drag) to avoid
+repeated erase-buffer + full resync which corrupts prompts
+and destroys image overlays."
   (dolist (win (window-list frame))
     (with-selected-window win
       (let ((buf (window-buffer win)))
         (when (buffer-live-p buf)
           (with-current-buffer buf
             (when (derived-mode-p 'vtermrs-mode)
-              (vtermrs--resize-to-window)
-              (vtermrs--refresh-kitty-overlays))))))))
+              ;; Cancel previous pending resize
+              (when vtermrs--resize-timer
+                (cancel-timer vtermrs--resize-timer))
+              ;; Debounce: process resize after 150ms of no further events
+              (let ((b buf))
+                (setq vtermrs--resize-timer
+                      (run-at-time 0.15 nil
+                                   (lambda ()
+                                     (when (buffer-live-p b)
+                                       (with-current-buffer b
+                                         (setq vtermrs--resize-timer nil)
+                                         (vtermrs--resize-to-window)
+                                         (vtermrs--refresh-kitty-overlays))))))))))))))
 
 (add-hook 'window-size-change-functions #'vtermrs--window-size-change)
 
