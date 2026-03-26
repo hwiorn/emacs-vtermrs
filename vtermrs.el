@@ -883,7 +883,7 @@ Called from Rust renderer after each render pass."
               (setq available-lines (1+ available-lines))
               (forward-line 1)))
           (when (>= available-lines 2)
-            (let* ((ov-lines (min available-lines height))
+            (let* ((ov-lines available-lines)  ;; cover ALL blank lines (they grow during resize)
                    (ov-end (save-excursion
                              (goto-char ov-start)
                              (forward-line ov-lines)
