@@ -836,6 +836,49 @@ SCREEN-START-LINE is the buffer line number where the screen area starts."
               (setq r (1+ r)))))))
     rows))
 
+(defun vtermrs--remove-all-kitty-overlays ()
+  "Remove all kitty image overlays from the buffer.
+Called from Rust renderer before recreating placements at updated positions."
+  (dolist (ov (overlays-in (point-min) (point-max)))
+    (when (overlay-get ov 'vtermrs-kitty-image)
+      (delete-overlay ov))))
+
+(defun vtermrs--create-kitty-overlay (file-path buffer-line height uid)
+  "Create a kitty image overlay at BUFFER-LINE with HEIGHT rows.
+FILE-PATH is the image file path.  UID is the unique placement ID.
+Called from Rust renderer after each render pass."
+  (let ((inhibit-read-only t)
+        (total-lines (count-lines (point-min) (point-max)))
+        (max-w (window-body-width nil t))
+        (max-h (window-body-height nil t)))
+    (when (and (> buffer-line 0) (<= buffer-line total-lines))
+      (save-excursion
+        (goto-char (point-min))
+        (forward-line (1- buffer-line))
+        (let* ((ov-start (point))
+               (available-lines 0))
+          ;; Count available lines starting from ov-start
+          (save-excursion
+            (while (and (< (point) (point-max))
+                        (< available-lines height))
+              (setq available-lines (1+ available-lines))
+              (forward-line 1)))
+          (when (>= available-lines 2)
+            (let* ((ov-lines (min available-lines height))
+                   (ov-end (save-excursion
+                             (goto-char ov-start)
+                             (forward-line ov-lines)
+                             (max ov-start (1- (point)))))
+                   (img (ignore-errors
+                          (create-image file-path nil nil
+                                        :max-width max-w :max-height max-h
+                                        :scale 1.0)))
+                   (ov (when img (make-overlay ov-start ov-end nil t nil))))
+              (when ov
+                (overlay-put ov 'display img)
+                (overlay-put ov 'vtermrs-kitty-image uid)
+                (overlay-put ov 'priority 200)))))))))
+
 (defvar-local vtermrs--saved-kitty-overlays nil
   "Temporarily saved kitty overlays during resize screen rebuild.")
 
@@ -1054,15 +1097,12 @@ Returns non-nil if successful."
       ;; Poll and handle intercepted events (clipboard, mouse mode, etc.)
       (let ((events (vtermrs--poll-events vtermrs--term)))
         (vtermrs--handle-events events))
-      ;; Render the terminal
+      ;; Render the terminal. Kitty image overlays are placed by Rust's
+      ;; place_kitty_overlays at the end of each render method.
       (pcase vtermrs-render-method
         ('normal (vtermrs--redraw vtermrs--term))
         ('row-diff (vtermrs--redraw-diff vtermrs--term))
-        ('char-diff (vtermrs--redraw-char-diff vtermrs--term)))
-      ;; Place any pending Kitty images now that the buffer matches the grid
-      (vtermrs--place-pending-kitty-images)
-      ;; Restore image overlays that were removed by buffer resyncs
-      (vtermrs--restore-kitty-image-placements))
+        ('char-diff (vtermrs--redraw-char-diff vtermrs--term))))
     (redisplay t)
     (vtermrs--maybe-trigger-virtual-scroll)))
 

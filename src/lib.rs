@@ -1722,8 +1722,8 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                         env.intern("kitty-image")?,
                         action_str.into_lisp(env)?,
                         format_str.into_lisp(env)?,
-                        source_type.into_lisp(env)?,
-                        source_data.into_lisp(env)?,
+                        source_type.clone().into_lisp(env)?,
+                        source_data.clone().into_lisp(env)?,
                         (img.width.unwrap_or(0) as i64).into_lisp(env)?,
                         (img.height.unwrap_or(0) as i64).into_lisp(env)?,
                         (img.image_id.unwrap_or(0) as i64).into_lisp(env)?,
@@ -1732,6 +1732,41 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                         (img.display_cols.unwrap_or(0) as i64).into_lisp(env)?,
                     ],
                 )?);
+
+                // Register image placement in the renderer (Rust-side tracking).
+                // Only track displayable file-based images (not queries/deletes/rejected).
+                let is_display_action = matches!(
+                    img.action,
+                    crate::osc_interceptor::KittyImageAction::TransmitAndDisplay
+                    | crate::osc_interceptor::KittyImageAction::Display
+                );
+                if is_display_action && source_type == "file" && !source_data.is_empty() {
+                    let display_rows = img.display_rows.unwrap_or(0) as i32;
+                    if display_rows > 0 {
+                        macro_rules! register_kitty {
+                            ($handle:expr) => {{
+                                let term = $handle.read();
+                                let cursor_row = term.backend.read().get_cursor().row as i32;
+                                term.renderer.lock().register_kitty_image(
+                                    source_data.clone(),
+                                    cursor_row,
+                                    display_rows,
+                                );
+                            }};
+                        }
+                        match handle_enum {
+                            TermHandleEnum::Libvterm(h) => register_kitty!(h),
+                            #[cfg(feature = "backend-ghostty")]
+                            TermHandleEnum::Ghostty(h) => register_kitty!(h),
+                            #[cfg(feature = "backend-wezterm")]
+                            TermHandleEnum::Wezterm(h) => register_kitty!(h),
+                            #[cfg(feature = "backend-libvtermrs")]
+                            TermHandleEnum::Libvtermrs(h) => register_kitty!(h),
+                            #[cfg(feature = "backend-alacritty")]
+                            TermHandleEnum::Alacritty(h) => register_kitty!(h),
+                        }
+                    }
+                }
             }
             TermEvent::IconNameChanged(name) => {
                 result_events.push(env.call(

@@ -93,6 +93,21 @@ pub struct CharDiff {
     pub overlay_ops: Vec<OverlayOp>,
 }
 
+/// A kitty image placement tracked by screen row (0-based, relative to screen start).
+/// Using screen_row instead of absolute buffer line means placement survives
+/// erase-buffer / full_resync_with_scrollback without needing adjustment.
+#[derive(Debug, Clone)]
+pub struct KittyPlacement {
+    /// Path to the image file (temp file or local file).
+    pub file_path: String,
+    /// 0-based row in the terminal screen where the image starts.
+    pub screen_row: i32,
+    /// Height of the image in terminal rows.
+    pub height: i32,
+    /// Unique placement ID for overlay matching.
+    pub uid: i64,
+}
+
 pub struct BatchRenderer {
     last_cursor: CursorPos,
     linenum: i64,
@@ -111,6 +126,10 @@ pub struct BatchRenderer {
     /// Counts renders since last handle_resize call. Reset to 0 on each resize.
     /// First render does screen-only refresh; subsequent renders suppress sb_pending.
     resize_render_count: u32,
+    /// Kitty image placements tracked as screen rows (stable across scrollback changes).
+    kitty_placements: Vec<KittyPlacement>,
+    /// Counter for generating unique placement IDs.
+    kitty_uid_counter: i64,
 }
 
 /// Build byte position mappings for NFC normalization.
@@ -441,7 +460,57 @@ impl BatchRenderer {
             needs_full_rebuild: false,
             resize_pending: false,
             resize_render_count: 0,
+            kitty_placements: Vec::new(),
+            kitty_uid_counter: 0,
         }
+    }
+
+    /// Register a kitty image placement by screen row.
+    /// `cursor_row` is the backend cursor row AFTER the image was rendered
+    /// (cursor moved down by `height` rows past the image start).
+    /// Returns the unique placement UID.
+    pub fn register_kitty_image(&mut self, file_path: String, cursor_row: i32, height: i32) -> i64 {
+        self.kitty_uid_counter += 1;
+        let uid = self.kitty_uid_counter;
+        // Cursor is below image after viu renders; image starts at cursor_row - height.
+        // Clamp to valid screen row range.
+        let screen_row = (cursor_row - height).max(0);
+        self.kitty_placements.push(KittyPlacement {
+            file_path,
+            screen_row,
+            height,
+            uid,
+        });
+        uid
+    }
+
+    /// Clear all tracked kitty placements (e.g., on alt-screen entry or buffer clear).
+    pub fn clear_kitty_placements(&mut self) {
+        self.kitty_placements.clear();
+    }
+
+    /// Place kitty image overlays at their correct buffer positions.
+    /// Called at the end of each render pass so positions are always current.
+    fn place_kitty_overlays(&self, env: &Env) -> Result<()> {
+        if self.kitty_placements.is_empty() {
+            return Ok(());
+        }
+        // Remove all existing kitty overlays first.
+        env.call("vtermrs--remove-all-kitty-overlays", [])?;
+        // Recreate each placement at current buffer position.
+        for placement in &self.kitty_placements {
+            let buffer_line = self.sb_current + 1 + placement.screen_row as i64;
+            env.call(
+                "vtermrs--create-kitty-overlay",
+                [
+                    placement.file_path.as_str().into_lisp(env)?,
+                    buffer_line.into_lisp(env)?,
+                    (placement.height as i64).into_lisp(env)?,
+                    placement.uid.into_lisp(env)?,
+                ],
+            )?;
+        }
+        Ok(())
     }
 
     /// Rebuild prev_rows cache from current backend state.
@@ -605,6 +674,7 @@ impl BatchRenderer {
             env.call("set-window-start", [win, pos])?;
         }
 
+        self.place_kitty_overlays(env)?;
         Ok(())
     }
 
@@ -703,6 +773,7 @@ impl BatchRenderer {
         self.adjust_cursor(env, cursor)?;
         self.last_cursor = cursor;
 
+        self.place_kitty_overlays(env)?;
         Ok(())
     }
 
@@ -759,7 +830,6 @@ impl BatchRenderer {
         } else if is_full {
             // Normal screen full redraw: use overlay (includes scrollback)
             let sb_len = scrollback.len();
-            let old_sb_current = self.sb_current;
 
             env.call("erase-buffer", [])?;
             env.call("vtermrs--remove-overlays", [])?;
@@ -789,11 +859,8 @@ impl BatchRenderer {
             }
 
             self.sb_current = sb_len as i64;
-            // Adjust kitty image placement line numbers for scrollback change
-            let sb_delta = self.sb_current - old_sb_current;
-            if sb_delta != 0 {
-                env.call("vtermrs--adjust-kitty-placements", [sb_delta.into_lisp(env)?])?;
-            }
+            // kitty_placements use screen_row (relative to screen start), so
+            // they don't need adjustment when sb_current changes.
             self.linenum = self.sb_current + height;
             self.sb_pending = 0;
             self.sb_window_start = 0;
@@ -2146,6 +2213,7 @@ impl BatchRenderer {
         self.adjust_cursor(env, cursor)?;
         self.last_cursor = cursor;
 
+        self.place_kitty_overlays(env)?;
         Ok(())
     }
 
@@ -2613,19 +2681,14 @@ impl BatchRenderer {
             self.prev_rows.resize(rows as usize, None);
         }
 
-        // Get rows protected by kitty image overlays — skip these in char-diff
-        // to prevent delete-region/insert from narrowing the overlay range.
-        let screen_start = self.sb_current + 1;
+        // Build set of screen rows covered by kitty image placements.
+        // These rows are skipped in char-diff to prevent delete-region/insert
+        // from narrowing the image overlay range.
         let mut protected_rows: std::collections::HashSet<i32> = std::collections::HashSet::new();
-        {
-            let protected_val = env.call("vtermrs--get-kitty-protected-rows",
-                [screen_start.into_lisp(env)?])?;
-            let mut cur = protected_val;
-            while cur.is_not_nil() {
-                if let Ok(val) = env.call("car", [cur])?.into_rust::<i64>() {
-                    protected_rows.insert(val as i32);
-                }
-                cur = env.call("cdr", [cur])?;
+        for placement in &self.kitty_placements {
+            let row_end = (placement.screen_row + placement.height).min(rows as i32);
+            for r in placement.screen_row..row_end {
+                protected_rows.insert(r);
             }
         }
 
@@ -2835,12 +2898,14 @@ impl BatchRenderer {
 
         if needs_resync {
             self.full_resync_with_scrollback(env, backend, scrollback, height, cols, cursor)?;
+            self.place_kitty_overlays(env)?;
             return Ok(());
         }
 
         self.adjust_cursor(env, cursor)?;
         self.last_cursor = cursor;
 
+        self.place_kitty_overlays(env)?;
         Ok(())
     }
 }
