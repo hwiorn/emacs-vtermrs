@@ -3481,88 +3481,38 @@ position, avoiding timing issues with partial renders."
       (setq vtermrs--pending-kitty-images deferred-images))))
 
 (defun vtermrs--restore-kitty-image-placements ()
-  "Ensure all tracked kitty images have overlays.
-Called after each render pass.  Removes stale overlays, then scans the
-buffer for whitespace blocks and matches them to tracked images.
-Each render pass can destroy overlays, so this re-creates them fresh."
+  "Recreate kitty image overlays at their stored line positions.
+Called after each render pass.  Char-diff's delete-region/insert destroys
+or narrows overlays, so this unconditionally recreates them using small
+overlays at stored positions.  Like Kitty terminal, images persist at
+their original positions regardless of underlying text changes."
   (when vtermrs--kitty-image-placements
     (let ((inhibit-read-only t)
-          (existing-ids nil))
-      ;; Step 1: Collect IDs of valid kitty overlays.
-      ;; Remove overlays that are zero-width or narrowed (< 2 lines) by
-      ;; char-diff's delete-region/insert within the overlay span.
+          (total-lines (count-lines (point-min) (point-max))))
+      ;; Step 1: Delete all existing kitty overlays (will be recreated below)
       (dolist (ov (overlays-in (point-min) (point-max)))
         (when (overlay-get ov 'vtermrs-kitty-image)
-          (if (< (count-lines (overlay-start ov) (max (overlay-start ov) (overlay-end ov))) 2)
-              (delete-overlay ov)  ;; narrowed or zero-width = stale
-            (push (overlay-get ov 'vtermrs-kitty-image) existing-ids))))
-      ;; Step 2: Find all whitespace blocks in the buffer
-      (let ((blocks nil))
-        (save-excursion
-          (goto-char (point-min))
-          (while (< (point) (point-max))
-            (if (looking-at-p "^[[:space:]]*$")
-                (let ((block-start (point))
-                      (block-lines 0))
-                  (while (and (< (point) (point-max))
-                              (looking-at-p "^[[:space:]]*$"))
-                    (setq block-lines (1+ block-lines))
-                    (forward-line 1))
-                  (when (>= block-lines 3)  ;; minimum 3 lines to be an image block
-                    (push (list block-start (point) block-lines) blocks)))
-              (forward-line 1))))
-        (setq blocks (nreverse blocks))
-        ;; Step 3: Match placements to blocks (oldest images → top blocks)
-        (let ((remaining nil)
-              (available-blocks (copy-sequence blocks)))
-          (dolist (placement vtermrs--kitty-image-placements)
-            (let* ((image (nth 0 placement))
-                   (id (nth 1 placement))
-                   ;; Skip if overlay for this ID already exists
-                   (already-exists (member id existing-ids))
-                   ;; Oldest image gets topmost available block
-                   (best-block (unless already-exists (car available-blocks))))
-              (if already-exists
-                  (push placement remaining)
-                (if best-block
-                  (let* ((bs (nth 0 best-block))
-                         (be (nth 1 best-block))
-                         (bl (nth 2 best-block))
-                         (img-height (nth 3 placement))
-                         ;; Clamp to stored image height
-                         (max-lines (if (and img-height (> img-height 0))
-                                        (min bl img-height) bl))
-                         (clamped-end (save-excursion
-                                        (goto-char bs)
-                                        (forward-line max-lines)
-                                        (point)))
-                         (ov-end (max bs (1- (min be clamped-end))))
-                         ;; Recreate image with current window dimensions
-                         ;; so restored overlays use correct max-width/height after resize
-                         (max-w (window-body-width nil t))
-                         (max-h (window-body-height nil t))
-                         (updated-image
-                          (if (and (consp image) (eq (car image) 'image))
-                              (let ((file (plist-get (cdr image) :file))
-                                    (data (plist-get (cdr image) :data)))
-                                (cond
-                                 (file (create-image file nil nil
-                                                     :max-width max-w :max-height max-h :scale 1.0))
-                                 (data (create-image data nil t
-                                                     :max-width max-w :max-height max-h :scale 1.0))
-                                 (t image)))
-                            image))
-                         (ov (make-overlay bs ov-end nil t nil)))
-                    (overlay-put ov 'display updated-image)
-                    (overlay-put ov 'vtermrs-kitty-image id)
-                    (overlay-put ov 'priority 200)
-                    ;; Remove used block (from front)
-                    (setq available-blocks (cdr available-blocks))
-                    (push (list updated-image id (nth 2 placement) img-height) remaining))
-                  ;; No whitespace block — shell SIGWINCH response overwrote the blank area.
-                  ;; Keep placement for future restore (block may reappear after scrollback reload).
-                  (push placement remaining)))))
-          (setq vtermrs--kitty-image-placements remaining))))))
+          (delete-overlay ov)))
+      ;; Step 2: Recreate overlays at stored line positions
+      (dolist (placement vtermrs--kitty-image-placements)
+        (let* ((image (nth 0 placement))
+               (id (nth 1 placement))
+               (stored-line (nth 2 placement))
+               (img-height (or (nth 3 placement) 3)))
+          (when (and stored-line (> stored-line 0) (<= stored-line total-lines))
+            (save-excursion
+              (goto-char (point-min))
+              (forward-line (1- stored-line))
+              ;; Only place image if the line is still blank (whitespace only).
+              ;; After resize, shell may have overwritten the blank area with prompts.
+              ;; Placing on non-blank lines would hide actual content.
+              (when (looking-at-p "^[[:space:]]*$")
+                (let* ((ov-start (point))
+                       (ov-end (min (1+ ov-start) (point-max)))
+                       (ov (make-overlay ov-start ov-end nil nil nil)))
+                  (overlay-put ov 'display image)
+                  (overlay-put ov 'vtermrs-kitty-image id)
+                  (overlay-put ov 'priority 200))))))))))
 
 (defvar-local vtermrs--kitty-images (make-hash-table :test 'equal)
   "Hash table of Kitty images by ID.")
