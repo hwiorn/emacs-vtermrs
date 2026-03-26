@@ -806,6 +806,36 @@ Called from the Rust renderer instead of bare `remove-overlays'."
                   (equal (overlay-get ov name) val))
           (delete-overlay ov))))))
 
+(defun vtermrs--adjust-kitty-placements (delta)
+  "Adjust stored line numbers in kitty placements by DELTA.
+Called from Rust when sb_current changes during full buffer resync."
+  (when (and vtermrs--kitty-image-placements (/= delta 0))
+    (setq vtermrs--kitty-image-placements
+          (mapcar (lambda (p)
+                    (let ((stored-line (nth 2 p)))
+                      (list (nth 0 p) (nth 1 p)
+                            (if (and stored-line (> stored-line 0))
+                                (max 1 (+ stored-line delta))
+                              stored-line)
+                            (nth 3 p))))
+                  vtermrs--kitty-image-placements))))
+
+(defun vtermrs--get-kitty-protected-rows (screen-start-line)
+  "Return list of screen rows (0-based) covered by kitty image overlays.
+SCREEN-START-LINE is the buffer line number where the screen area starts."
+  (let ((rows nil))
+    (dolist (ov (overlays-in (point-min) (point-max)))
+      (when (and (overlay-get ov 'vtermrs-kitty-image)
+                 (> (overlay-end ov) (overlay-start ov)))
+        (let ((ov-start-line (line-number-at-pos (overlay-start ov)))
+              (ov-end-line (line-number-at-pos (overlay-end ov))))
+          (let ((r (- ov-start-line screen-start-line)))
+            (while (<= r (- ov-end-line screen-start-line))
+              (when (>= r 0)
+                (push r rows))
+              (setq r (1+ r)))))))
+    rows))
+
 (defvar-local vtermrs--saved-kitty-overlays nil
   "Temporarily saved kitty overlays during resize screen rebuild.")
 
@@ -3513,14 +3543,21 @@ their original positions regardless of underlying text changes."
               ;; After resize, shell may have overwritten the blank area with prompts.
               ;; Placing on non-blank lines would hide actual content.
               (when (looking-at-p "^[[:space:]]*$")
-                ;; Scan consecutive blank lines for proper multi-line overlay
+                ;; Walk backwards to find the START of this blank block
+                ;; (sb_current adjustment may land in the middle)
+                (while (and (> (line-number-at-pos) 1)
+                            (save-excursion
+                              (forward-line -1)
+                              (looking-at-p "^[[:space:]]*$")))
+                  (forward-line -1))
+                ;; Scan forward for full block size
                 (let* ((ov-start (point))
                        (blank-lines 0))
                   (while (and (< (point) (point-max))
                               (looking-at-p "^[[:space:]]*$"))
                     (setq blank-lines (1+ blank-lines))
                     (forward-line 1))
-                  (let* ((ov-lines (min blank-lines (max img-height 1)))
+                  (let* ((ov-lines blank-lines)
                          (ov-end (save-excursion
                                    (goto-char ov-start)
                                    (forward-line ov-lines)
@@ -3528,7 +3565,9 @@ their original positions regardless of underlying text changes."
                          (ov (make-overlay ov-start ov-end nil t nil)))
                     (overlay-put ov 'display image)
                     (overlay-put ov 'vtermrs-kitty-image id)
-                    (overlay-put ov 'priority 200))))))))))))
+                    (overlay-put ov 'priority 200)
+                    ;; Update stored line to actual overlay position
+                    (setcar (nthcdr 2 placement) (line-number-at-pos ov-start)))))))))))))
 
 (defvar-local vtermrs--kitty-images (make-hash-table :test 'equal)
   "Hash table of Kitty images by ID.")

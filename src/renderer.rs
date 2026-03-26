@@ -759,6 +759,7 @@ impl BatchRenderer {
         } else if is_full {
             // Normal screen full redraw: use overlay (includes scrollback)
             let sb_len = scrollback.len();
+            let old_sb_current = self.sb_current;
 
             env.call("erase-buffer", [])?;
             env.call("vtermrs--remove-overlays", [])?;
@@ -788,6 +789,11 @@ impl BatchRenderer {
             }
 
             self.sb_current = sb_len as i64;
+            // Adjust kitty image placement line numbers for scrollback change
+            let sb_delta = self.sb_current - old_sb_current;
+            if sb_delta != 0 {
+                env.call("vtermrs--adjust-kitty-placements", [sb_delta.into_lisp(env)?])?;
+            }
             self.linenum = self.sb_current + height;
             self.sb_pending = 0;
             self.sb_window_start = 0;
@@ -2607,9 +2613,31 @@ impl BatchRenderer {
             self.prev_rows.resize(rows as usize, None);
         }
 
+        // Get rows protected by kitty image overlays — skip these in char-diff
+        // to prevent delete-region/insert from narrowing the overlay range.
+        let screen_start = self.sb_current + 1;
+        let mut protected_rows: std::collections::HashSet<i32> = std::collections::HashSet::new();
+        {
+            let protected_val = env.call("vtermrs--get-kitty-protected-rows",
+                [screen_start.into_lisp(env)?])?;
+            let mut cur = protected_val;
+            while cur.is_not_nil() {
+                if let Ok(val) = env.call("car", [cur])?.into_rust::<i64>() {
+                    protected_rows.insert(val as i32);
+                }
+                cur = env.call("cdr", [cur])?;
+            }
+        }
+
         let mut needs_resync = false;
         for row in start_row..end_row {
             let new_hash = self.render_row_to_hash(backend, row);
+
+            // Skip buffer modification on rows with kitty overlays to prevent narrowing
+            if protected_rows.contains(&row) {
+                self.prev_rows[row as usize] = Some(new_hash);
+                continue;
+            }
 
             // Capture old content for byte-to-char conversion before borrowing prev_rows
             let old_content: Option<String> = self.prev_rows[row as usize]
