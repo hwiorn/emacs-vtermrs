@@ -465,19 +465,15 @@ impl BatchRenderer {
         }
     }
 
-    /// Register a kitty image placement by screen row.
-    /// `cursor_row` is the backend cursor row AFTER the image was rendered
-    /// (cursor moved down by `height` rows past the image start).
-    /// Returns the unique placement UID.
-    pub fn register_kitty_image(&mut self, file_path: String, cursor_row: i32, height: i32) -> i64 {
+    /// Register a kitty image placement for Rust-side tracking.
+    /// Initially screen_row = -1 (pending). Actual row is determined during
+    /// render by scanning the backend screen for blank blocks.
+    pub fn register_kitty_image(&mut self, file_path: String, height: i32) -> i64 {
         self.kitty_uid_counter += 1;
         let uid = self.kitty_uid_counter;
-        // Cursor is below image after viu renders; image starts at cursor_row - height.
-        // Clamp to valid screen row range.
-        let screen_row = (cursor_row - height).max(0);
         self.kitty_placements.push(KittyPlacement {
             file_path,
-            screen_row,
+            screen_row: -1,
             height,
             uid,
         });
@@ -489,26 +485,97 @@ impl BatchRenderer {
         self.kitty_placements.clear();
     }
 
-    /// Place kitty image overlays at their correct buffer positions.
+    /// Check if a row of cells is blank (all cells empty or whitespace).
+    fn is_row_blank(cells: &[Cell]) -> bool {
+        cells
+            .iter()
+            .all(|c| c.char_count == 0 || (c.char_count == 1 && c.chars[0] == ' '))
+    }
+
+    /// Place kitty image overlays at correct buffer positions.
+    /// Scans the backend screen for blank blocks and matches placements to them.
     /// Called at the end of each render pass so positions are always current.
-    fn place_kitty_overlays(&self, env: &Env) -> Result<()> {
+    fn place_kitty_overlays(&mut self, env: &Env, backend: &dyn VtBackend) -> Result<()> {
         if self.kitty_placements.is_empty() {
             return Ok(());
         }
-        // Remove all existing kitty overlays first.
+
+        // Scan backend screen for blank blocks (>= 2 consecutive blank rows)
+        let rows = backend.get_rows() as i32;
+        let all_rows = backend.get_screen_rows_batch(0, rows as u16);
+        let mut blocks: Vec<(i32, i32)> = Vec::new();
+        let mut r = 0i32;
+        while r < rows {
+            if Self::is_row_blank(&all_rows[r as usize]) {
+                let start = r;
+                while r < rows && Self::is_row_blank(&all_rows[r as usize]) {
+                    r += 1;
+                }
+                if r - start >= 2 {
+                    blocks.push((start, r - start));
+                }
+            } else {
+                r += 1;
+            }
+        }
+
+        // Match placed images to nearest blank block (may have shifted after resize)
+        let mut used = vec![false; blocks.len()];
+        for placement in &mut self.kitty_placements {
+            if placement.screen_row >= 0 {
+                let mut best_idx = None;
+                let mut best_dist = i32::MAX;
+                for (idx, (bstart, _)) in blocks.iter().enumerate() {
+                    if !used[idx] {
+                        let dist = (placement.screen_row - bstart).abs();
+                        if dist < best_dist {
+                            best_dist = dist;
+                            best_idx = Some(idx);
+                        }
+                    }
+                }
+                if let Some(idx) = best_idx {
+                    placement.screen_row = blocks[idx].0;
+                    used[idx] = true;
+                }
+            }
+        }
+
+        // Assign pending images (screen_row == -1) to remaining blocks.
+        // Newest image → last (bottom) available block.
+        let remaining: Vec<usize> = (0..blocks.len()).filter(|i| !used[*i]).collect();
+        let mut pending: Vec<usize> = self
+            .kitty_placements
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.screen_row < 0)
+            .map(|(i, _)| i)
+            .collect();
+        let mut block_iter = remaining.into_iter().rev();
+        pending.reverse();
+        for pi in pending {
+            if let Some(bi) = block_iter.next() {
+                self.kitty_placements[pi].screen_row = blocks[bi].0;
+            }
+        }
+
+        // Remove all existing kitty overlays
         env.call("vtermrs--remove-all-kitty-overlays", [])?;
-        // Recreate each placement at current buffer position.
+
+        // Create overlays at matched positions
         for placement in &self.kitty_placements {
-            let buffer_line = self.sb_current + 1 + placement.screen_row as i64;
-            env.call(
-                "vtermrs--create-kitty-overlay",
-                [
-                    placement.file_path.as_str().into_lisp(env)?,
-                    buffer_line.into_lisp(env)?,
-                    (placement.height as i64).into_lisp(env)?,
-                    placement.uid.into_lisp(env)?,
-                ],
-            )?;
+            if placement.screen_row >= 0 {
+                let buffer_line = self.sb_current + 1 + placement.screen_row as i64;
+                env.call(
+                    "vtermrs--create-kitty-overlay",
+                    [
+                        placement.file_path.as_str().into_lisp(env)?,
+                        buffer_line.into_lisp(env)?,
+                        (placement.height as i64).into_lisp(env)?,
+                        placement.uid.into_lisp(env)?,
+                    ],
+                )?;
+            }
         }
         Ok(())
     }
@@ -674,7 +741,7 @@ impl BatchRenderer {
             env.call("set-window-start", [win, pos])?;
         }
 
-        self.place_kitty_overlays(env)?;
+        self.place_kitty_overlays(env, backend)?;
         Ok(())
     }
 
@@ -773,7 +840,7 @@ impl BatchRenderer {
         self.adjust_cursor(env, cursor)?;
         self.last_cursor = cursor;
 
-        self.place_kitty_overlays(env)?;
+        self.place_kitty_overlays(env, backend)?;
         Ok(())
     }
 
@@ -2213,7 +2280,7 @@ impl BatchRenderer {
         self.adjust_cursor(env, cursor)?;
         self.last_cursor = cursor;
 
-        self.place_kitty_overlays(env)?;
+        self.place_kitty_overlays(env, backend)?;
         Ok(())
     }
 
@@ -2898,14 +2965,14 @@ impl BatchRenderer {
 
         if needs_resync {
             self.full_resync_with_scrollback(env, backend, scrollback, height, cols, cursor)?;
-            self.place_kitty_overlays(env)?;
+            self.place_kitty_overlays(env, backend)?;
             return Ok(());
         }
 
         self.adjust_cursor(env, cursor)?;
         self.last_cursor = cursor;
 
-        self.place_kitty_overlays(env)?;
+        self.place_kitty_overlays(env, backend)?;
         Ok(())
     }
 }

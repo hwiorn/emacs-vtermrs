@@ -1746,10 +1746,8 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                         macro_rules! register_kitty {
                             ($handle:expr) => {{
                                 let term = $handle.read();
-                                let cursor_row = term.backend.read().get_cursor().row as i32;
                                 term.renderer.lock().register_kitty_image(
                                     source_data.clone(),
-                                    cursor_row,
                                     display_rows,
                                 );
                             }};
