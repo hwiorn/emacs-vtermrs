@@ -105,10 +105,12 @@ pub struct BatchRenderer {
     sb_window_start: usize,
     sb_window_limit: usize,
     needs_full_rebuild: bool,
-    /// Set during resize to suppress full resync.
-    /// Auto-clears after renders_since_resize exceeds threshold.
+    /// Set during resize to trigger screen-only refresh (no scrollback rebuild).
+    /// Cleared after cooldown renders post-resize.
     resize_pending: bool,
-    renders_since_resize: u32,
+    /// Counts renders since last handle_resize call. Reset to 0 on each resize.
+    /// First render does screen-only refresh; subsequent renders suppress sb_pending.
+    resize_render_count: u32,
 }
 
 /// Build byte position mappings for NFC normalization.
@@ -438,7 +440,7 @@ impl BatchRenderer {
             sb_window_limit: 0,
             needs_full_rebuild: false,
             resize_pending: false,
-            renders_since_resize: 0,
+            resize_render_count: 0,
         }
     }
 
@@ -471,7 +473,7 @@ impl BatchRenderer {
             self.sb_pending = 0;
             self.prev_rows.clear();
             self.resize_pending = true;
-            self.renders_since_resize = 0;
+            self.resize_render_count = 0;
         }
     }
 
@@ -502,6 +504,108 @@ impl BatchRenderer {
 
     pub fn clear_resize_pending(&mut self) {
         self.resize_pending = false;
+    }
+
+    /// Resize refresh: replace screen area only, preserving scrollback in buffer.
+    /// Scrollback lines remain untouched; only the screen rows are rebuilt.
+    /// Used by char-diff and row-diff modes (hash-based rendering with prev_rows).
+    fn resize_screen_diff_mode(
+        &mut self,
+        env: &Env,
+        backend: &dyn VtBackend,
+        height: i64,
+        cursor: CursorPos,
+    ) -> Result<()> {
+        // Delete only the screen area (from sb_current+1 to end of buffer)
+        let screen_start_line = self.sb_current + 1;
+        self.goto_line(env, screen_start_line)?;
+        let screen_start_pos: i64 = env.call("point", [])?.into_rust()?;
+        let point_max: i64 = env.call("point-max", [])?.into_rust()?;
+
+        if screen_start_pos <= point_max {
+            env.call(
+                "vtermrs--remove-overlays",
+                [
+                    screen_start_pos.into_lisp(env)?,
+                    point_max.into_lisp(env)?,
+                ],
+            )?;
+            env.call(
+                "delete-region",
+                [
+                    screen_start_pos.into_lisp(env)?,
+                    point_max.into_lisp(env)?,
+                ],
+            )?;
+        }
+
+        // Render fresh screen rows
+        let rows = backend.get_rows();
+        self.prev_rows.resize(rows as usize, None);
+        let all_rows = backend.get_screen_rows_batch(0, rows);
+
+        for (row_idx, row_cells) in all_rows.iter().enumerate() {
+            let hash = Self::render_cells_to_hash_static(row_cells);
+
+            let start_pos: i64 = env.call("point", [])?.into_rust()?;
+            env.call("insert", [hash.content.as_str().into_lisp(env)?])?;
+
+            let has_mb = hash.content.len() != hash.content.chars().count();
+            let mut last_bg_overlay: Option<Value> = None;
+            for (s, e, face_str) in &hash.spans {
+                if !face_str.is_empty() {
+                    let (cs, ce) = if has_mb {
+                        (
+                            byte_to_char_pos(&hash.content, *s),
+                            byte_to_char_pos(&hash.content, *e),
+                        )
+                    } else {
+                        (*s, *e)
+                    };
+                    let span_start = start_pos + cs as i64;
+                    let span_end = start_pos + ce as i64;
+                    let face_val = self.parse_face_string(env, face_str)?;
+                    if face_val.is_not_nil() {
+                        let overlay = env.call(
+                            "make-overlay",
+                            [span_start.into_lisp(env)?, span_end.into_lisp(env)?],
+                        )?;
+                        env.call("overlay-put", [overlay, env.intern("face")?, face_val])?;
+                        if face_str.contains(":background")
+                            && hash.bg_fills_to_end
+                            && self.alt_screen
+                        {
+                            last_bg_overlay = Some(overlay);
+                        }
+                    }
+                }
+            }
+
+            if (row_idx as i32) < rows as i32 - 1 {
+                let line_content_end: i64 = env.call("point", [])?.into_rust()?;
+                env.call("insert", ["\n".into_lisp(env)?])?;
+                if let Some(ov) = last_bg_overlay {
+                    self.extend_overlay_for_newline(env, ov, line_content_end)?;
+                }
+            }
+
+            self.prev_rows[row_idx] = Some(hash);
+        }
+
+        // sb_current unchanged — scrollback in buffer is preserved
+        self.linenum = self.sb_current + height;
+        self.adjust_cursor(env, cursor)?;
+        self.last_cursor = cursor;
+
+        // Set window to show screen area (not scrollback)
+        let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
+        if win.is_not_nil() {
+            self.goto_line(env, screen_start_line)?;
+            let pos = env.call("point", [])?;
+            env.call("set-window-start", [win, pos])?;
+        }
+
+        Ok(())
     }
 
     pub fn clear_scrollback(&mut self) {
@@ -542,13 +646,36 @@ impl BatchRenderer {
             false
         };
 
-        // Clear resize flag after first render post-resize
+        // Resize: screen-only refresh + cooldown to suppress scrollback full resync
         if self.resize_pending {
-            self.renders_since_resize += 1;
+            self.resize_render_count += 1;
             self.sb_pending = 0;
-            if self.renders_since_resize > 5 {
+            if self.resize_render_count == 1 {
+                // First render after resize: replace screen area only, preserve scrollback
+                let screen_start_line = self.sb_current + 1;
+                self.goto_line(env, screen_start_line)?;
+                let screen_start_pos: i64 = env.call("point", [])?.into_rust()?;
+                let point_max: i64 = env.call("point-max", [])?.into_rust()?;
+                if screen_start_pos <= point_max {
+                    env.call("vtermrs--remove-overlays", [screen_start_pos.into_lisp(env)?, point_max.into_lisp(env)?])?;
+                    env.call("delete-region", [screen_start_pos.into_lisp(env)?, point_max.into_lisp(env)?])?;
+                }
+                self.refresh_lines(env, backend, 0, height as i32, cols)?;
+                self.linenum = self.sb_current + height;
+                self.adjust_cursor(env, cursor)?;
+                self.last_cursor = cursor;
+                let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
+                if win.is_not_nil() {
+                    self.goto_line(env, screen_start_line)?;
+                    let pos = env.call("point", [])?;
+                    env.call("set-window-start", [win, pos])?;
+                }
+                return Ok(());
+            }
+            if self.resize_render_count > 20 {
                 self.resize_pending = false;
             }
+            // Fall through to normal render (with sb_pending suppressed)
         }
 
         // Skip the second render if we just did the initial render
@@ -1929,6 +2056,21 @@ impl BatchRenderer {
         let cols = backend.get_cols();
         let cursor = backend.get_cursor();
 
+        // Resize: screen-only refresh + cooldown to suppress scrollback full resync
+        if self.resize_pending && self.initialized {
+            self.resize_render_count += 1;
+            self.needs_full_rebuild = false;
+            self.sb_pending = 0;
+            if self.resize_render_count == 1 {
+                self.resize_screen_diff_mode(env, backend, height, cursor)?;
+                return Ok(());
+            }
+            if self.resize_render_count > 20 {
+                self.resize_pending = false;
+            }
+            // Fall through to normal row-diff (with sb_pending suppressed)
+        }
+
         // Fix #21: On alt-screen transitions, prev_rows is stale.
         if self.needs_full_rebuild && self.initialized {
             self.needs_full_rebuild = false;
@@ -1943,14 +2085,6 @@ impl BatchRenderer {
             env.call("vtermrs--remove-overlays", [])?;
             self.refresh_lines(env, backend, 0, height as i32, cols)?;
             self.initialized = true;
-        }
-
-        if self.resize_pending {
-            self.renders_since_resize += 1;
-            self.sb_pending = 0;
-            if self.renders_since_resize > 5 {
-                self.resize_pending = false;
-            }
         }
 
         if !self.alt_screen && self.sb_pending > 0 {
@@ -2369,6 +2503,23 @@ impl BatchRenderer {
         let cols = backend.get_cols();
         let cursor = backend.get_cursor();
 
+        // Resize: screen-only refresh + cooldown to suppress scrollback full resync.
+        // First render rebuilds buffer; subsequent renders suppress sb_pending until cooldown expires.
+        if self.resize_pending && self.initialized {
+            self.resize_render_count += 1;
+            self.needs_full_rebuild = false;
+            self.sb_pending = 0;
+            if self.resize_render_count == 1 {
+                // First render after resize: rebuild buffer with screen rows only
+                self.resize_screen_diff_mode(env, backend, height, cursor)?;
+                return Ok(());
+            }
+            if self.resize_render_count > 20 {
+                self.resize_pending = false;
+            }
+            // Fall through to normal char-diff (with sb_pending suppressed)
+        }
+
         // Fix #21: On alt-screen transitions, prev_rows is stale.
         // Force a full resync so the buffer and prev_rows are rebuilt.
         if self.needs_full_rebuild && self.initialized {
@@ -2439,14 +2590,6 @@ impl BatchRenderer {
             self.adjust_cursor(env, cursor)?;
             self.last_cursor = cursor;
             return Ok(());
-        }
-
-        if self.resize_pending {
-            self.renders_since_resize += 1;
-            self.sb_pending = 0;
-            if self.renders_since_resize > 5 {
-                self.resize_pending = false;
-            }
         }
 
         if !self.alt_screen && self.sb_pending > 0 {

@@ -806,6 +806,56 @@ Called from the Rust renderer instead of bare `remove-overlays'."
                   (equal (overlay-get ov name) val))
           (delete-overlay ov))))))
 
+(defvar-local vtermrs--saved-kitty-overlays nil
+  "Temporarily saved kitty overlays during resize screen rebuild.")
+
+(defun vtermrs--detach-kitty-overlays (beg end)
+  "Save kitty overlays in BEG..END and delete them before delete-region.
+Returns saved overlay info as list of (LINE-NUMBER ID DISPLAY IMAGE-HEIGHT)."
+  (setq vtermrs--saved-kitty-overlays nil)
+  (dolist (ov (overlays-in beg end))
+    (when (overlay-get ov 'vtermrs-kitty-image)
+      (let ((start-line (line-number-at-pos (overlay-start ov)))
+            (id (overlay-get ov 'vtermrs-kitty-image))
+            (display (overlay-get ov 'display))
+            (nlines (count-lines (overlay-start ov) (max (overlay-start ov) (overlay-end ov)))))
+        (push (list start-line id display nlines) vtermrs--saved-kitty-overlays)
+        (delete-overlay ov)))))
+
+(defun vtermrs--reattach-kitty-overlays ()
+  "Recreate saved kitty overlays at their original line positions.
+Called after screen area rebuild during resize."
+  (let ((max-w (window-body-width nil t))
+        (max-h (window-body-height nil t)))
+    (dolist (entry vtermrs--saved-kitty-overlays)
+      (let* ((target-line (nth 0 entry))
+             (id (nth 1 entry))
+             (old-display (nth 2 entry))
+             (nlines (max 1 (nth 3 entry)))
+             ;; Recreate image with current window dimensions
+             (display (if (and (consp old-display) (eq (car old-display) 'image))
+                         (let ((file (plist-get (cdr old-display) :file))
+                               (data (plist-get (cdr old-display) :data)))
+                           (cond
+                            (file (create-image file nil nil
+                                                :max-width max-w :max-height max-h :scale 1.0))
+                            (data (create-image data nil t
+                                                :max-width max-w :max-height max-h :scale 1.0))
+                            (t old-display)))
+                       old-display)))
+        (save-excursion
+          (goto-char (point-min))
+          (forward-line (1- target-line))
+          (let ((ov-start (point)))
+            (forward-line nlines)
+            (let ((ov-end (max ov-start (1- (point)))))
+              (when (and (< ov-start (point-max)) (> ov-end ov-start))
+                (let ((ov (make-overlay ov-start ov-end nil t nil)))
+                  (overlay-put ov 'display display)
+                  (overlay-put ov 'vtermrs-kitty-image id)
+                  (overlay-put ov 'priority 200)))))))))
+  (setq vtermrs--saved-kitty-overlays nil))
+
 ;;; ============================================================
 ;;; Async Channel (Emacs 28+)
 ;;; ============================================================
@@ -2710,13 +2760,18 @@ This bypasses server detection and always uses the Rust module directly."
   (when vtermrs--term
     (let ((height (max (window-body-height) 1))
           (width (max (window-body-width) 1)))
+      ;; Update tracked size to prevent vtermrs--check-size-change
+      ;; from triggering a redundant second resize in the next filter call.
+      (setq vtermrs--last-width width vtermrs--last-height height)
       (if (bound-and-true-p vtermrs--server-mode)
           (progn
             (vtermrs--set-size vtermrs--term height width)
             (vtermrs--server-send-resize height width))
         (when (and vtermrs--process (process-live-p vtermrs--process))
-          (set-process-window-size vtermrs--process height width)
+          ;; Resize backend FIRST so resize_pending is set before
+          ;; SIGWINCH response arrives in the next filter call.
           (vtermrs--set-size vtermrs--term height width)
+          (set-process-window-size vtermrs--process height width)
           ;; Don't force full redraw (erase-buffer) on resize.
           ;; Let the normal render cycle handle it via char-diff
           ;; to avoid scrollback duplication from repeated full resyncs.
@@ -3418,7 +3473,7 @@ position, avoiding timing issues with partial renders."
                       (overlay-put ov 'display image)
                       (overlay-put ov 'vtermrs-kitty-image uid)
                       (overlay-put ov 'priority 200)
-                      (push (list image uid 0 (min bl max-lines))
+                      (push (list image uid (line-number-at-pos bs) (min bl max-lines))
                             vtermrs--kitty-image-placements)
                       (setq free-blocks (butlast free-blocks)))
                   ;; No free block — defer to next render
@@ -3434,11 +3489,12 @@ Each render pass can destroy overlays, so this re-creates them fresh."
     (let ((inhibit-read-only t)
           (existing-ids nil))
       ;; Step 1: Collect IDs of valid kitty overlays.
-      ;; Remove zero-width overlays (stale from erase-buffer).
+      ;; Remove overlays that are zero-width or narrowed (< 2 lines) by
+      ;; char-diff's delete-region/insert within the overlay span.
       (dolist (ov (overlays-in (point-min) (point-max)))
         (when (overlay-get ov 'vtermrs-kitty-image)
-          (if (= (overlay-start ov) (overlay-end ov))
-              (delete-overlay ov)  ;; zero-width = stale
+          (if (< (count-lines (overlay-start ov) (max (overlay-start ov) (overlay-end ov))) 2)
+              (delete-overlay ov)  ;; narrowed or zero-width = stale
             (push (overlay-get ov 'vtermrs-kitty-image) existing-ids))))
       ;; Step 2: Find all whitespace blocks in the buffer
       (let ((blocks nil))
@@ -3481,15 +3537,30 @@ Each render pass can destroy overlays, so this re-creates them fresh."
                                         (forward-line max-lines)
                                         (point)))
                          (ov-end (max bs (1- (min be clamped-end))))
+                         ;; Recreate image with current window dimensions
+                         ;; so restored overlays use correct max-width/height after resize
+                         (max-w (window-body-width nil t))
+                         (max-h (window-body-height nil t))
+                         (updated-image
+                          (if (and (consp image) (eq (car image) 'image))
+                              (let ((file (plist-get (cdr image) :file))
+                                    (data (plist-get (cdr image) :data)))
+                                (cond
+                                 (file (create-image file nil nil
+                                                     :max-width max-w :max-height max-h :scale 1.0))
+                                 (data (create-image data nil t
+                                                     :max-width max-w :max-height max-h :scale 1.0))
+                                 (t image)))
+                            image))
                          (ov (make-overlay bs ov-end nil t nil)))
-                    (overlay-put ov 'display image)
+                    (overlay-put ov 'display updated-image)
                     (overlay-put ov 'vtermrs-kitty-image id)
                     (overlay-put ov 'priority 200)
                     ;; Remove used block (from front)
                     (setq available-blocks (cdr available-blocks))
-                    (push placement remaining))
-                  ;; No matching block yet — keep for future restore attempts.
-                  ;; The block may reappear after scrollback re-render.
+                    (push (list updated-image id (nth 2 placement) img-height) remaining))
+                  ;; No whitespace block — shell SIGWINCH response overwrote the blank area.
+                  ;; Keep placement for future restore (block may reappear after scrollback reload).
                   (push placement remaining)))))
           (setq vtermrs--kitty-image-placements remaining))))))
 
