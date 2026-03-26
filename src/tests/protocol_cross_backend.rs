@@ -787,6 +787,39 @@ mod protocol_cross_backend_tests {
                 }
 
                 // ============================================================
+                // GAP-32: Terminal mode query API
+                // ============================================================
+
+                #[test]
+                fn test_is_app_cursor_keys_enable() {
+                    if should_skip("test_is_app_cursor_keys_enable") {
+                        return;
+                    }
+                    let mut backend = make_backend();
+                    backend.process_input(b"\x1b[?1h").unwrap();
+                    assert!(
+                        backend.is_app_cursor_keys(),
+                        "{}: After ?1h, is_app_cursor_keys() should be true",
+                        stringify!($backend_name)
+                    );
+                }
+
+                #[test]
+                fn test_is_app_cursor_keys_disable() {
+                    if should_skip("test_is_app_cursor_keys_disable") {
+                        return;
+                    }
+                    let mut backend = make_backend();
+                    backend.process_input(b"\x1b[?1h").unwrap();
+                    backend.process_input(b"\x1b[?1l").unwrap();
+                    assert!(
+                        !backend.is_app_cursor_keys(),
+                        "{}: After ?1l, is_app_cursor_keys() should be false",
+                        stringify!($backend_name)
+                    );
+                }
+
+                // ============================================================
                 // GAP-12: Conceal attribute
                 // ============================================================
 

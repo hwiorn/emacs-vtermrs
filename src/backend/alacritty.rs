@@ -137,14 +137,23 @@ impl AlacrittyBackend {
         self.default_bg = Some(bg);
     }
 
-    fn convert_color(color: &alacritty_terminal::vte::ansi::Color) -> Color {
+    fn convert_color(
+        color: &alacritty_terminal::vte::ansi::Color,
+        default_fg: Option<(u8, u8, u8)>,
+        default_bg: Option<(u8, u8, u8)>,
+    ) -> Color {
         use alacritty_terminal::vte::ansi::Color as AColor;
         use alacritty_terminal::vte::ansi::NamedColor;
 
         match color {
-            AColor::Named(NamedColor::Foreground) | AColor::Named(NamedColor::Background) => {
-                Color::Default
-            }
+            AColor::Named(NamedColor::Foreground) => match default_fg {
+                Some((r, g, b)) => Color::Rgb(r, g, b),
+                None => Color::Default,
+            },
+            AColor::Named(NamedColor::Background) => match default_bg {
+                Some((r, g, b)) => Color::Rgb(r, g, b),
+                None => Color::Default,
+            },
             AColor::Named(named) => {
                 let idx = match named {
                     NamedColor::Black => 0,
@@ -221,12 +230,16 @@ impl AlacrittyBackend {
         }
     }
 
-    fn cell_from_alacritty(cell: &alacritty_terminal::term::cell::Cell) -> Cell {
+    fn cell_from_alacritty(
+        cell: &alacritty_terminal::term::cell::Cell,
+        default_fg: Option<(u8, u8, u8)>,
+        default_bg: Option<(u8, u8, u8)>,
+    ) -> Cell {
         use unicode_width::UnicodeWidthChar;
 
         let c = cell.c;
-        let fg = Self::convert_color(&cell.fg);
-        let bg = Self::convert_color(&cell.bg);
+        let fg = Self::convert_color(&cell.fg, default_fg, default_bg);
+        let bg = Self::convert_color(&cell.bg, default_fg, default_bg);
         let attrs = Self::convert_attrs(cell.flags);
         let underline_style = Self::convert_underline_style(cell.flags);
 
@@ -254,7 +267,7 @@ impl AlacrittyBackend {
             char_count = 0;
         }
 
-        let underline_color = cell.underline_color().map(|c| Self::convert_color(&c));
+        let underline_color = cell.underline_color().map(|c| Self::convert_color(&c, default_fg, default_bg));
 
         Cell {
             chars,
@@ -328,7 +341,7 @@ impl VtBackend for AlacrittyBackend {
                     for col in 0..cols {
                         let point = Point::new(line, Column(col));
                         let cell = &grid[point];
-                        cells.push(Self::cell_from_alacritty(cell));
+                        cells.push(Self::cell_from_alacritty(cell, self.default_fg, self.default_bg));
                     }
 
                     // Check WRAPLINE flag on the last column of this line
@@ -470,7 +483,7 @@ impl VtBackend for AlacrittyBackend {
         let grid = term.grid();
         let point = Point::new(Line(row as i32), Column(col as usize));
         let cell = &grid[point];
-        Self::cell_from_alacritty(cell)
+        Self::cell_from_alacritty(cell, self.default_fg, self.default_bg)
     }
 
     fn get_screen_line(&self, row: u16) -> Vec<Cell> {
@@ -478,6 +491,8 @@ impl VtBackend for AlacrittyBackend {
             return vec![Cell::new(' '); self.cols as usize];
         }
 
+        let default_fg = self.default_fg;
+        let default_bg = self.default_bg;
         let term = self.term.read();
         let grid = term.grid();
         let line = Line(row as i32);
@@ -486,11 +501,13 @@ impl VtBackend for AlacrittyBackend {
         grid[line][..]
             .iter()
             .take(cols)
-            .map(|cell| Self::cell_from_alacritty(cell))
+            .map(|cell| Self::cell_from_alacritty(cell, default_fg, default_bg))
             .collect()
     }
 
     fn get_screen_rows_batch(&self, start_row: u16, end_row: u16) -> Vec<Vec<Cell>> {
+        let default_fg = self.default_fg;
+        let default_bg = self.default_bg;
         let term = self.term.read();
         let grid = term.grid();
         let cols = self.cols as usize;
@@ -501,7 +518,7 @@ impl VtBackend for AlacrittyBackend {
                 grid[line][..]
                     .iter()
                     .take(cols)
-                    .map(|cell| Self::cell_from_alacritty(cell))
+                    .map(|cell| Self::cell_from_alacritty(cell, default_fg, default_bg))
                     .collect()
             })
             .collect()
@@ -568,6 +585,16 @@ impl VtBackend for AlacrittyBackend {
         use alacritty_terminal::term::TermMode;
         let term = self.term.read();
         term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    fn is_app_cursor_keys(&self) -> bool {
+        use alacritty_terminal::term::TermMode;
+        self.term.read().mode().contains(TermMode::APP_CURSOR)
+    }
+
+    fn is_cursor_visible(&self) -> bool {
+        use alacritty_terminal::term::TermMode;
+        self.term.read().mode().contains(TermMode::SHOW_CURSOR)
     }
 
     fn keyboard_unichar(&mut self, c: char, modifiers: Modifiers) {
@@ -852,5 +879,32 @@ mod tests {
         assert_eq!(buf[0], 0x1b, "expected ESC start");
         assert_eq!(buf[1], b'[', "expected [");
         assert_eq!(buf[2], b'?', "expected ?");
+    }
+
+    /// set_default_colors() must be reflected in cell fg/bg when the terminal
+    /// uses Named Foreground/Background colors (the default color pair).
+    #[test]
+    fn set_default_colors_applied_to_cells() {
+        let mut backend = AlacrittyBackend::new(24, 80).expect("create backend");
+        backend.set_default_colors((255, 0, 0), (0, 0, 255));
+
+        // Write a character with default colors (no explicit SGR color set).
+        // Reset attributes first to ensure we're using default fg/bg.
+        backend.process_input(b"\x1b[m").expect("reset attrs");
+        backend.process_input(b"A").expect("write char");
+
+        let cell = backend.get_screen_cell(0, 0);
+        assert_eq!(
+            cell.fg,
+            Color::Rgb(255, 0, 0),
+            "expected fg to be Color::Rgb(255,0,0) after set_default_colors, got {:?}",
+            cell.fg
+        );
+        assert_eq!(
+            cell.bg,
+            Color::Rgb(0, 0, 255),
+            "expected bg to be Color::Rgb(0,0,255) after set_default_colors, got {:?}",
+            cell.bg
+        );
     }
 }

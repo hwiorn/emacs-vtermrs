@@ -77,6 +77,27 @@ pub trait VtBackend: Send + Sync {
         false
     }
 
+    /// Query whether application cursor keys mode (DECCKM) is active.
+    /// When true, arrow keys send SS3 codes (ESC O A) instead of CSI codes (ESC [ A).
+    fn is_app_cursor_keys(&self) -> bool {
+        false
+    }
+
+    /// Query whether the terminal is in application keypad mode (DECKPAM).
+    fn is_app_keypad(&self) -> bool {
+        false
+    }
+
+    /// Query whether reverse video (DECSCNM) is active.
+    fn is_reverse_video(&self) -> bool {
+        false
+    }
+
+    /// Query whether cursor is visible (DECTCEM).
+    fn is_cursor_visible(&self) -> bool {
+        true
+    }
+
     fn keyboard_unichar(&mut self, c: char, modifiers: Modifiers);
     fn keyboard_key(&mut self, key: TermKey, modifiers: Modifiers);
     fn keyboard_start_paste(&mut self);

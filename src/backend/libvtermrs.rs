@@ -790,6 +790,17 @@ impl VtBackend for LibvtermrsBackend {
         self.ctx().state.read().alt_screen
     }
 
+    fn is_app_cursor_keys(&self) -> bool {
+        unsafe { (*self.state).is_application_cursor_keys() }
+    }
+
+    fn is_app_keypad(&self) -> bool {
+        unsafe { (*self.state).is_application_keypad() }
+    }
+
+    // is_cursor_visible and is_reverse_video use defaults (true/false)
+    // because VTermState.mode is private in libvterm_rs crate
+
     fn get_title(&self) -> Option<String> {
         self.ctx().state.read().title.clone()
     }

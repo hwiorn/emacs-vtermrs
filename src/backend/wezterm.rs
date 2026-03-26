@@ -244,6 +244,9 @@ impl VtBackend for WeztermBackend {
     }
 
     fn process_input(&mut self, data: &[u8]) -> Result<()> {
+        // Collect events to send after the lock is released to avoid potential deadlocks.
+        let mut events_to_send: Vec<TermEvent> = Vec::new();
+
         {
             let mut terminal = self.terminal.write();
             terminal.advance_bytes(data);
@@ -256,6 +259,7 @@ impl VtBackend for WeztermBackend {
                 }
             }
 
+            // --- Scrollback ---
             let current_scrollback = terminal.screen().scrollback_rows();
             let visible_rows = terminal.get_size().rows;
             let actual_scrollback = current_scrollback.saturating_sub(visible_rows);
@@ -311,70 +315,57 @@ impl VtBackend for WeztermBackend {
                     });
                 }
 
-                if let Some(tx) = &self.event_tx {
-                    let _ = tx.send(TermEvent::ScrollbackPushBatch(lines_to_send));
-                }
+                events_to_send.push(TermEvent::ScrollbackPushBatch(lines_to_send));
                 self.prev_scrollback_len = actual_scrollback;
             }
-        }
 
-        // Detect alt-screen transitions (same pattern as ghostty backend)
-        let current_alt_screen = self.terminal.read().is_alt_screen_active();
-        if current_alt_screen != self.prev_alt_screen {
-            if let Some(ref tx) = self.event_tx {
-                let _ = tx.send(TermEvent::AltScreenChanged(current_alt_screen));
+            // --- Alt-screen transitions ---
+            let current_alt_screen = terminal.is_alt_screen_active();
+            if current_alt_screen != self.prev_alt_screen {
+                events_to_send.push(TermEvent::AltScreenChanged(current_alt_screen));
+                self.prev_alt_screen = current_alt_screen;
             }
-            self.prev_alt_screen = current_alt_screen;
-        }
 
-        // Detect cursor visibility, shape, and reverse video changes
-        {
-            let terminal = self.terminal.read();
-            let cursor = terminal.cursor_pos();
+            // --- Cursor visibility, shape, and reverse video ---
+            {
+                let cursor = terminal.cursor_pos();
 
-            // Cursor visibility (DECTCEM)
-            let cursor_visible = cursor.visibility == wezterm_surface::CursorVisibility::Visible;
-            if cursor_visible != self.prev_cursor_visible {
-                if let Some(ref tx) = self.event_tx {
-                    let _ = tx.send(TermEvent::CursorVisibilityChanged(cursor_visible));
+                // Cursor visibility (DECTCEM)
+                let cursor_visible =
+                    cursor.visibility == wezterm_surface::CursorVisibility::Visible;
+                if cursor_visible != self.prev_cursor_visible {
+                    events_to_send.push(TermEvent::CursorVisibilityChanged(cursor_visible));
+                    self.prev_cursor_visible = cursor_visible;
                 }
-                self.prev_cursor_visible = cursor_visible;
-            }
 
-            // Cursor shape (DECSCUSR)
-            let shape_val = match cursor.shape {
-                wezterm_surface::CursorShape::BlinkingUnderline
-                | wezterm_surface::CursorShape::SteadyUnderline => 2u8,
-                wezterm_surface::CursorShape::BlinkingBar
-                | wezterm_surface::CursorShape::SteadyBar => 3,
-                _ => 1, // Default, BlinkingBlock, SteadyBlock
-            };
-            if shape_val != self.prev_cursor_shape {
-                if let Some(ref tx) = self.event_tx {
+                // Cursor shape (DECSCUSR)
+                let shape_val = match cursor.shape {
+                    wezterm_surface::CursorShape::BlinkingUnderline
+                    | wezterm_surface::CursorShape::SteadyUnderline => 2u8,
+                    wezterm_surface::CursorShape::BlinkingBar
+                    | wezterm_surface::CursorShape::SteadyBar => 3,
+                    _ => 1, // Default, BlinkingBlock, SteadyBlock
+                };
+                if shape_val != self.prev_cursor_shape {
                     let shape = match shape_val {
                         1 => crate::osc_interceptor::CursorShape::Block,
                         2 => crate::osc_interceptor::CursorShape::Underline,
                         3 => crate::osc_interceptor::CursorShape::Bar,
                         _ => crate::osc_interceptor::CursorShape::Default,
                     };
-                    let _ = tx.send(TermEvent::CursorShapeChanged(shape));
+                    events_to_send.push(TermEvent::CursorShapeChanged(shape));
+                    self.prev_cursor_shape = shape_val;
                 }
-                self.prev_cursor_shape = shape_val;
+
+                // Reverse video (DECSCNM)
+                let reverse_video = terminal.get_reverse_video();
+                if reverse_video != self.prev_reverse_video {
+                    events_to_send.push(TermEvent::ReverseVideoChanged(reverse_video));
+                    self.prev_reverse_video = reverse_video;
+                }
             }
 
-            // Reverse video (DECSCNM)
-            let reverse_video = terminal.get_reverse_video();
-            if reverse_video != self.prev_reverse_video {
-                if let Some(ref tx) = self.event_tx {
-                    let _ = tx.send(TermEvent::ReverseVideoChanged(reverse_video));
-                }
-                self.prev_reverse_video = reverse_video;
-            }
-        }
-
-        // Compute incremental damage using wezterm's seqno tracking
-        {
-            let mut terminal = self.terminal.write();
+            // --- Incremental damage via seqno tracking ---
             let current_seqno = terminal.current_seqno();
             if current_seqno > self.last_render_seqno {
                 let screen = terminal.screen_mut();
@@ -400,7 +391,15 @@ impl VtBackend for WeztermBackend {
                     };
                 }
             }
+        } // write lock released here
+
+        // Send all collected events now that the lock is released.
+        if let Some(ref tx) = self.event_tx {
+            for event in events_to_send {
+                let _ = tx.send(event);
+            }
         }
+
         Ok(())
     }
 
@@ -493,6 +492,20 @@ impl VtBackend for WeztermBackend {
 
     fn is_alt_screen(&self) -> bool {
         self.terminal.read().is_alt_screen_active()
+    }
+
+    fn is_app_cursor_keys(&self) -> bool {
+        self.terminal.read().is_application_cursor_keys()
+    }
+
+    fn is_reverse_video(&self) -> bool {
+        self.terminal.read().get_reverse_video()
+    }
+
+    fn is_cursor_visible(&self) -> bool {
+        let terminal = self.terminal.read();
+        let cursor = terminal.cursor_pos();
+        cursor.visibility == wezterm_surface::CursorVisibility::Visible
     }
 
     fn keyboard_unichar(&mut self, c: char, modifiers: Modifiers) {

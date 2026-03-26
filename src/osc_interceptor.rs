@@ -639,6 +639,10 @@ pub struct OscInterceptor {
     /// Terminal cell height in pixels, used to calculate display_rows
     /// from image pixel height. Set from `frame-char-height` in Emacs.
     cell_height: u32,
+    /// Image protocols supported natively by the backend.
+    /// When a protocol is listed here, the interceptor passes through
+    /// the corresponding sequences instead of parsing them itself.
+    backend_protocols: crate::backend::graphics::GraphicsProtocols,
 }
 
 impl Default for OscInterceptor {
@@ -673,6 +677,7 @@ impl OscInterceptor {
             pending_responses: Vec::new(),
             supports_graphics: true,
             cell_height: 20, // default, updated from frame-char-height
+            backend_protocols: crate::backend::graphics::GraphicsProtocols::empty(),
         }
     }
 
@@ -684,6 +689,13 @@ impl OscInterceptor {
         if height > 0 {
             self.cell_height = height;
         }
+    }
+
+    pub fn set_backend_protocols(
+        &mut self,
+        protocols: crate::backend::graphics::GraphicsProtocols,
+    ) {
+        self.backend_protocols = protocols;
     }
 
     pub fn set_image_limits(&mut self, limits: ImageLimits) {
@@ -2082,6 +2094,12 @@ impl OscInterceptor {
         };
 
         if let Some(rest) = payload.strip_prefix("File=") {
+            if self
+                .backend_protocols
+                .contains(crate::backend::graphics::GraphicsProtocols::ITERM2)
+            {
+                return false; // pass through to backend
+            }
             return self.handle_iterm2_file(rest);
         }
 
@@ -2357,7 +2375,12 @@ impl OscInterceptor {
 
     fn handle_apc_complete(&mut self) {
         if self.apc_payload.starts_with(b"G") {
-            if !self.handle_kitty_graphics_apc() {
+            if self
+                .backend_protocols
+                .contains(crate::backend::graphics::GraphicsProtocols::KITTY)
+            {
+                self.pass_through_apc();
+            } else if !self.handle_kitty_graphics_apc() {
                 self.pass_through_apc();
             }
         } else {
@@ -2847,7 +2870,14 @@ impl OscInterceptor {
 
     fn handle_dcs_complete(&mut self) {
         if self.is_sixel_sequence() {
-            self.handle_sixel();
+            if self
+                .backend_protocols
+                .contains(crate::backend::graphics::GraphicsProtocols::SIXEL)
+            {
+                self.pass_through_dcs();
+            } else {
+                self.handle_sixel();
+            }
         } else {
             self.pass_through_dcs();
         }
@@ -5462,5 +5492,97 @@ mod tests {
         let input = b"hello\x1b[2 qworld";
         let output = interceptor.process(input);
         assert_eq!(output, b"helloworld");
+    }
+
+    // -------------------------------------------------------------------------
+    // Backend protocol pass-through tests
+    // -------------------------------------------------------------------------
+
+    /// Helper: wrap a payload in APC (ESC _ payload ESC \\)
+    fn make_apc(payload: &[u8]) -> Vec<u8> {
+        let mut v = vec![0x1B, b'_'];
+        v.extend_from_slice(payload);
+        v.extend_from_slice(&[0x1B, b'\\']);
+        v
+    }
+
+    /// Helper: wrap DCS sixel (ESC P 0;0;0q <data> ESC \\)
+    fn make_sixel_dcs(data: &[u8]) -> Vec<u8> {
+        // Minimal sixel: param bytes "0;0;0q" then data
+        let mut v = vec![0x1B, b'P', b'0', b';', b'0', b';', b'0', b'q'];
+        v.extend_from_slice(data);
+        v.extend_from_slice(&[0x1B, b'\\']);
+        v
+    }
+
+    #[test]
+    fn test_kitty_apc_intercepted_when_backend_protocols_empty() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        // backend_protocols defaults to empty — interceptor should parse the APC
+        // A minimal kitty delete-all command: _Ga=d; ESC \\
+        let input = make_apc(b"Ga=d;");
+        let output = interceptor.process(&input);
+        // The interceptor consumed it (no passthrough) and emitted an event or
+        // simply handled it internally — output should NOT contain the raw APC.
+        let raw_apc_marker: &[u8] = &[0x1B, b'_'];
+        assert!(
+            !output.windows(2).any(|w| w == raw_apc_marker),
+            "APC should be intercepted (not passed through) when backend_protocols is empty"
+        );
+        drop(rx);
+    }
+
+    #[test]
+    fn test_kitty_apc_passes_through_when_kitty_protocol_set() {
+        let (mut interceptor, _rx) = make_interceptor_with_sender();
+        interceptor.set_backend_protocols(
+            crate::backend::graphics::GraphicsProtocols::KITTY,
+        );
+        let input = make_apc(b"Ga=d;");
+        let output = interceptor.process(&input);
+        // The interceptor should pass the APC straight through unchanged.
+        assert_eq!(
+            output, input,
+            "APC should pass through unchanged when KITTY protocol is set"
+        );
+    }
+
+    #[test]
+    fn test_sixel_dcs_intercepted_when_backend_protocols_empty() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        // Minimal parseable sixel: raster attrs set a 1x1 image, color 0 defined
+        // as red, then one sixel band row.  The `"` introducer with params sets
+        // width=1, height=1 so the pixel buffer is allocated.
+        // ESC P 0;0;0q "1;1;1;1 #0;2;100;0;0 #0!1~ ESC \\
+        let input = make_sixel_dcs(b"\"1;1;1;1#0;2;100;0;0#0!1~");
+        let output = interceptor.process(&input);
+        // The interceptor consumed the DCS and emitted a SixelImage event.
+        let event = rx.try_recv();
+        assert!(
+            matches!(event, Ok(TermEvent::SixelImage(_))),
+            "Sixel DCS should be intercepted and emit SixelImage event when backend_protocols is empty; got output len={}, event={:?}",
+            output.len(),
+            event
+        );
+        // Raw DCS should NOT appear in output (was consumed).
+        let dcs_marker: &[u8] = &[0x1B, b'P'];
+        assert!(
+            !output.windows(2).any(|w| w == dcs_marker),
+            "Intercepted sixel should not appear as raw DCS in output"
+        );
+    }
+
+    #[test]
+    fn test_sixel_dcs_passes_through_when_sixel_protocol_set() {
+        let (mut interceptor, _rx) = make_interceptor_with_sender();
+        interceptor.set_backend_protocols(
+            crate::backend::graphics::GraphicsProtocols::SIXEL,
+        );
+        let input = make_sixel_dcs(b"#0;2;100;0;0!1~-");
+        let output = interceptor.process(&input);
+        assert_eq!(
+            output, input,
+            "Sixel DCS should pass through unchanged when SIXEL protocol is set"
+        );
     }
 }

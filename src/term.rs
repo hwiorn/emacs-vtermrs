@@ -51,6 +51,7 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
 
         let mut interceptor = OscInterceptor::new();
         interceptor.set_event_sender(event_channel.sender());
+        interceptor.set_backend_protocols(backend.graphics_protocols());
 
         let backend = Arc::new(RwLock::new(backend));
         let capacity = max_scrollback.max(100); // minimum 100 lines

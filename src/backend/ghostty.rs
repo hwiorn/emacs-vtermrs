@@ -686,6 +686,18 @@ impl VtBackend for GhosttyBackend {
         self.terminal.is_alt_screen()
     }
 
+    fn is_app_cursor_keys(&self) -> bool {
+        self.terminal.is_app_cursor_keys()
+    }
+
+    fn is_reverse_video(&self) -> bool {
+        self.terminal.is_reverse_video()
+    }
+
+    fn is_cursor_visible(&self) -> bool {
+        self.terminal.is_cursor_visible()
+    }
+
     fn get_screen_rows_batch(&self, start_row: u16, end_row: u16) -> Vec<Vec<Cell>> {
         let cols = self.cols;
 
