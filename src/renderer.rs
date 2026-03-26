@@ -485,49 +485,42 @@ impl BatchRenderer {
         self.kitty_placements.clear();
     }
 
-    /// Check if a row of cells is blank (all cells empty or whitespace).
-    fn is_row_blank(cells: &[Cell]) -> bool {
-        cells
-            .iter()
-            .all(|c| c.char_count == 0 || (c.char_count == 1 && c.chars[0] == ' '))
-    }
-
     /// Place kitty image overlays at correct buffer positions.
-    /// Scans the backend screen for blank blocks and matches placements to them.
-    /// Called at the end of each render pass so positions are always current.
-    fn place_kitty_overlays(&mut self, env: &Env, backend: &dyn VtBackend) -> Result<()> {
+    /// Scans the BUFFER (scrollback + screen) for blank blocks via Elisp,
+    /// then matches placements to blocks. This sees both scrollback and screen.
+    fn place_kitty_overlays(&mut self, env: &Env, _backend: &dyn VtBackend) -> Result<()> {
         if self.kitty_placements.is_empty() {
             return Ok(());
         }
 
-        // Scan backend screen for blank blocks (>= 2 consecutive blank rows)
-        let rows = backend.get_rows() as i32;
-        let all_rows = backend.get_screen_rows_batch(0, rows as u16);
-        let mut blocks: Vec<(i32, i32)> = Vec::new();
-        let mut r = 0i32;
-        while r < rows {
-            if Self::is_row_blank(&all_rows[r as usize]) {
-                let start = r;
-                while r < rows && Self::is_row_blank(&all_rows[r as usize]) {
-                    r += 1;
+        // Scan entire buffer for blank blocks via Elisp (sees scrollback + screen)
+        let blocks_val = env.call("vtermrs--scan-blank-blocks", [])?;
+        let mut blocks: Vec<(i64, i64)> = Vec::new(); // (start_line, height) — 1-indexed
+        {
+            let mut cur = blocks_val;
+            while cur.is_not_nil() {
+                let block = env.call("car", [cur])?;
+                if let (Ok(start), Ok(height)) = (
+                    env.call("car", [block])?.into_rust::<i64>(),
+                    env.call("cadr", [block])?.into_rust::<i64>(),
+                ) {
+                    blocks.push((start, height));
                 }
-                if r - start >= 2 {
-                    blocks.push((start, r - start));
-                }
-            } else {
-                r += 1;
+                cur = env.call("cdr", [cur])?;
             }
         }
 
-        // Match placed images to nearest blank block (may have shifted after resize)
+        // Match placed images to nearest blank block (using buffer line, 1-indexed)
         let mut used = vec![false; blocks.len()];
         for placement in &mut self.kitty_placements {
             if placement.screen_row >= 0 {
+                // screen_row is now used as last-known buffer line (1-indexed)
+                let last_line = placement.screen_row as i64;
                 let mut best_idx = None;
-                let mut best_dist = i32::MAX;
+                let mut best_dist = i64::MAX;
                 for (idx, (bstart, _)) in blocks.iter().enumerate() {
                     if !used[idx] {
-                        let dist = (placement.screen_row - bstart).abs();
+                        let dist = (last_line - bstart).abs();
                         if dist < best_dist {
                             best_dist = dist;
                             best_idx = Some(idx);
@@ -535,7 +528,7 @@ impl BatchRenderer {
                     }
                 }
                 if let Some(idx) = best_idx {
-                    placement.screen_row = blocks[idx].0;
+                    placement.screen_row = blocks[idx].0 as i32;
                     used[idx] = true;
                 }
             }
@@ -555,17 +548,17 @@ impl BatchRenderer {
         pending.reverse();
         for pi in pending {
             if let Some(bi) = block_iter.next() {
-                self.kitty_placements[pi].screen_row = blocks[bi].0;
+                self.kitty_placements[pi].screen_row = blocks[bi].0 as i32;
             }
         }
 
         // Remove all existing kitty overlays
         env.call("vtermrs--remove-all-kitty-overlays", [])?;
 
-        // Create overlays at matched positions
+        // Create overlays at matched buffer lines (1-indexed, used directly)
         for placement in &self.kitty_placements {
             if placement.screen_row >= 0 {
-                let buffer_line = self.sb_current + 1 + placement.screen_row as i64;
+                let buffer_line = placement.screen_row as i64;
                 env.call(
                     "vtermrs--create-kitty-overlay",
                     [

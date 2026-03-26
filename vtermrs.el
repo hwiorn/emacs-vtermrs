@@ -836,6 +836,24 @@ SCREEN-START-LINE is the buffer line number where the screen area starts."
               (setq r (1+ r)))))))
     rows))
 
+(defun vtermrs--scan-blank-blocks ()
+  "Scan buffer for blank blocks (>= 2 consecutive blank lines).
+Returns list of (start-line height) for use by Rust renderer."
+  (let ((blocks nil))
+    (save-excursion
+      (goto-char (point-min))
+      (while (< (point) (point-max))
+        (if (looking-at-p "^[[:space:]]*$")
+            (let ((s (line-number-at-pos)) (n 0))
+              (while (and (< (point) (point-max))
+                          (looking-at-p "^[[:space:]]*$"))
+                (setq n (1+ n))
+                (forward-line 1))
+              (when (>= n 2)
+                (push (list s n) blocks)))
+          (forward-line 1))))
+    (nreverse blocks)))
+
 (defun vtermrs--remove-all-kitty-overlays ()
   "Remove all kitty image overlays from the buffer.
 Called from Rust renderer before recreating placements at updated positions."
