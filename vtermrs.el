@@ -875,10 +875,11 @@ Called from Rust renderer after each render pass."
         (forward-line (1- buffer-line))
         (let* ((ov-start (point))
                (available-lines 0))
-          ;; Count available lines starting from ov-start
+          ;; Count consecutive BLANK lines starting from ov-start
           (save-excursion
             (while (and (< (point) (point-max))
-                        (< available-lines height))
+                        (< available-lines height)
+                        (looking-at-p "^[[:space:]]*$"))
               (setq available-lines (1+ available-lines))
               (forward-line 1)))
           (when (>= available-lines 2)
