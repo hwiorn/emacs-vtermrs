@@ -168,6 +168,11 @@ pub struct EventSender {
     channel_fd: *const AtomicI32,
 }
 
+// SAFETY: Raw pointers `signal_pending` and `channel_fd` point into the
+// `EventChannel` held behind an `Arc`. `EventChannel` outlives all
+// `EventSender` clones because senders are only created via
+// `EventChannel::sender()`, which borrows the `Arc`. `AtomicBool` and
+// `AtomicI32` are inherently thread-safe; no aliased mutable access occurs.
 unsafe impl Send for EventSender {}
 unsafe impl Sync for EventSender {}
 

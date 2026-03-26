@@ -716,6 +716,129 @@ mod protocol_cross_backend_tests {
                 }
 
                 // ============================================================
+                // DECCKM (GAP-5): Application cursor keys mode
+                // ============================================================
+
+                #[test]
+                fn test_decckm_app_cursor_keys() {
+                    if should_skip("test_decckm_app_cursor_keys") {
+                        return;
+                    }
+                    let mut backend = make_backend();
+                    // Enable application cursor keys mode
+                    backend.process_input(b"\x1b[?1h").unwrap();
+                    backend.keyboard_key(crate::backend::TermKey::Up, crate::backend::Modifiers::empty());
+                    let mut buf = [0u8; 64];
+                    let n = backend.output_read(&mut buf);
+                    let output = &buf[..n];
+                    assert_eq!(
+                        output, b"\x1bOA",
+                        "{}: App cursor Up should produce ESC O A, got {:?}",
+                        stringify!($backend_name),
+                        output
+                    );
+                }
+
+                #[test]
+                fn test_decckm_normal_cursor_keys() {
+                    if should_skip("test_decckm_normal_cursor_keys") {
+                        return;
+                    }
+                    let mut backend = make_backend();
+                    // Disable application cursor keys mode (default/normal)
+                    backend.process_input(b"\x1b[?1l").unwrap();
+                    backend.keyboard_key(crate::backend::TermKey::Up, crate::backend::Modifiers::empty());
+                    let mut buf = [0u8; 64];
+                    let n = backend.output_read(&mut buf);
+                    let output = &buf[..n];
+                    assert_eq!(
+                        output, b"\x1b[A",
+                        "{}: Normal cursor Up should produce ESC [ A, got {:?}",
+                        stringify!($backend_name),
+                        output
+                    );
+                }
+
+                #[test]
+                fn test_decckm_toggle() {
+                    if should_skip("test_decckm_toggle") {
+                        return;
+                    }
+                    let mut backend = make_backend();
+                    // Enable app cursor, verify ESC O A
+                    backend.process_input(b"\x1b[?1h").unwrap();
+                    backend.keyboard_key(crate::backend::TermKey::Up, crate::backend::Modifiers::empty());
+                    let mut buf = [0u8; 64];
+                    let n = backend.output_read(&mut buf);
+                    assert_eq!(
+                        &buf[..n], b"\x1bOA",
+                        "{}: After ?1h, Up should be ESC O A",
+                        stringify!($backend_name)
+                    );
+                    // Disable app cursor, verify ESC [ A
+                    backend.process_input(b"\x1b[?1l").unwrap();
+                    backend.keyboard_key(crate::backend::TermKey::Up, crate::backend::Modifiers::empty());
+                    let n = backend.output_read(&mut buf);
+                    assert_eq!(
+                        &buf[..n], b"\x1b[A",
+                        "{}: After ?1l, Up should be ESC [ A",
+                        stringify!($backend_name)
+                    );
+                }
+
+                // ============================================================
+                // GAP-12: Conceal attribute
+                // ============================================================
+
+                #[test]
+                fn test_sgr_conceal() {
+                    if should_skip("test_sgr_conceal") {
+                        return;
+                    }
+                    let mut backend = make_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    backend.process_input(b"\x1b[8mHidden\x1b[m").unwrap();
+                    let cells = backend.get_screen_line(0);
+                    let first = cells.iter().find(|c| c.char_count > 0).unwrap();
+                    assert!(
+                        first.attrs.contains(crate::backend::CellAttrs::CONCEAL),
+                        "{}: CSI 8m should set conceal",
+                        stringify!($backend_name)
+                    );
+                }
+
+                // ============================================================
+                // GAP-1/2: Linefeed mode — LF moves row only, column unchanged
+                // ============================================================
+
+                #[test]
+                fn test_lf_moves_row_not_col() {
+                    if should_skip("test_lf_moves_row_not_col") {
+                        return;
+                    }
+                    let mut backend = make_backend();
+                    backend.process_input(b"\x1b[2J\x1b[H").unwrap();
+                    // Move to row 0, col 5 via CUF
+                    backend.process_input(b"\x1b[5C").unwrap();
+                    let cursor_before = backend.get_cursor();
+                    assert_eq!(cursor_before.col, 5, "{}: Cursor should be at col 5 before LF", stringify!($backend_name));
+                    // Send LF only (no CR)
+                    backend.process_input(b"\n").unwrap();
+                    let cursor_after = backend.get_cursor();
+                    assert_eq!(
+                        cursor_after.row, cursor_before.row + 1,
+                        "{}: LF should move cursor down one row",
+                        stringify!($backend_name)
+                    );
+                    assert_eq!(
+                        cursor_after.col, cursor_before.col,
+                        "{}: LF should not change column (got col {})",
+                        stringify!($backend_name),
+                        cursor_after.col
+                    );
+                }
+
+                // ============================================================
                 // Mixed: Kitty keyboard + text + mouse mode
                 // ============================================================
 

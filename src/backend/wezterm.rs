@@ -834,6 +834,10 @@ impl VtBackend for WeztermBackend {
     }
 }
 
+// SAFETY: All shared state uses `Arc<RwLock<..>>` or `Arc<Mutex<..>>` for
+// interior mutability, making every field `Send + Sync`. The `terminal` field
+// is `Arc<RwLock<wezterm_term::Terminal>>`. Access is additionally serialized
+// by the `Arc<RwLock<B>>` wrapper in `Term<B>`.
 #[cfg(feature = "backend-wezterm")]
 unsafe impl Send for WeztermBackend {}
 #[cfg(feature = "backend-wezterm")]

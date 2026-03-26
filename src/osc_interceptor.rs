@@ -710,6 +710,16 @@ impl OscInterceptor {
         &self.kitty_keyboard_flags
     }
 
+    /// Process a chunk of raw PTY output and return the bytes that should be
+    /// forwarded to the terminal backend.
+    ///
+    /// Data flow (by design, for Emacs integration):
+    ///   PTY output → `OscInterceptor::process()` → filtered bytes → `Backend::process_input()`
+    ///
+    /// Sequences handled here (OSC 52, OSC 7, OSC 8, OSC 1337, OSC 9, Kitty
+    /// Graphics, Kitty Keyboard, custom Audio) are consumed and turned into
+    /// `TermEvent`s delivered to Emacs via the event channel. All other bytes
+    /// pass through unchanged to the backend.
     pub fn process(&mut self, input: &[u8]) -> Vec<u8> {
         self.passthrough.clear();
 

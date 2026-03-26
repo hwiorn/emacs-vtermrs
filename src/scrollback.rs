@@ -314,6 +314,25 @@ impl RingScrollback {
     pub fn capacity(&self) -> usize {
         self.capacity
     }
+
+    /// Truncate or pad all existing scrollback lines to `new_cols` columns.
+    ///
+    /// This is not full reflow, but it prevents rendering artifacts after a
+    /// terminal resize by ensuring every line has exactly `new_cols` cells.
+    pub fn resize_columns(&mut self, new_cols: u16) {
+        let new_cols = new_cols as usize;
+        for slot in &mut self.buffer {
+            if let Some(line) = slot.as_mut() {
+                let current = line.cells.len();
+                if current > new_cols {
+                    line.cells.truncate(new_cols);
+                } else if current < new_cols {
+                    line.cells
+                        .resize_with(new_cols, || Cell::new(' '));
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -365,6 +384,33 @@ mod tests {
         assert_eq!(rb.get(0).unwrap().cells[0].chars[0], '4');
         assert_eq!(rb.get(1).unwrap().cells[0].chars[0], '3');
         assert_eq!(rb.get(4).unwrap().cells[0].chars[0], '0');
+    }
+
+    #[test]
+    fn test_resize_columns_truncate() {
+        let mut rb = RingScrollback::new(5);
+        rb.push(ScrollbackLine::new(10));
+        rb.push(ScrollbackLine::new(10));
+        rb.resize_columns(6);
+        assert_eq!(rb.get(0).unwrap().cells.len(), 6);
+        assert_eq!(rb.get(1).unwrap().cells.len(), 6);
+    }
+
+    #[test]
+    fn test_resize_columns_pad() {
+        let mut rb = RingScrollback::new(5);
+        rb.push(ScrollbackLine::new(4));
+        rb.resize_columns(8);
+        assert_eq!(rb.get(0).unwrap().cells.len(), 8);
+        assert_eq!(rb.get(0).unwrap().cells[7].chars[0], ' ');
+    }
+
+    #[test]
+    fn test_resize_columns_noop_same_width() {
+        let mut rb = RingScrollback::new(5);
+        rb.push(ScrollbackLine::new(10));
+        rb.resize_columns(10);
+        assert_eq!(rb.get(0).unwrap().cells.len(), 10);
     }
 
     #[test]

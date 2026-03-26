@@ -165,6 +165,10 @@ impl GhosttyBackend {
             if s.flags & 0x20 != 0 {
                 attrs |= CellAttrs::CONCEAL;
             }
+            // GAP-13/14: blink is not encoded in the Zig flags byte.
+            // The Zig `resolveStyle` only packs: inverse(0x01), bold(0x02),
+            // italic(0x04), underline(0x08), faint(0x10), invisible(0x20),
+            // strikethrough(0x40). No blink bit is available via this API.
 
             (fg, bg, attrs, Self::underline_from_flags(s.color_flags))
         } else {
@@ -184,6 +188,11 @@ impl GhosttyBackend {
             bg,
             attrs,
             underline_style: ul_style,
+            // GAP-46/47: underline color is not available for scrollback rows.
+            // The `get_cell_underline_color` FFI call uses viewport coordinates
+            // only; CellStyle (from dump_scrollback_row_cell_styles) does not
+            // carry underline color. A new Zig API for scrollback underline
+            // color would be required to fix this gap.
             underline_color: None,
         }
     }
@@ -348,9 +357,11 @@ impl VtBackend for GhosttyBackend {
                     cells.push(Cell::new(' '));
                 }
 
-                // Row 0 in viewport is the line about to scroll off.
-                // If it was wrapped, the scrollback line is a continuation.
-                let wrapped = self.terminal.row_is_wrapped(0);
+                // Fix GAP-18: use `i` instead of hardcoded 0 so that when
+                // multiple rows scroll at once each row gets its own wrap flag.
+                // row_is_wrapped uses viewport coordinates; row `i` in the
+                // loop corresponds to the i-th scrolled viewport row.
+                let wrapped = self.terminal.row_is_wrapped(i as u16);
                 let line = ScrollbackLine {
                     cells,
                     wrapped,
@@ -437,6 +448,10 @@ impl VtBackend for GhosttyBackend {
     }
 
     fn get_cursor(&self) -> CursorPos {
+        // Ghostty reports cursor coordinates as 1-based (row 1, col 1 = top-left).
+        // vtermrs uses 0-based coordinates throughout, so subtract 1 from each.
+        // `saturating_sub(1)` guards against an unexpected zero value from the
+        // FFI layer without panicking.
         let pos = self
             .terminal
             .cursor_position()
@@ -818,6 +833,10 @@ impl VtBackend for GhosttyBackend {
     }
 }
 
+// SAFETY: The terminal handle is an FFI-opaque pointer to a Zig-allocated
+// terminal object. All access is serialized by the `Arc<RwLock<B>>` wrapper
+// in `Term<B>`. All other fields (`output_buffer`, state flags, etc.) are
+// plain Rust types with no shared mutable state.
 #[cfg(feature = "backend-ghostty")]
 unsafe impl Send for GhosttyBackend {}
 #[cfg(feature = "backend-ghostty")]

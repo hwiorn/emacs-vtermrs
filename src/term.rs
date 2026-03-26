@@ -72,6 +72,7 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
         self.width = cols;
         self.height = rows;
         self.backend.write().resize(rows, cols)?;
+        self.scrollback.write().resize_columns(cols);
         Ok(())
     }
 

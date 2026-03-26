@@ -50,6 +50,10 @@ pub struct LibvtermBackend {
     cols: u16,
 }
 
+// SAFETY: Raw pointers (`vt`, `screen`, `vterm_state`, `ctx`) point to the
+// C libvterm instance and its associated callback context, allocated in
+// `new()` and freed in `Drop`. All access is serialized by the
+// `Arc<RwLock<B>>` wrapper in `Term<B>`, preventing concurrent mutation.
 unsafe impl Send for LibvtermBackend {}
 unsafe impl Sync for LibvtermBackend {}
 
@@ -825,6 +829,10 @@ fn termkey_to_vterm(key: TermKey) -> std::os::raw::c_int {
 
 impl Drop for LibvtermBackend {
     fn drop(&mut self) {
+        // Double-free cannot occur: Rust's ownership model guarantees `drop`
+        // runs exactly once per value. The raw pointers are set once in `new()`
+        // and never reassigned or nulled, so `vterm_free` and `Box::from_raw`
+        // each run exactly once on the original allocations.
         #[cfg(feature = "backend-libvterm")]
         unsafe {
             vterm::vterm_free(self.vt);

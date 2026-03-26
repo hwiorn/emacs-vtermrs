@@ -62,6 +62,11 @@ pub struct LibvtermrsBackend {
     cols: u16,
 }
 
+// SAFETY: Raw pointers (`vt`, `screen`, `state`, `ctx`) point to
+// heap-allocated C-compatible structs created in `new()` and freed in `Drop`.
+// All access goes through `&self` or `&mut self`, which is enforced by the
+// `Arc<RwLock<B>>` wrapper in `Term<B>`. `CallbackContext` uses interior
+// mutability via `RwLock` and `AtomicU32`, both of which are `Sync`.
 unsafe impl Send for LibvtermrsBackend {}
 unsafe impl Sync for LibvtermrsBackend {}
 

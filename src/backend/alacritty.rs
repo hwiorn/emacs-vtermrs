@@ -747,6 +747,10 @@ impl VtBackend for AlacrittyBackend {
     }
 }
 
+// SAFETY: All shared state (`term`, `listener`, `parser`) uses
+// `Arc<RwLock<..>>` or `Arc<AtomicBool>`, making every field `Send + Sync`.
+// Access is additionally serialized by the `Arc<RwLock<B>>` wrapper in
+// `Term<B>`.
 #[cfg(feature = "backend-alacritty")]
 unsafe impl Send for AlacrittyBackend {}
 #[cfg(feature = "backend-alacritty")]
