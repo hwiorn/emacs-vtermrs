@@ -3488,17 +3488,23 @@ overlays at stored positions.  Like Kitty terminal, images persist at
 their original positions regardless of underlying text changes."
   (when vtermrs--kitty-image-placements
     (let ((inhibit-read-only t)
-          (total-lines (count-lines (point-min) (point-max))))
-      ;; Step 1: Delete all existing kitty overlays (will be recreated below)
+          (total-lines (count-lines (point-min) (point-max)))
+          (existing-ids nil))
+      ;; Step 1: Keep valid overlays (>= 2 lines), remove narrowed/stale ones
       (dolist (ov (overlays-in (point-min) (point-max)))
         (when (overlay-get ov 'vtermrs-kitty-image)
-          (delete-overlay ov)))
-      ;; Step 2: Recreate overlays at stored line positions
+          (if (< (count-lines (overlay-start ov)
+                              (max (overlay-start ov) (overlay-end ov)))
+                 2)
+              (delete-overlay ov)
+            (push (overlay-get ov 'vtermrs-kitty-image) existing-ids))))
+      ;; Step 2: Recreate only missing/narrowed overlays at stored positions
       (dolist (placement vtermrs--kitty-image-placements)
         (let* ((image (nth 0 placement))
                (id (nth 1 placement))
                (stored-line (nth 2 placement))
                (img-height (or (nth 3 placement) 3)))
+          (unless (member id existing-ids)
           (when (and stored-line (> stored-line 0) (<= stored-line total-lines))
             (save-excursion
               (goto-char (point-min))
@@ -3507,12 +3513,22 @@ their original positions regardless of underlying text changes."
               ;; After resize, shell may have overwritten the blank area with prompts.
               ;; Placing on non-blank lines would hide actual content.
               (when (looking-at-p "^[[:space:]]*$")
+                ;; Scan consecutive blank lines for proper multi-line overlay
                 (let* ((ov-start (point))
-                       (ov-end (min (1+ ov-start) (point-max)))
-                       (ov (make-overlay ov-start ov-end nil nil nil)))
-                  (overlay-put ov 'display image)
-                  (overlay-put ov 'vtermrs-kitty-image id)
-                  (overlay-put ov 'priority 200))))))))))
+                       (blank-lines 0))
+                  (while (and (< (point) (point-max))
+                              (looking-at-p "^[[:space:]]*$"))
+                    (setq blank-lines (1+ blank-lines))
+                    (forward-line 1))
+                  (let* ((ov-lines (min blank-lines (max img-height 1)))
+                         (ov-end (save-excursion
+                                   (goto-char ov-start)
+                                   (forward-line ov-lines)
+                                   (max ov-start (1- (point)))))
+                         (ov (make-overlay ov-start ov-end nil t nil)))
+                    (overlay-put ov 'display image)
+                    (overlay-put ov 'vtermrs-kitty-image id)
+                    (overlay-put ov 'priority 200))))))))))))
 
 (defvar-local vtermrs--kitty-images (make-hash-table :test 'equal)
   "Hash table of Kitty images by ID.")
