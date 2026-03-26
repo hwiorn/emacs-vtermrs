@@ -62,6 +62,7 @@ struct SharedListener {
     title: Arc<RwLock<Option<String>>>,
     bell_pending: Arc<std::sync::atomic::AtomicBool>,
     cursor_blinking_changed: Arc<std::sync::atomic::AtomicBool>,
+    output_pending: Arc<RwLock<Vec<u8>>>,
 }
 
 #[cfg(feature = "backend-alacritty")]
@@ -79,6 +80,9 @@ impl alacritty_terminal::event::EventListener for SharedListener {
             }
             alacritty_terminal::event::Event::CursorBlinkingChange => {
                 self.cursor_blinking_changed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            alacritty_terminal::event::Event::PtyWrite(data) => {
+                self.output_pending.write().extend_from_slice(data.as_bytes());
             }
             _ => {}
         }
@@ -274,6 +278,7 @@ impl VtBackend for AlacrittyBackend {
             title: Arc::new(RwLock::new(None)),
             bell_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cursor_blinking_changed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            output_pending: Arc::new(RwLock::new(Vec::new())),
         };
         let term = Term::new(config, &size, listener.clone());
 
@@ -720,6 +725,13 @@ impl VtBackend for AlacrittyBackend {
     }
 
     fn output_read(&mut self, buf: &mut [u8]) -> usize {
+        // Drain any PtyWrite responses buffered by the event listener
+        {
+            let mut pending = self.listener.output_pending.write();
+            if !pending.is_empty() {
+                self.output_buffer.append(&mut *pending);
+            }
+        }
         let len = self.output_buffer.len().min(buf.len());
         buf[..len].copy_from_slice(&self.output_buffer[..len]);
         self.output_buffer.drain(..len);
@@ -815,5 +827,26 @@ impl VtBackend for AlacrittyBackend {
 
     fn get_cols(&self) -> u16 {
         self.cols
+    }
+}
+
+#[cfg(all(test, feature = "backend-alacritty"))]
+mod tests {
+    use super::*;
+    use crate::backend::VtBackend;
+
+    /// Sending DA1 (`\x1b[c`) must produce a non-empty response via output_read.
+    #[test]
+    fn pty_write_da1_response() {
+        let mut backend = AlacrittyBackend::new(24, 80).expect("create backend");
+        // Send Primary Device Attributes query
+        backend.process_input(b"\x1b[c").expect("process input");
+        let mut buf = [0u8; 256];
+        let n = backend.output_read(&mut buf);
+        assert!(n > 0, "expected DA1 response from backend, got 0 bytes");
+        // Response must start with ESC [ ? (CSI ?)
+        assert_eq!(buf[0], 0x1b, "expected ESC start");
+        assert_eq!(buf[1], b'[', "expected [");
+        assert_eq!(buf[2], b'?', "expected ?");
     }
 }

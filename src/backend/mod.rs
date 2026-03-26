@@ -2,6 +2,7 @@
 
 pub mod alacritty;
 pub mod ghostty;
+pub mod graphics;
 pub mod libvterm;
 pub mod libvtermrs;
 #[cfg(feature = "backend-libvterm")]

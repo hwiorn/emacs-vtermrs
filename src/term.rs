@@ -15,6 +15,13 @@ pub trait BackendExt: VtBackend {
     fn set_event_sender(&mut self, tx: crate::event::EventSender);
     fn is_invalidated(&self) -> bool;
     fn clear_invalidated(&mut self);
+
+    fn graphics_protocols(&self) -> crate::backend::graphics::GraphicsProtocols {
+        crate::backend::graphics::GraphicsProtocols::empty()
+    }
+    fn drain_images(&mut self) -> Vec<crate::backend::graphics::DecodedImage> {
+        Vec::new()
+    }
 }
 
 pub struct Term<B: BackendExt + Send + Sync + 'static> {

@@ -8,9 +8,24 @@ use crate::event::{EventSender, TermEvent};
 #[cfg(feature = "backend-wezterm")]
 use crate::scrollback::ScrollbackLine;
 #[cfg(feature = "backend-wezterm")]
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 #[cfg(feature = "backend-wezterm")]
 use std::sync::Arc;
+
+#[cfg(feature = "backend-wezterm")]
+struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+
+#[cfg(feature = "backend-wezterm")]
+impl std::io::Write for SharedWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 #[cfg(feature = "backend-wezterm")]
 #[derive(Debug)]
@@ -68,6 +83,8 @@ pub struct WeztermBackend {
     cols: u16,
     #[cfg(feature = "backend-wezterm")]
     output_buffer: Vec<u8>,
+    #[cfg(feature = "backend-wezterm")]
+    writer_buf: Arc<Mutex<Vec<u8>>>,
     #[cfg(feature = "backend-wezterm")]
     is_invalidated: bool,
     #[cfg(feature = "backend-wezterm")]
@@ -194,12 +211,13 @@ impl VtBackend for WeztermBackend {
             custom_bg: None,
         })));
 
+        let writer_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
         let terminal = wezterm_term::Terminal::new(
             size,
             config.clone(),
             "vtermrs",
             "1.0",
-            Box::<Vec<u8>>::default(),
+            Box::new(SharedWriter(writer_buf.clone())),
         );
 
         Ok(Self {
@@ -208,6 +226,7 @@ impl VtBackend for WeztermBackend {
             rows,
             cols,
             output_buffer: Vec::with_capacity(256),
+            writer_buf,
             is_invalidated: true,
             event_tx: None,
             prev_scrollback_len: 0,
@@ -228,6 +247,14 @@ impl VtBackend for WeztermBackend {
         {
             let mut terminal = self.terminal.write();
             terminal.advance_bytes(data);
+
+            // Drain any terminal responses (DA1, DSR, etc.) written to the shared writer
+            {
+                let mut wbuf = self.writer_buf.lock();
+                if !wbuf.is_empty() {
+                    self.output_buffer.append(&mut *wbuf);
+                }
+            }
 
             let current_scrollback = terminal.screen().scrollback_rows();
             let visible_rows = terminal.get_size().rows;
@@ -345,7 +372,35 @@ impl VtBackend for WeztermBackend {
             }
         }
 
-        self.is_invalidated = true;
+        // Compute incremental damage using wezterm's seqno tracking
+        {
+            let mut terminal = self.terminal.write();
+            let current_seqno = terminal.current_seqno();
+            if current_seqno > self.last_render_seqno {
+                let screen = terminal.screen_mut();
+                let mut min_row: Option<u16> = None;
+                let mut max_row: u16 = 0;
+                for row_idx in 0..self.rows {
+                    let phys_row = screen.scrollback_or_visible_row(row_idx as i32);
+                    let line = screen.line_mut(phys_row);
+                    let line_ref: &wezterm_term::Line = &*line;
+                    if line_ref.current_seqno() > self.last_render_seqno {
+                        if min_row.is_none() {
+                            min_row = Some(row_idx);
+                        }
+                        max_row = row_idx + 1;
+                    }
+                }
+                if let Some(start) = min_row {
+                    self.is_invalidated = true;
+                    self.damage = DamageRegion {
+                        start_row: start,
+                        end_row: max_row,
+                        is_full_redraw: false,
+                    };
+                }
+            }
+        }
         Ok(())
     }
 
@@ -386,6 +441,11 @@ impl VtBackend for WeztermBackend {
         self.rows = rows;
         self.cols = cols;
         self.is_invalidated = true;
+        self.damage = DamageRegion {
+            start_row: 0,
+            end_row: rows,
+            is_full_redraw: true,
+        };
         Ok(())
     }
 
@@ -417,12 +477,8 @@ impl VtBackend for WeztermBackend {
     }
 
     fn get_damage(&self) -> DamageRegion {
-        if self.is_invalidated {
-            DamageRegion {
-                start_row: 0,
-                end_row: self.rows,
-                is_full_redraw: true,
-            }
+        if self.damage.is_full_redraw || self.damage.end_row > self.damage.start_row {
+            self.damage.clone()
         } else {
             DamageRegion::default()
         }
@@ -430,6 +486,9 @@ impl VtBackend for WeztermBackend {
 
     fn clear_damage(&mut self) {
         self.is_invalidated = false;
+        let current_seqno = self.terminal.read().current_seqno();
+        self.last_render_seqno = current_seqno;
+        self.damage = DamageRegion::default();
     }
 
     fn is_alt_screen(&self) -> bool {
@@ -621,6 +680,13 @@ impl VtBackend for WeztermBackend {
     }
 
     fn output_read(&mut self, buf: &mut [u8]) -> usize {
+        // Drain any pending writer bytes first
+        {
+            let mut wbuf = self.writer_buf.lock();
+            if !wbuf.is_empty() {
+                self.output_buffer.append(&mut *wbuf);
+            }
+        }
         let len = self.output_buffer.len().min(buf.len());
         buf[..len].copy_from_slice(&self.output_buffer[..len]);
         self.output_buffer.drain(..len);
@@ -772,3 +838,101 @@ impl VtBackend for WeztermBackend {
 unsafe impl Send for WeztermBackend {}
 #[cfg(feature = "backend-wezterm")]
 unsafe impl Sync for WeztermBackend {}
+
+#[cfg(all(test, feature = "backend-wezterm"))]
+mod tests {
+    use super::*;
+
+    fn make_backend(rows: u16, cols: u16) -> WeztermBackend {
+        WeztermBackend::new(rows, cols).expect("failed to create WeztermBackend")
+    }
+
+    /// Initial get_damage should be full_redraw covering all rows.
+    #[test]
+    fn test_initial_damage_is_full_redraw() {
+        let backend = make_backend(25, 80);
+        let damage = backend.get_damage();
+        assert!(damage.is_full_redraw, "initial damage should be full_redraw");
+        assert_eq!(damage.start_row, 0);
+        assert_eq!(damage.end_row, 25);
+    }
+
+    /// After clear_damage, writing to row 0 should produce incremental damage
+    /// covering only that row, not the whole screen.
+    #[test]
+    fn test_incremental_damage_after_write() {
+        let mut backend = make_backend(25, 80);
+        // Clear the initial full-redraw damage
+        backend.clear_damage();
+        // Verify no damage pending
+        let d = backend.get_damage();
+        assert!(!d.is_full_redraw, "no damage after clear");
+        assert_eq!(d.start_row, d.end_row, "empty damage after clear");
+
+        // Write "hello" to row 0 (cursor starts at 0,0)
+        backend.process_input(b"hello").unwrap();
+        let d = backend.get_damage();
+        assert!(!d.is_full_redraw, "incremental write should NOT be full_redraw");
+        assert!(d.end_row > d.start_row, "damage should cover at least one row");
+        assert!(
+            d.end_row <= 25,
+            "damage end_row should not exceed terminal rows"
+        );
+        // Row 0 must be covered
+        assert!(d.start_row == 0, "row 0 should be in damage range");
+    }
+
+    /// After clear_damage with no further writes, get_damage should be empty.
+    #[test]
+    fn test_no_damage_after_clear_with_no_writes() {
+        let mut backend = make_backend(25, 80);
+        // Clear initial full-redraw
+        backend.clear_damage();
+        // Write something and clear again
+        backend.process_input(b"hello").unwrap();
+        backend.clear_damage();
+        // No more writes — damage should be empty
+        let d = backend.get_damage();
+        assert!(!d.is_full_redraw, "no full_redraw after second clear");
+        assert_eq!(
+            d.start_row, d.end_row,
+            "damage should be empty after clear with no writes"
+        );
+    }
+
+    /// Verify the writer drain mechanism works: responses written by wezterm
+    /// are available through output_read().
+    #[test]
+    fn test_da1_response_is_drained_to_output() {
+        let mut backend = make_backend(25, 80);
+        // Send DA1 query — wezterm should respond with ESC [ ? ... c
+        backend.process_input(b"\x1b[c").unwrap();
+        let mut buf = [0u8; 256];
+        let n = backend.output_read(&mut buf);
+        // Wezterm may or may not produce a DA1 response depending on internal
+        // state, but if it does, verify the drain mechanism captured it
+        if n > 0 {
+            assert_eq!(buf[0], b'\x1b', "response should start with ESC");
+        }
+        // Also verify direct writer mechanism: push bytes and drain
+        {
+            let mut wbuf = backend.writer_buf.lock();
+            wbuf.extend_from_slice(b"\x1b[?62c");
+        }
+        let n = backend.output_read(&mut buf);
+        assert_eq!(n, 6, "manually injected writer bytes should be drained");
+        assert_eq!(&buf[..6], b"\x1b[?62c");
+    }
+
+    /// resize() should produce a full_redraw damage region.
+    #[test]
+    fn test_resize_produces_full_redraw() {
+        let mut backend = make_backend(25, 80);
+        backend.clear_damage();
+        backend.resize(30, 80).unwrap();
+        let d = backend.get_damage();
+        assert!(d.is_full_redraw, "resize should produce full_redraw");
+        assert_eq!(d.start_row, 0);
+        assert_eq!(d.end_row, 30);
+    }
+}
