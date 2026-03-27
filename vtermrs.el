@@ -1121,8 +1121,18 @@ Returns non-nil if successful."
       (pcase vtermrs-render-method
         ('normal (vtermrs--redraw vtermrs--term))
         ('row-diff (vtermrs--redraw-diff vtermrs--term))
-        ('char-diff (vtermrs--redraw-char-diff vtermrs--term))))
+        ('char-diff (vtermrs--redraw-char-diff vtermrs--term)))
+      ;; Save cursor position set by Rust adjust_cursor
+      (setq vtermrs--last-cursor-pos (point)))
+    ;; Redisplay first, then force window to show terminal cursor.
+    ;; (redisplay t) can override window-point/window-start, so we must
+    ;; set them AFTER redisplay to ensure the prompt area stays visible.
     (redisplay t)
+    (let ((win (get-buffer-window (current-buffer))))
+      (when (and win (window-live-p win)
+                 (boundp 'vtermrs--last-cursor-pos)
+                 vtermrs--last-cursor-pos)
+        (set-window-point win vtermrs--last-cursor-pos)))
     (vtermrs--maybe-trigger-virtual-scroll)))
 
 (defun vtermrs--schedule-render ()

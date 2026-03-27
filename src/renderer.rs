@@ -463,7 +463,10 @@ impl BatchRenderer {
             self.prev_rows[row_idx] = Some(Self::render_cells_to_hash_static(row_cells));
         }
 
-        self.adjust_cursor(env, cursor)?;
+        // NOTE: adjust_cursor is NOT called here. Callers must call it AFTER
+        // place_image_overlays to ensure point is set after all buffer/overlay
+        // modifications are complete. Image display overlays can confuse Emacs
+        // window scrolling if point is set before overlays are created.
         self.last_cursor = cursor;
         Ok(())
     }
@@ -1645,6 +1648,16 @@ impl BatchRenderer {
             }
         }
 
+        // Sync window-point so the window follows cursor even when the render
+        // runs from a timer callback (where the vtermrs window may not be
+        // the selected window, causing goto-char to update buffer point but
+        // not window-point).
+        let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
+        if win.is_not_nil() {
+            let pt = env.call("point", [])?;
+            env.call("set-window-point", [win, pt])?;
+        }
+
         Ok(())
     }
 
@@ -2263,6 +2276,7 @@ impl BatchRenderer {
             self.needs_full_rebuild = false;
             self.full_resync_with_scrollback(env, backend, scrollback, height, cols, cursor)?;
             self.place_image_overlays(env, backend)?;
+            self.adjust_cursor(env, cursor)?;
             return Ok(());
         }
 
@@ -2278,6 +2292,7 @@ impl BatchRenderer {
         if !self.alt_screen && self.sb_pending > 0 {
             self.full_resync_with_scrollback(env, backend, scrollback, height, cols, cursor)?;
             self.place_image_overlays(env, backend)?;
+            self.adjust_cursor(env, cursor)?;
             return Ok(());
         }
 
@@ -2716,6 +2731,7 @@ impl BatchRenderer {
             self.needs_full_rebuild = false;
             self.full_resync_with_scrollback(env, backend, scrollback, height, cols, cursor)?;
             self.place_image_overlays(env, backend)?;
+            self.adjust_cursor(env, cursor)?;
             return Ok(());
         }
 
@@ -2786,6 +2802,7 @@ impl BatchRenderer {
         if !self.alt_screen && self.sb_pending > 0 {
             self.full_resync_with_scrollback(env, backend, scrollback, height, cols, cursor)?;
             self.place_image_overlays(env, backend)?;
+            self.adjust_cursor(env, cursor)?;
             return Ok(());
         }
 
@@ -3017,13 +3034,15 @@ impl BatchRenderer {
         if needs_resync {
             self.full_resync_with_scrollback(env, backend, scrollback, height, cols, cursor)?;
             self.place_kitty_overlays(env, backend)?;
+            self.adjust_cursor(env, cursor)?;
             return Ok(());
         }
 
+        // Place image overlays BEFORE cursor adjustment so display overlays
+        // are in place when Emacs calculates the window scroll position.
+        self.place_kitty_overlays(env, backend)?;
         self.adjust_cursor(env, cursor)?;
         self.last_cursor = cursor;
-
-        self.place_kitty_overlays(env, backend)?;
         Ok(())
     }
 }
