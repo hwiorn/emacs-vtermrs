@@ -2842,29 +2842,16 @@ impl BatchRenderer {
             self.prev_rows.resize(rows as usize, None);
         }
 
-        // Build set of screen rows covered by image placements.
-        // These rows are skipped in char-diff to prevent delete-region/insert
-        // from narrowing the image overlay range.
-        let mut protected_rows: std::collections::HashSet<i32> = std::collections::HashSet::new();
-        for placement in &self.image_placements {
-            if placement.screen_row < 0 {
-                continue; // Skip unplaced/stale placements
-            }
-            let row_end = (placement.screen_row + placement.height).min(rows as i32);
-            for r in placement.screen_row..row_end {
-                protected_rows.insert(r);
-            }
-        }
+        // Note: image overlay protection was removed because screen_row stores
+        // a 1-indexed buffer line (from place_image_overlays) while the char-diff
+        // loop uses 0-based screen row indices — they never correctly correspond
+        // when scrollback exists.  Image overlays are recreated by
+        // place_image_overlays at the end of each render, so any narrowing
+        // from char-diff's delete-region/insert is harmless.
 
         let mut needs_resync = false;
         for row in start_row..end_row {
             let new_hash = self.render_row_to_hash(backend, row);
-
-            // Skip buffer modification on rows with kitty overlays to prevent narrowing
-            if protected_rows.contains(&row) {
-                self.prev_rows[row as usize] = Some(new_hash);
-                continue;
-            }
 
             // Capture old content for byte-to-char conversion before borrowing prev_rows
             let old_content: Option<String> = self.prev_rows[row as usize]
