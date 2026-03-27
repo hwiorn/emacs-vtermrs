@@ -10,7 +10,8 @@ use libvterm_rs::{
     vterm_input_write, vterm_obtain_screen, vterm_obtain_state, vterm_screen_enable_altscreen,
     vterm_screen_flush_damage, vterm_screen_get_cell, vterm_screen_is_eol, vterm_screen_reset,
     vterm_screen_set_callbacks, vterm_screen_set_damage_merge, vterm_set_size, vterm_set_utf8,
-    vterm_state_get_lineinfo, vterm_state_set_default_colors, VTerm, VTermColor, VTermDamageSize,
+    vterm_state_get_lineinfo, vterm_state_set_default_colors, vterm_state_set_palette_color, VTerm,
+    VTermColor, VTermDamageSize,
     VTermPos, VTermProp, VTermRect, VTermScreen, VTermScreenCallbacks, VTermScreenCell, VTermState,
     VTermValue,
 };
@@ -873,6 +874,13 @@ impl VtBackend for LibvtermrsBackend {
 
     fn get_cols(&self) -> u16 {
         self.cols
+    }
+
+    fn set_palette_color(&mut self, index: u8, r: u8, g: u8, b: u8) {
+        unsafe {
+            let color = VTermColor::rgb(r, g, b);
+            vterm_state_set_palette_color(self.state, index as std::os::raw::c_int, &color);
+        }
     }
 }
 

@@ -2115,7 +2115,7 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
             $handle.read().backend.write().drain_images()
         }};
     }
-    let _backend_images = match handle_enum {
+    let backend_images = match handle_enum {
         TermHandleEnum::Libvterm(h) => drain_backend_images!(h),
         #[cfg(feature = "backend-ghostty")]
         TermHandleEnum::Ghostty(h) => drain_backend_images!(h),
@@ -2126,8 +2126,15 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
         #[cfg(feature = "backend-alacritty")]
         TermHandleEnum::Alacritty(h) => drain_backend_images!(h),
     };
-    // TODO: Register _backend_images with renderer (similar to KittyImage handler above)
-    // once the renderer supports DecodedImage placement.
+    if !backend_images.is_empty() {
+        // TODO(GAP-22/23): Convert pixel data (DecodedImage::source) to PPM temp files
+        // and register with renderer via the same path as KittyImage handler above.
+        // Blocked on: renderer accepting DecodedImage directly or a pixel→PPM helper.
+        eprintln!(
+            "[vtermrs] drain_backend_images: {} native image(s) pending renderer integration (GAP-22/23)",
+            backend_images.len()
+        );
+    }
 
     if has_damage {
         match handle_enum {

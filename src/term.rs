@@ -221,6 +221,15 @@ impl BackendExt for GhosttyBackend {
     fn clear_invalidated(&mut self) {
         GhosttyBackend::clear_invalidated(self);
     }
+
+    fn graphics_protocols(&self) -> crate::backend::graphics::GraphicsProtocols {
+        crate::backend::graphics::GraphicsProtocols::KITTY
+    }
+
+    fn drain_images(&mut self) -> Vec<crate::backend::graphics::DecodedImage> {
+        use crate::backend::graphics::GraphicsCapable;
+        GraphicsCapable::drain_images(self)
+    }
 }
 
 #[cfg(feature = "backend-wezterm")]

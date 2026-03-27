@@ -113,6 +113,12 @@ pub trait VtBackend: Send + Sync {
     fn get_rows(&self) -> u16;
     fn get_cols(&self) -> u16;
 
+    /// Set a palette color at the given index (0-255).
+    /// Used for OSC 4 dynamic palette updates.
+    fn set_palette_color(&mut self, _index: u8, _r: u8, _g: u8, _b: u8) {
+        // Default: no-op (not all backends support palette mutation)
+    }
+
     fn snapshot_screen(&self) -> ScreenSnapshot {
         let rows = self.get_rows();
         let cols = self.get_cols();
