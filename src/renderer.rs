@@ -2316,10 +2316,31 @@ impl BatchRenderer {
         }
 
         if !self.alt_screen && self.sb_pending > 0 {
-            self.full_resync_with_scrollback(env, backend, scrollback, height, cols, cursor)?;
-            self.place_image_overlays(env, backend)?;
-            self.adjust_cursor(env, cursor)?;
-            return Ok(());
+            // Incremental scrollback: insert placeholder lines before the screen
+            // area instead of erase-buffer + full rebuild, avoiding visible flicker.
+            let pending = self.sb_pending;
+            self.sb_pending = 0;
+
+            let screen_start_line = self.sb_current + 1;
+            self.goto_line(env, screen_start_line)?;
+            let insert_pos: i64 = env.call("line-beginning-position", [])?.into_rust()?;
+            env.call("goto-char", [insert_pos.into_lisp(env)?])?;
+
+            let placeholder = "\n".repeat(pending as usize);
+            env.call("insert", [placeholder.as_str().into_lisp(env)?])?;
+
+            self.sb_current += pending;
+            self.linenum = self.sb_current + height;
+            self.prev_rows.clear();
+
+            let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
+            if win.is_not_nil() {
+                let new_screen_start = self.sb_current + 1;
+                self.goto_line(env, new_screen_start)?;
+                let pos = env.call("point", [])?;
+                env.call("set-window-start", [win, pos])?;
+            }
+            // Fall through to row-diff below.
         }
 
         let changed_rows = self.prerender_diff(backend, damage);
@@ -2826,10 +2847,37 @@ impl BatchRenderer {
         }
 
         if !self.alt_screen && self.sb_pending > 0 {
-            self.full_resync_with_scrollback(env, backend, scrollback, height, cols, cursor)?;
-            self.place_image_overlays(env, backend)?;
-            self.adjust_cursor(env, cursor)?;
-            return Ok(());
+            // Incremental scrollback: insert placeholder lines before the screen
+            // area instead of erase-buffer + full rebuild, avoiding visible flicker.
+            let pending = self.sb_pending;
+            self.sb_pending = 0;
+
+            let screen_start_line = self.sb_current + 1;
+            self.goto_line(env, screen_start_line)?;
+            let insert_pos: i64 = env.call("line-beginning-position", [])?.into_rust()?;
+            env.call("goto-char", [insert_pos.into_lisp(env)?])?;
+
+            // Insert sb_pending empty lines as scrollback placeholders (off-screen).
+            // Content is stale but invisible; full rebuild syncs it when user scrolls up.
+            let placeholder = "\n".repeat(pending as usize);
+            env.call("insert", [placeholder.as_str().into_lisp(env)?])?;
+
+            self.sb_current += pending;
+            self.linenum = self.sb_current + height;
+
+            // Force char-diff to update all screen rows (content shifted).
+            self.prev_rows.clear();
+
+            // Ensure window shows screen area, not scrollback.
+            let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
+            if win.is_not_nil() {
+                let new_screen_start = self.sb_current + 1;
+                self.goto_line(env, new_screen_start)?;
+                let pos = env.call("point", [])?;
+                env.call("set-window-start", [win, pos])?;
+            }
+
+            // Fall through to normal char-diff below (prev_rows cleared → full diff).
         }
 
         let rows = backend.get_rows();
