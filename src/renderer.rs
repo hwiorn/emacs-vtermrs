@@ -151,6 +151,8 @@ pub struct BatchRenderer {
     image_placements: Vec<ImagePlacement>,
     /// Counter for generating unique placement IDs.
     image_uid_counter: i64,
+    /// Active OSC 8 hyperlink URI, if any. Set by HyperlinkStart event, cleared by HyperlinkEnd.
+    active_hyperlink_uri: Option<String>,
 }
 
 /// Build byte position mappings for NFC normalization.
@@ -483,7 +485,19 @@ impl BatchRenderer {
             resize_render_count: 0,
             image_placements: Vec::new(),
             image_uid_counter: 0,
+            active_hyperlink_uri: None,
         }
+    }
+
+    /// Set the active hyperlink URI (called on HyperlinkStart event).
+    /// Pass `None` to clear (called on HyperlinkEnd event).
+    pub fn set_hyperlink(&mut self, uri: Option<String>) {
+        self.active_hyperlink_uri = uri;
+    }
+
+    /// Get the active hyperlink URI, if any.
+    pub fn get_hyperlink_uri(&self) -> Option<&str> {
+        self.active_hyperlink_uri.as_deref()
     }
 
     /// Register an image placement for Rust-side tracking (any protocol).
@@ -1819,7 +1833,7 @@ impl BatchRenderer {
             props.push(env.intern("italic")?);
         }
 
-        if attrs.contains(CellAttrs::UNDERLINE) {
+        if attrs.contains(CellAttrs::UNDERLINE) || self.active_hyperlink_uri.is_some() {
             props.push(env.intern(":underline")?);
             props.push(env.intern("t")?);
         }

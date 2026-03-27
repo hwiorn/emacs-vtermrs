@@ -442,6 +442,10 @@ impl VtBackend for GhosttyBackend {
             .map_err(|e| anyhow::anyhow!("Failed to resize terminal: {}", e))?;
         self.rows = rows;
         self.cols = cols;
+        // Ghostty internally reflows text on resize (when wraparound mode is on).
+        // Drain any scrollback delta produced by reflow so our next process_input
+        // sees a clean state. The full_redraw will rebuild the buffer from scratch.
+        let _reflow_delta = self.terminal.take_scrollback_delta();
         self.full_redraw = true;
         self.is_invalidated = true;
         Ok(())

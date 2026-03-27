@@ -1330,6 +1330,8 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
         let mut scrollback_count: i64 = 0;
         let mut alt_screen_change: Option<bool> = None;
         let mut scrollback_cleared = false;
+        // Track hyperlink state changes: Some(uri) = start, None = end
+        let mut hyperlink_change: Option<Option<String>> = None;
 
         for event in &events {
             match event {
@@ -1382,6 +1384,12 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                 TermEvent::AltScreenChanged(active) => {
                     alt_screen_change = Some(*active);
                 }
+                TermEvent::HyperlinkStart(link) => {
+                    hyperlink_change = Some(Some(link.uri.clone()));
+                }
+                TermEvent::HyperlinkEnd => {
+                    hyperlink_change = Some(None);
+                }
                 TermEvent::DirectoryChanged(dir) => {
                     macro_rules! set_dir {
                         ($handle:expr) => {{
@@ -1404,8 +1412,8 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
             }
         }
 
-        // Update renderer state for scrollback/alt-screen changes
-        if scrollback_count > 0 || alt_screen_change.is_some() || scrollback_cleared {
+        // Update renderer state for scrollback/alt-screen/hyperlink changes
+        if scrollback_count > 0 || alt_screen_change.is_some() || scrollback_cleared || hyperlink_change.is_some() {
             macro_rules! update_renderer {
                 ($handle:expr) => {{
                     let term = $handle.read();
@@ -1420,6 +1428,9 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                     if let Some(active) = alt_screen_change {
                         let height = term.backend.read().get_rows() as i64;
                         renderer.set_alt_screen(active, height);
+                    }
+                    if let Some(ref uri_opt) = hyperlink_change {
+                        renderer.set_hyperlink(uri_opt.clone());
                     }
                 }};
             }
