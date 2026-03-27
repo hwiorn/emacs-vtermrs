@@ -1122,6 +1122,8 @@ Returns non-nil if successful."
         ('normal (vtermrs--redraw vtermrs--term))
         ('row-diff (vtermrs--redraw-diff vtermrs--term))
         ('char-diff (vtermrs--redraw-char-diff vtermrs--term)))
+      ;; Place pending Kitty/Sixel images after render (buffer now matches grid)
+      (vtermrs--place-pending-kitty-images)
       ;; Save cursor position set by Rust adjust_cursor
       (setq vtermrs--last-cursor-pos (point)))
     ;; Redisplay first, then force window to show terminal cursor.
