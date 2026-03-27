@@ -237,6 +237,39 @@ unsafe extern "C" {
         mode_num: u16,
         is_ansi: bool,
     ) -> bool;
+
+    // ============================================================
+    // Kitty Graphics Protocol API
+    // ============================================================
+
+    /// Get the number of active kitty image placements
+    pub fn ghostty_vt_terminal_kitty_placements_count(
+        terminal: *mut core::ffi::c_void,
+    ) -> u32;
+
+    /// Get all kitty image placements as a binary buffer of KittyPlacementInfo structs.
+    /// Only includes placements visible in the current viewport.
+    /// The returned bytes must be freed with ghostty_vt_bytes_free.
+    pub fn ghostty_vt_terminal_get_kitty_placements(
+        terminal: *mut core::ffi::c_void,
+    ) -> ghostty_vt_bytes_t;
+
+    /// Get the raw image data for a given image ID.
+    /// The returned bytes must be freed with ghostty_vt_bytes_free.
+    pub fn ghostty_vt_terminal_get_kitty_image_data(
+        terminal: *mut core::ffi::c_void,
+        image_id: u32,
+    ) -> ghostty_vt_bytes_t;
+
+    /// Check if kitty graphics state has changed since last clear
+    pub fn ghostty_vt_terminal_kitty_graphics_dirty(
+        terminal: *mut core::ffi::c_void,
+    ) -> bool;
+
+    /// Clear the kitty graphics dirty flag
+    pub fn ghostty_vt_terminal_kitty_graphics_clear_dirty(
+        terminal: *mut core::ffi::c_void,
+    );
 }
 
 #[repr(C)]
@@ -256,4 +289,24 @@ pub struct ghostty_vt_grapheme_data_t {
     pub count: u8,
     /// Extra codepoints beyond the primary one (u21 values stored as u32)
     pub codepoints: [u32; 8],
+}
+
+/// C-compatible kitty image placement info, matches Zig KittyPlacementInfo
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct KittyPlacementInfo {
+    pub image_id: u32,
+    pub placement_id: u32,
+    pub screen_row: u16,
+    pub screen_col: u16,
+    pub source_x: u32,
+    pub source_y: u32,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub display_columns: u32,
+    pub display_rows: u32,
+    pub pixel_width: u32,
+    pub pixel_height: u32,
+    pub z_index: i32,
+    pub is_virtual: bool,
 }

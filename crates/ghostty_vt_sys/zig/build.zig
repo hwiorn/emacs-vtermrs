@@ -22,15 +22,19 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("generated/symbols_tables.zig"),
     });
 
+    // Manually construct terminal build options so we can enable
+    // kitty_graphics independently from oniguruma (which requires the
+    // oniguruma regex library we don't link).
     const terminal_build_options = @import("ghostty_src/terminal/build_options.zig");
-    const terminal_opts: terminal_build_options.Options = .{
-        .artifact = .lib,
-        .oniguruma = false,
-        .simd = false,
-        .slow_runtime_safety = false,
-        .c_abi = true,
-    };
-    terminal_opts.add(b, lib.root_module);
+    const opts = b.addOptions();
+    opts.addOption(terminal_build_options.Artifact, "artifact", .lib);
+    opts.addOption(bool, "c_abi", true);
+    opts.addOption(bool, "oniguruma", false);
+    opts.addOption(bool, "simd", false);
+    opts.addOption(bool, "slow_runtime_safety", false);
+    opts.addOption(bool, "kitty_graphics", true);
+    opts.addOption(bool, "tmux_control_mode", false);
+    lib.root_module.addOptions("terminal_options", opts);
 
     const include_step = b.addInstallHeaderFile(
         b.path("../include/ghostty_vt.h"),

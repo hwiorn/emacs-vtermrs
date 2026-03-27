@@ -2,6 +2,8 @@ use std::ffi::c_void;
 use std::fmt;
 use std::ptr::NonNull;
 
+pub use ghostty_vt_sys::KittyPlacementInfo;
+
 #[derive(Debug)]
 pub enum Error {
     CreateFailed,
@@ -778,6 +780,74 @@ impl Terminal {
                 mode_num,
                 is_ansi,
             )
+        }
+    }
+
+    // ============================================================
+    // Kitty Graphics Protocol
+    // ============================================================
+
+    /// Get the number of active kitty image placements.
+    pub fn kitty_placements_count(&self) -> u32 {
+        unsafe {
+            ghostty_vt_sys::ghostty_vt_terminal_kitty_placements_count(self.ptr.as_ptr())
+        }
+    }
+
+    /// Get all visible kitty image placements with their metadata.
+    pub fn get_kitty_placements(&self) -> Vec<KittyPlacementInfo> {
+        let bytes = unsafe {
+            ghostty_vt_sys::ghostty_vt_terminal_get_kitty_placements(self.ptr.as_ptr())
+        };
+        if bytes.ptr.is_null() || bytes.len == 0 {
+            return Vec::new();
+        }
+
+        let info_size = std::mem::size_of::<KittyPlacementInfo>();
+        if bytes.len % info_size != 0 {
+            unsafe { ghostty_vt_sys::ghostty_vt_bytes_free(bytes) };
+            return Vec::new();
+        }
+
+        let count = bytes.len / info_size;
+        let slice = unsafe {
+            std::slice::from_raw_parts(bytes.ptr as *const KittyPlacementInfo, count)
+        };
+        let result = slice.to_vec();
+        unsafe { ghostty_vt_sys::ghostty_vt_bytes_free(bytes) };
+        result
+    }
+
+    /// Get the raw image data for a kitty image by ID.
+    /// Returns None if the image doesn't exist or has no data.
+    pub fn get_kitty_image_data(&self, image_id: u32) -> Option<Vec<u8>> {
+        let bytes = unsafe {
+            ghostty_vt_sys::ghostty_vt_terminal_get_kitty_image_data(
+                self.ptr.as_ptr(),
+                image_id,
+            )
+        };
+        if bytes.ptr.is_null() || bytes.len == 0 {
+            return None;
+        }
+
+        let slice = unsafe { std::slice::from_raw_parts(bytes.ptr, bytes.len) };
+        let result = slice.to_vec();
+        unsafe { ghostty_vt_sys::ghostty_vt_bytes_free(bytes) };
+        Some(result)
+    }
+
+    /// Check if kitty graphics state has changed since last clear.
+    pub fn kitty_graphics_dirty(&self) -> bool {
+        unsafe {
+            ghostty_vt_sys::ghostty_vt_terminal_kitty_graphics_dirty(self.ptr.as_ptr())
+        }
+    }
+
+    /// Clear the kitty graphics dirty flag.
+    pub fn kitty_graphics_clear_dirty(&mut self) {
+        unsafe {
+            ghostty_vt_sys::ghostty_vt_terminal_kitty_graphics_clear_dirty(self.ptr.as_ptr())
         }
     }
 }

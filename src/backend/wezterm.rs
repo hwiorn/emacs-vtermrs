@@ -119,6 +119,64 @@ impl WeztermBackend {
         self.is_invalidated = false;
     }
 
+    pub fn extract_visible_images(&mut self) -> Vec<crate::backend::graphics::DecodedImage> {
+        use crate::backend::graphics::*;
+        use wezterm_term::image::ImageDataType;
+
+        let mut images = Vec::new();
+        let rows = self.rows;
+        let mut terminal = self.terminal.write();
+        let screen = terminal.screen_mut();
+
+        for row_idx in 0..rows {
+            let phys_row = screen.scrollback_or_visible_row(row_idx as i32);
+            let line = screen.line_mut(phys_row);
+
+            for cell_ref in line.visible_cells() {
+                if let Some(image_cells) = cell_ref.attrs().images() {
+                    for image_cell in &image_cells {
+                        let image_data = image_cell.image_data();
+                        let data_guard = image_data.data();
+
+                        let (pixel_width, pixel_height, format) = match &*data_guard {
+                            ImageDataType::Rgba8 { width, height, .. } => {
+                                (Some(*width), Some(*height), DecodedImageFormat::Rgba)
+                            }
+                            _ => (None, None, DecodedImageFormat::Png),
+                        };
+                        drop(data_guard);
+
+                        let id = image_cell.image_id().unwrap_or(0) as u64;
+
+                        let protocol = if image_cell.image_id().is_some() {
+                            ImageProtocol::Kitty {
+                                image_id: image_cell.image_id(),
+                                placement_id: image_cell.placement_id(),
+                            }
+                        } else {
+                            ImageProtocol::Sixel
+                        };
+
+                        images.push(DecodedImage {
+                            id,
+                            source: None,
+                            pixel_width,
+                            pixel_height,
+                            display_rows: None,
+                            display_cols: None,
+                            screen_row: row_idx,
+                            screen_col: cell_ref.cell_index() as u16,
+                            format,
+                            protocol,
+                        });
+                    }
+                }
+            }
+        }
+
+        images
+    }
+
     pub fn set_default_colors(&mut self, fg: (u8, u8, u8), bg: (u8, u8, u8)) {
         let mut config = self.config.0.write();
         config.custom_fg = Some(fg);
@@ -951,5 +1009,13 @@ mod tests {
         assert!(d.is_full_redraw, "resize should produce full_redraw");
         assert_eq!(d.start_row, 0);
         assert_eq!(d.end_row, 30);
+    }
+
+    /// WeztermBackend should have extract_visible_images method.
+    #[test]
+    fn test_extract_visible_images_empty() {
+        let mut backend = make_backend(25, 80);
+        let images = backend.extract_visible_images();
+        assert!(images.is_empty(), "no images on fresh terminal");
     }
 }

@@ -239,6 +239,15 @@ impl BackendExt for WeztermBackend {
     fn clear_invalidated(&mut self) {
         WeztermBackend::clear_invalidated(self);
     }
+
+    fn graphics_protocols(&self) -> crate::backend::graphics::GraphicsProtocols {
+        use crate::backend::graphics::GraphicsProtocols;
+        GraphicsProtocols::KITTY | GraphicsProtocols::SIXEL | GraphicsProtocols::ITERM2
+    }
+
+    fn drain_images(&mut self) -> Vec<crate::backend::graphics::DecodedImage> {
+        self.extract_visible_images()
+    }
 }
 
 #[cfg(feature = "backend-libvtermrs")]

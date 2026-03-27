@@ -854,6 +854,77 @@ unsafe impl Send for GhosttyBackend {}
 #[cfg(feature = "backend-ghostty")]
 unsafe impl Sync for GhosttyBackend {}
 
+#[cfg(feature = "backend-ghostty")]
+impl super::graphics::GraphicsCapable for GhosttyBackend {
+    fn supported_protocols(&self) -> super::graphics::GraphicsProtocols {
+        super::graphics::GraphicsProtocols::KITTY
+    }
+
+    fn drain_images(&mut self) -> Vec<super::graphics::DecodedImage> {
+        if !self.terminal.kitty_graphics_dirty() {
+            return Vec::new();
+        }
+        self.terminal.kitty_graphics_clear_dirty();
+        self.get_visible_placements()
+    }
+
+    fn get_visible_placements(&self) -> Vec<super::graphics::DecodedImage> {
+        let placements = self.terminal.get_kitty_placements();
+        if placements.is_empty() {
+            return Vec::new();
+        }
+
+        let mut images = Vec::with_capacity(placements.len());
+        for p in &placements {
+            if p.is_virtual {
+                continue;
+            }
+
+            let source = self
+                .terminal
+                .get_kitty_image_data(p.image_id)
+                .map(|data| crate::image_storage::ImageSource::Inline(data));
+
+            images.push(super::graphics::DecodedImage {
+                id: ((p.image_id as u64) << 32) | (p.placement_id as u64),
+                source,
+                pixel_width: if p.pixel_width > 0 {
+                    Some(p.pixel_width)
+                } else {
+                    None
+                },
+                pixel_height: if p.pixel_height > 0 {
+                    Some(p.pixel_height)
+                } else {
+                    None
+                },
+                display_rows: if p.display_rows > 0 {
+                    Some(p.display_rows)
+                } else {
+                    None
+                },
+                display_cols: if p.display_columns > 0 {
+                    Some(p.display_columns)
+                } else {
+                    None
+                },
+                screen_row: p.screen_row,
+                screen_col: p.screen_col,
+                format: super::graphics::DecodedImageFormat::Rgba,
+                protocol: super::graphics::ImageProtocol::Kitty {
+                    image_id: Some(p.image_id),
+                    placement_id: if p.placement_id != 0 {
+                        Some(p.placement_id)
+                    } else {
+                        None
+                    },
+                },
+            });
+        }
+        images
+    }
+}
+
 #[cfg(all(test, feature = "backend-ghostty"))]
 mod ghostty_tests {
     use super::*;
