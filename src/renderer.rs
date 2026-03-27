@@ -2262,6 +2262,7 @@ impl BatchRenderer {
         if self.needs_full_rebuild && self.initialized {
             self.needs_full_rebuild = false;
             self.full_resync_with_scrollback(env, backend, scrollback, height, cols, cursor)?;
+            self.place_image_overlays(env, backend)?;
             return Ok(());
         }
 
@@ -2276,6 +2277,7 @@ impl BatchRenderer {
 
         if !self.alt_screen && self.sb_pending > 0 {
             self.full_resync_with_scrollback(env, backend, scrollback, height, cols, cursor)?;
+            self.place_image_overlays(env, backend)?;
             return Ok(());
         }
 
@@ -2713,6 +2715,7 @@ impl BatchRenderer {
         if self.needs_full_rebuild && self.initialized {
             self.needs_full_rebuild = false;
             self.full_resync_with_scrollback(env, backend, scrollback, height, cols, cursor)?;
+            self.place_image_overlays(env, backend)?;
             return Ok(());
         }
 
@@ -2782,6 +2785,7 @@ impl BatchRenderer {
 
         if !self.alt_screen && self.sb_pending > 0 {
             self.full_resync_with_scrollback(env, backend, scrollback, height, cols, cursor)?;
+            self.place_image_overlays(env, backend)?;
             return Ok(());
         }
 
