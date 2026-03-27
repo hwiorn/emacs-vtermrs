@@ -222,14 +222,19 @@ impl BackendExt for GhosttyBackend {
         GhosttyBackend::clear_invalidated(self);
     }
 
-    fn graphics_protocols(&self) -> crate::backend::graphics::GraphicsProtocols {
-        crate::backend::graphics::GraphicsProtocols::KITTY
-    }
-
-    fn drain_images(&mut self) -> Vec<crate::backend::graphics::DecodedImage> {
-        use crate::backend::graphics::GraphicsCapable;
-        GraphicsCapable::drain_images(self)
-    }
+    // NOTE: graphics_protocols() intentionally returns empty (default) until the
+    // native image rendering pipeline is complete (drain_backend_images → PPM → renderer).
+    // When enabled, images would bypass the interceptor but get dropped in drain_backend_images.
+    // The GraphicsCapable impl exists and is ready — just uncomment these overrides
+    // once the pixel→PPM conversion pipeline in lib.rs is implemented.
+    //
+    // fn graphics_protocols(&self) -> crate::backend::graphics::GraphicsProtocols {
+    //     crate::backend::graphics::GraphicsProtocols::KITTY
+    // }
+    // fn drain_images(&mut self) -> Vec<crate::backend::graphics::DecodedImage> {
+    //     use crate::backend::graphics::GraphicsCapable;
+    //     GraphicsCapable::drain_images(self)
+    // }
 }
 
 #[cfg(feature = "backend-wezterm")]
@@ -249,14 +254,16 @@ impl BackendExt for WeztermBackend {
         WeztermBackend::clear_invalidated(self);
     }
 
-    fn graphics_protocols(&self) -> crate::backend::graphics::GraphicsProtocols {
-        use crate::backend::graphics::GraphicsProtocols;
-        GraphicsProtocols::KITTY | GraphicsProtocols::SIXEL | GraphicsProtocols::ITERM2
-    }
-
-    fn drain_images(&mut self) -> Vec<crate::backend::graphics::DecodedImage> {
-        self.extract_visible_images()
-    }
+    // NOTE: graphics_protocols() intentionally returns empty (default) until the
+    // native image rendering pipeline is complete. See Ghostty comment above.
+    //
+    // fn graphics_protocols(&self) -> crate::backend::graphics::GraphicsProtocols {
+    //     use crate::backend::graphics::GraphicsProtocols;
+    //     GraphicsProtocols::KITTY | GraphicsProtocols::SIXEL | GraphicsProtocols::ITERM2
+    // }
+    // fn drain_images(&mut self) -> Vec<crate::backend::graphics::DecodedImage> {
+    //     self.extract_visible_images()
+    // }
 }
 
 #[cfg(feature = "backend-libvtermrs")]
