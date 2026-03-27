@@ -437,6 +437,9 @@ impl VtBackend for GhosttyBackend {
     }
 
     fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
+        if rows == self.rows && cols == self.cols {
+            return Ok(());
+        }
         self.terminal
             .resize(cols, rows)
             .map_err(|e| anyhow::anyhow!("Failed to resize terminal: {}", e))?;

@@ -486,6 +486,13 @@ impl VtBackend for WeztermBackend {
     }
 
     fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
+        // Skip no-op resizes to prevent infinite render loops.
+        // Without this guard, window-size-change-functions firing during image
+        // redisplay would trigger redundant resizes that reset the cooldown
+        // counter, creating a cycle that never terminates.
+        if rows == self.rows && cols == self.cols {
+            return Ok(());
+        }
         let mut terminal = self.terminal.write();
         let size = wezterm_term::TerminalSize {
             rows: rows as usize,

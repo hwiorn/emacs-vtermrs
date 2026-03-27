@@ -768,6 +768,9 @@ impl VtBackend for LibvtermrsBackend {
     }
 
     fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
+        if rows == self.rows && cols == self.cols {
+            return Ok(());
+        }
         self.rows = rows;
         self.cols = cols;
         vterm_set_size(self.vt, rows as c_int, cols as c_int);

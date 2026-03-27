@@ -153,6 +153,9 @@ pub struct BatchRenderer {
     image_uid_counter: i64,
     /// Active OSC 8 hyperlink URI, if any. Set by HyperlinkStart event, cleared by HyperlinkEnd.
     active_hyperlink_uri: Option<String>,
+    /// Last resize dimensions to detect no-op resizes.
+    last_resize_height: i64,
+    last_resize_cols: u16,
 }
 
 /// Build byte position mappings for NFC normalization.
@@ -489,6 +492,8 @@ impl BatchRenderer {
             image_placements: Vec::new(),
             image_uid_counter: 0,
             active_hyperlink_uri: None,
+            last_resize_height: 0,
+            last_resize_cols: 0,
         }
     }
 
@@ -653,7 +658,17 @@ impl BatchRenderer {
         self.linenum += delta;
     }
 
-    pub fn handle_resize(&mut self, new_height: i64) {
+    pub fn handle_resize(&mut self, new_height: i64, new_cols: u16) {
+        // Skip no-op resizes to prevent resetting the cooldown counter,
+        // which would create an infinite render loop with image overlays.
+        if self.initialized
+            && new_height == self.last_resize_height
+            && new_cols == self.last_resize_cols
+        {
+            return;
+        }
+        self.last_resize_height = new_height;
+        self.last_resize_cols = new_cols;
         if self.initialized {
             self.linenum = self.sb_current + new_height;
             self.sb_pending = 0;

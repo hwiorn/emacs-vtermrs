@@ -2252,31 +2252,31 @@ fn set_size<'a>(env: &'a Env, term_handle: Value<'a>, rows: i64, cols: i64) -> R
         TermHandleEnum::Libvterm(handle) => {
             let mut term = handle.write();
             term.resize(rows as u16, cols as u16)?;
-            term.renderer.lock().handle_resize(rows);
+            term.renderer.lock().handle_resize(rows, cols as u16);
         }
         #[cfg(feature = "backend-ghostty")]
         TermHandleEnum::Ghostty(handle) => {
             let mut term = handle.write();
             term.resize(rows as u16, cols as u16)?;
-            term.renderer.lock().handle_resize(rows);
+            term.renderer.lock().handle_resize(rows, cols as u16);
         }
         #[cfg(feature = "backend-wezterm")]
         TermHandleEnum::Wezterm(handle) => {
             let mut term = handle.write();
             term.resize(rows as u16, cols as u16)?;
-            term.renderer.lock().handle_resize(rows);
+            term.renderer.lock().handle_resize(rows, cols as u16);
         }
         #[cfg(feature = "backend-libvtermrs")]
         TermHandleEnum::Libvtermrs(handle) => {
             let mut term = handle.write();
             term.resize(rows as u16, cols as u16)?;
-            term.renderer.lock().handle_resize(rows);
+            term.renderer.lock().handle_resize(rows, cols as u16);
         }
         #[cfg(feature = "backend-alacritty")]
         TermHandleEnum::Alacritty(handle) => {
             let mut term = handle.write();
             term.resize(rows as u16, cols as u16)?;
-            term.renderer.lock().handle_resize(rows);
+            term.renderer.lock().handle_resize(rows, cols as u16);
         }
     }
 

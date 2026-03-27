@@ -183,7 +183,7 @@ mod renderer_scrollback_tests {
 
         let new_rows = ROWS + 5;
         state.resize(new_rows, COLS).unwrap();
-        renderer.handle_resize(new_rows as i64);
+        renderer.handle_resize(new_rows as i64, COLS);
 
         let sb_len_after = state.scrollback_len();
         assert_eq!(

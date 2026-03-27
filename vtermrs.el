@@ -2911,17 +2911,22 @@ Recreate them with current window body dimensions."
         (when (buffer-live-p buf)
           (with-current-buffer buf
             (when (and (derived-mode-p 'vtermrs-mode) vtermrs--term)
-              (vtermrs--resize-to-window)
-              (when vtermrs--resize-timer
-                (cancel-timer vtermrs--resize-timer))
-              (let ((b buf))
-                (setq vtermrs--resize-timer
-                      (run-at-time 0.3 nil
-                        (lambda ()
-                          (when (buffer-live-p b)
-                            (with-current-buffer b
-                              (setq vtermrs--resize-timer nil)
-                              (vtermrs--refresh-kitty-overlays))))))))))))))
+              ;; Guard against same-size resizes to prevent infinite render
+              ;; loops when image overlays trigger spurious callbacks.
+              (let ((w (window-body-width))
+                    (h (window-body-height)))
+                (when (or (/= w vtermrs--last-width) (/= h vtermrs--last-height))
+                  (vtermrs--resize-to-window)
+                  (when vtermrs--resize-timer
+                    (cancel-timer vtermrs--resize-timer))
+                  (let ((b buf))
+                    (setq vtermrs--resize-timer
+                          (run-at-time 0.3 nil
+                            (lambda ()
+                              (when (buffer-live-p b)
+                                (with-current-buffer b
+                                  (setq vtermrs--resize-timer nil)
+                                  (vtermrs--refresh-kitty-overlays))))))))))))))))
 
 
 (unless (memq 'vtermrs--window-size-change window-size-change-functions)

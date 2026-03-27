@@ -525,6 +525,9 @@ impl VtBackend for AlacrittyBackend {
     }
 
     fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
+        if rows == self.rows && cols == self.cols {
+            return Ok(());
+        }
         self.rows = rows;
         self.cols = cols;
 
