@@ -586,6 +586,10 @@ impl BatchRenderer {
                 if let Some(idx) = best_idx {
                     placement.screen_row = blocks[idx].0 as i32;
                     used[idx] = true;
+                } else {
+                    // No matching blank block found — mark as unplaced so it
+                    // doesn't protect wrong rows in char-diff.
+                    placement.screen_row = -1;
                 }
             }
         }
@@ -626,6 +630,13 @@ impl BatchRenderer {
                 )?;
             }
         }
+
+        // Remove stale placements that couldn't find a blank block.
+        // After resize the shell may redraw over the image area, leaving
+        // no blank lines.  Stale placements with screen_row = -1 would
+        // otherwise protect wrong rows in char-diff, blocking input display.
+        self.image_placements.retain(|p| p.screen_row >= 0);
+
         Ok(())
     }
 
@@ -2836,6 +2847,9 @@ impl BatchRenderer {
         // from narrowing the image overlay range.
         let mut protected_rows: std::collections::HashSet<i32> = std::collections::HashSet::new();
         for placement in &self.image_placements {
+            if placement.screen_row < 0 {
+                continue; // Skip unplaced/stale placements
+            }
             let row_end = (placement.screen_row + placement.height).min(rows as i32);
             for r in placement.screen_row..row_end {
                 protected_rows.insert(r);
