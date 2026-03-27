@@ -1563,6 +1563,7 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                 )?);
             }
             TermEvent::InlineImage(img) => {
+                // TODO: When all backends support native graphics, this interceptor path can be removed
                 use crate::image_storage::ImageSource;
                 let width_str = img
                     .width
@@ -1647,6 +1648,7 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                 )?);
             }
             TermEvent::KittyImage(img) => {
+                // TODO: When all backends support native graphics, this interceptor path can be removed
                 use crate::image_storage::ImageSource;
                 use crate::osc_interceptor::KittyImageFormat;
                 let action_str = format!("{:?}", img.action);
@@ -2081,6 +2083,7 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                 )?);
             }
             TermEvent::SixelImage(img) => {
+                // TODO: When all backends support native graphics, this interceptor path can be removed
                 // Sixel data is RGBA pixels — convert to PPM file for Emacs display
                 let w = img.width;
                 let h = img.height;
@@ -2103,6 +2106,28 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
             _ => {}
         }
     }
+
+    // Drain native backend images (Ghostty/Wezterm) that bypassed the interceptor.
+    // TODO: Once all backends support native graphics, consolidate image handling here
+    // and remove the KittyImage/SixelImage/InlineImage interceptor paths above.
+    macro_rules! drain_backend_images {
+        ($handle:expr) => {{
+            $handle.read().backend.write().drain_images()
+        }};
+    }
+    let _backend_images = match handle_enum {
+        TermHandleEnum::Libvterm(h) => drain_backend_images!(h),
+        #[cfg(feature = "backend-ghostty")]
+        TermHandleEnum::Ghostty(h) => drain_backend_images!(h),
+        #[cfg(feature = "backend-wezterm")]
+        TermHandleEnum::Wezterm(h) => drain_backend_images!(h),
+        #[cfg(feature = "backend-libvtermrs")]
+        TermHandleEnum::Libvtermrs(h) => drain_backend_images!(h),
+        #[cfg(feature = "backend-alacritty")]
+        TermHandleEnum::Alacritty(h) => drain_backend_images!(h),
+    };
+    // TODO: Register _backend_images with renderer (similar to KittyImage handler above)
+    // once the renderer supports DecodedImage placement.
 
     if has_damage {
         match handle_enum {

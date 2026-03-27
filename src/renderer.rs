@@ -93,11 +93,27 @@ pub struct CharDiff {
     pub overlay_ops: Vec<OverlayOp>,
 }
 
-/// A kitty image placement tracked by screen row (0-based, relative to screen start).
+/// Protocol variant for an image placement.
+#[derive(Debug, Clone)]
+pub enum ImagePlacementProtocol {
+    /// Kitty Graphics Protocol image, with optional image/placement IDs.
+    Kitty {
+        image_id: Option<u32>,
+        placement_id: Option<u32>,
+    },
+    /// Sixel image.
+    Sixel,
+    /// iTerm2 inline image.
+    Iterm2,
+    /// From the OscInterceptor path; protocol not further distinguished.
+    Interceptor,
+}
+
+/// Image placement for any protocol (Kitty, Sixel, iTerm2), tracked by screen row.
 /// Using screen_row instead of absolute buffer line means placement survives
 /// erase-buffer / full_resync_with_scrollback without needing adjustment.
 #[derive(Debug, Clone)]
-pub struct KittyPlacement {
+pub struct ImagePlacement {
     /// Path to the image file (temp file or local file).
     pub file_path: String,
     /// 0-based row in the terminal screen where the image starts.
@@ -106,7 +122,12 @@ pub struct KittyPlacement {
     pub height: i32,
     /// Unique placement ID for overlay matching.
     pub uid: i64,
+    /// Which image protocol produced this placement.
+    pub protocol: ImagePlacementProtocol,
 }
+
+/// Legacy alias kept for source compatibility.
+pub type KittyPlacement = ImagePlacement;
 
 pub struct BatchRenderer {
     last_cursor: CursorPos,
@@ -126,10 +147,10 @@ pub struct BatchRenderer {
     /// Counts renders since last handle_resize call. Reset to 0 on each resize.
     /// First render does screen-only refresh; subsequent renders suppress sb_pending.
     resize_render_count: u32,
-    /// Kitty image placements tracked as screen rows (stable across scrollback changes).
-    kitty_placements: Vec<KittyPlacement>,
+    /// Image placements (any protocol) tracked as screen rows (stable across scrollback changes).
+    image_placements: Vec<ImagePlacement>,
     /// Counter for generating unique placement IDs.
-    kitty_uid_counter: i64,
+    image_uid_counter: i64,
 }
 
 /// Build byte position mappings for NFC normalization.
@@ -460,36 +481,49 @@ impl BatchRenderer {
             needs_full_rebuild: false,
             resize_pending: false,
             resize_render_count: 0,
-            kitty_placements: Vec::new(),
-            kitty_uid_counter: 0,
+            image_placements: Vec::new(),
+            image_uid_counter: 0,
         }
     }
 
-    /// Register a kitty image placement for Rust-side tracking.
+    /// Register an image placement for Rust-side tracking (any protocol).
     /// Initially screen_row = -1 (pending). Actual row is determined during
     /// render by scanning the backend screen for blank blocks.
-    pub fn register_kitty_image(&mut self, file_path: String, height: i32) -> i64 {
-        self.kitty_uid_counter += 1;
-        let uid = self.kitty_uid_counter;
-        self.kitty_placements.push(KittyPlacement {
+    pub fn register_image(&mut self, file_path: String, height: i32, protocol: ImagePlacementProtocol) -> i64 {
+        self.image_uid_counter += 1;
+        let uid = self.image_uid_counter;
+        self.image_placements.push(ImagePlacement {
             file_path,
             screen_row: -1,
             height,
             uid,
+            protocol,
         });
         uid
     }
 
-    /// Clear all tracked kitty placements (e.g., on alt-screen entry or buffer clear).
-    pub fn clear_kitty_placements(&mut self) {
-        self.kitty_placements.clear();
+    /// Register a kitty image placement (backward-compat wrapper for `register_image`).
+    #[inline]
+    pub fn register_kitty_image(&mut self, file_path: String, height: i32) -> i64 {
+        self.register_image(file_path, height, ImagePlacementProtocol::Interceptor)
     }
 
-    /// Place kitty image overlays at correct buffer positions.
+    /// Clear all tracked image placements (e.g., on alt-screen entry or buffer clear).
+    pub fn clear_image_placements(&mut self) {
+        self.image_placements.clear();
+    }
+
+    /// Backward-compat wrapper for `clear_image_placements`.
+    #[inline]
+    pub fn clear_kitty_placements(&mut self) {
+        self.clear_image_placements();
+    }
+
+    /// Place image overlays at correct buffer positions (any protocol).
     /// Scans the BUFFER (scrollback + screen) for blank blocks via Elisp,
     /// then matches placements to blocks. This sees both scrollback and screen.
-    fn place_kitty_overlays(&mut self, env: &Env, _backend: &dyn VtBackend) -> Result<()> {
-        if self.kitty_placements.is_empty() {
+    fn place_image_overlays(&mut self, env: &Env, _backend: &dyn VtBackend) -> Result<()> {
+        if self.image_placements.is_empty() {
             return Ok(());
         }
 
@@ -512,7 +546,7 @@ impl BatchRenderer {
 
         // Match placed images to nearest blank block (using buffer line, 1-indexed)
         let mut used = vec![false; blocks.len()];
-        for placement in &mut self.kitty_placements {
+        for placement in &mut self.image_placements {
             if placement.screen_row >= 0 {
                 // screen_row is now used as last-known buffer line (1-indexed)
                 let last_line = placement.screen_row as i64;
@@ -538,7 +572,7 @@ impl BatchRenderer {
         // Newest image → last (bottom) available block.
         let remaining: Vec<usize> = (0..blocks.len()).filter(|i| !used[*i]).collect();
         let mut pending: Vec<usize> = self
-            .kitty_placements
+            .image_placements
             .iter()
             .enumerate()
             .filter(|(_, p)| p.screen_row < 0)
@@ -548,7 +582,7 @@ impl BatchRenderer {
         pending.reverse();
         for pi in pending {
             if let Some(bi) = block_iter.next() {
-                self.kitty_placements[pi].screen_row = blocks[bi].0 as i32;
+                self.image_placements[pi].screen_row = blocks[bi].0 as i32;
             }
         }
 
@@ -556,7 +590,7 @@ impl BatchRenderer {
         env.call("vtermrs--remove-all-kitty-overlays", [])?;
 
         // Create overlays at matched buffer lines (1-indexed, used directly)
-        for placement in &self.kitty_placements {
+        for placement in &self.image_placements {
             if placement.screen_row >= 0 {
                 let buffer_line = placement.screen_row as i64;
                 env.call(
@@ -571,6 +605,12 @@ impl BatchRenderer {
             }
         }
         Ok(())
+    }
+
+    /// Backward-compat alias for `place_image_overlays`.
+    #[inline]
+    fn place_kitty_overlays(&mut self, env: &Env, backend: &dyn VtBackend) -> Result<()> {
+        self.place_image_overlays(env, backend)
     }
 
     /// Rebuild prev_rows cache from current backend state.
@@ -919,7 +959,7 @@ impl BatchRenderer {
             }
 
             self.sb_current = sb_len as i64;
-            // kitty_placements use screen_row (relative to screen start), so
+            // image_placements use screen_row (relative to screen start), so
             // they don't need adjustment when sb_current changes.
             self.linenum = self.sb_current + height;
             self.sb_pending = 0;
@@ -2741,11 +2781,11 @@ impl BatchRenderer {
             self.prev_rows.resize(rows as usize, None);
         }
 
-        // Build set of screen rows covered by kitty image placements.
+        // Build set of screen rows covered by image placements.
         // These rows are skipped in char-diff to prevent delete-region/insert
         // from narrowing the image overlay range.
         let mut protected_rows: std::collections::HashSet<i32> = std::collections::HashSet::new();
-        for placement in &self.kitty_placements {
+        for placement in &self.image_placements {
             let row_end = (placement.screen_row + placement.height).min(rows as i32);
             for r in placement.screen_row..row_end {
                 protected_rows.insert(r);
