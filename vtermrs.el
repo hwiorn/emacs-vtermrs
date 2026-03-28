@@ -1112,6 +1112,7 @@ Returns non-nil if successful."
     (setq vtermrs--render-pending nil
           vtermrs--last-render-time (float-time))
     (let ((inhibit-read-only t)
+          (inhibit-redisplay t)
           (vtermrs--render-in-progress t))
       ;; Poll and handle intercepted events (clipboard, mouse mode, etc.)
       (let ((events (vtermrs--poll-events vtermrs--term)))
@@ -1222,7 +1223,8 @@ Fallback for PGTK where window-size-change-functions may not fire."
     (when (buffer-live-p buf)
       (with-current-buffer buf
         (when vtermrs--term
-          (let ((inhibit-read-only t))
+          (let ((inhibit-read-only t)
+                (inhibit-redisplay t))
             (vtermrs--check-size-change)
             (vtermrs--update-activity-time)
             (vtermrs--write-input vtermrs--term input)
