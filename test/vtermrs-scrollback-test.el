@@ -163,5 +163,46 @@
             (let ((kill-buffer-query-functions nil))
               (kill-buffer buf))))))))
 
+(ert-deftest vtermrs-scrollback-4backends-partial-update-colored-prompt-typing ()
+  "After full redraw with colored Unicode prompt, partial-row typing must not leave stale overlays or shift colors."
+  (dolist (backend vtermrs-test--all-backends)
+    (vtermrs-test--run-with-backend
+     backend
+     (lambda (term)
+       ;; 1. Full redraw with scrollback + colored Unicode prompt on the last row (row 9)
+       (let ((prefix (mapconcat (lambda (i) (format "OUT-%02d\r\n" i))
+                                (number-sequence 0 14)
+                                "")))
+         (vtermrs--write-input term (concat prefix "\x1b[36m❯\x1b[0m 한글 "))
+         (vtermrs--redraw-force term))
+
+       ;; 2. Now type colored text incrementally using partial-row `vtermrs--redraw`
+       (vtermrs--write-input term "\x1b[32m테스트\x1b[0m 끝")
+       (vtermrs--redraw term)
+
+       ;; 3. Verify exact text, exact face alignment (no UTF-8 byte shift, no stale overlays)
+       (goto-char (point-min))
+       (should (search-forward "❯ 한글 테스트 끝" nil t))
+       (let* ((line-start (line-beginning-position))
+              (line-end (line-end-position))
+              (green-start (save-excursion
+                             (goto-char line-start)
+                             (search-forward "테스트" line-end)
+                             (match-beginning 0)))
+              (green-end (+ green-start (length "테스트"))))
+         ;; "한글" (between prompt icon and "테스트") must NOT have any face
+         (let* ((kr-pos (save-excursion
+                          (goto-char line-start)
+                          (search-forward "한글" line-end)
+                          (match-beginning 0)))
+                (kr-ovs (overlays-at kr-pos))
+                (kr-tp (get-text-property kr-pos 'face)))
+           (should-not (or kr-tp (cl-some (lambda (o) (overlay-get o 'face)) kr-ovs))))
+         ;; "테스트" must have face at its exact start AND NOT bleed onto " 끝"
+         (should (or (get-text-property green-start 'face)
+                     (cl-some (lambda (o) (overlay-get o 'face)) (overlays-at green-start))))
+         (should-not (or (get-text-property green-end 'face)
+                         (cl-some (lambda (o) (overlay-get o 'face)) (overlays-at green-end)))))))))
+
 (provide 'vtermrs-scrollback-test)
 ;;; vtermrs-scrollback-test.el ends here

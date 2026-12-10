@@ -619,17 +619,38 @@ impl BatchRenderer {
         env.call("remove-overlays", [])?;
         env.call("insert", [frame.text.as_str().into_lisp(env)?])?;
 
+        // Convert UTF-8 byte offsets from prerender_frame into 1-based Emacs character positions.
+        let mut byte_to_char = vec![0usize; frame.text.len() + 1];
+        let mut char_idx = 0usize;
+        for (b_idx, ch) in frame.text.char_indices() {
+            byte_to_char[b_idx] = char_idx;
+            char_idx += 1;
+            let end_b = b_idx + ch.len_utf8();
+            if end_b <= frame.text.len() {
+                byte_to_char[end_b] = char_idx;
+            }
+        }
+
+        let vtermrs_sym = env.intern("vtermrs")?;
         for (start, end, face_str) in &frame.spans {
             if !face_str.is_empty() {
                 let face = self.parse_face_string(env, face_str)?;
                 if face.is_not_nil() {
-                    let overlay_start = (*start + 1) as i64;
-                    let overlay_end = (*end + 1) as i64;
-                    let overlay = env.call(
-                        "make-overlay",
-                        [overlay_start.into_lisp(env)?, overlay_end.into_lisp(env)?],
-                    )?;
-                    env.call("overlay-put", [overlay, env.intern("face")?, face])?;
+                    let c_start = byte_to_char[(*start).min(frame.text.len())];
+                    let c_end = byte_to_char[(*end).min(frame.text.len())];
+                    if c_end > c_start {
+                        let overlay_start = (c_start + 1) as i64;
+                        let overlay_end = (c_end + 1) as i64;
+                        let overlay = env.call(
+                            "make-overlay",
+                            [overlay_start.into_lisp(env)?, overlay_end.into_lisp(env)?],
+                        )?;
+                        env.call("overlay-put", [overlay, env.intern("face")?, face])?;
+                        env.call(
+                            "overlay-put",
+                            [overlay, vtermrs_sym, true.into_lisp(env)?],
+                        )?;
+                    }
                 }
             }
         }
@@ -778,70 +799,55 @@ impl BatchRenderer {
             return Ok(());
         }
 
+        let vtermrs_sym = env.intern("vtermrs")?;
         for row in start_row..end_row {
             let linenr = self.row_to_linenr(row);
-
-            // Check if linenr is within buffer bounds
-            let max_line: i64 = env
-                .call("line-number-at-pos", [env.call("point-max", [])?])?
-                .into_rust()?;
-            if linenr > max_line {
-                if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open("/tmp/vtermrs-render-error.log")
-                {
-                    use std::io::Write;
-                    let _ = writeln!(
-                        f,
-                        "[ERROR] row={}, linenr={}, max_line={}, sb_current={}",
-                        row, linenr, max_line, self.sb_current
-                    );
-                }
-                continue;
-            }
-
             self.goto_line(env, linenr)?;
 
             let line_start: i64 = env.call("point", [])?.into_rust()?;
             let line_end: i64 = env.call("line-end-position", [])?.into_rust()?;
-            let point_max: i64 = env.call("point-max", [])?.into_rust()?;
 
-            // Clamp to buffer bounds
-            let line_end = line_end.min(point_max);
-
-            if line_start >= point_max {
-                continue;
+            // Clear any stale overlays from prior full redraws (e.g. after find/htop)
+            // as well as existing text properties on this row before replacing its text.
+            if line_end >= line_start {
+                env.call(
+                    "remove-overlays",
+                    [
+                        line_start.into_lisp(env)?,
+                        line_end.into_lisp(env)?,
+                        vtermrs_sym,
+                        true.into_lisp(env)?,
+                    ],
+                )?;
             }
-
-            env.call(
-                "remove-text-properties",
-                [
-                    line_start.into_lisp(env)?,
-                    line_end.into_lisp(env)?,
-                    env.call("list", [env.intern("face")?, env.intern("nil")?])?,
-                ],
-            )?;
-            env.call(
-                "delete-region",
-                [line_start.into_lisp(env)?, line_end.into_lisp(env)?],
-            )?;
+            if line_end > line_start {
+                env.call(
+                    "remove-text-properties",
+                    [
+                        line_start.into_lisp(env)?,
+                        line_end.into_lisp(env)?,
+                        env.call("list", [env.intern("face")?, env.intern("nil")?])?,
+                    ],
+                )?;
+                env.call(
+                    "delete-region",
+                    [line_start.into_lisp(env)?, line_end.into_lisp(env)?],
+                )?;
+            }
 
             let (text, spans) = self.render_row_text_property(backend, row, cols);
             env.call("insert", [text.as_str().into_lisp(env)?])?;
 
+            // Fetch point-max AFTER insert so newly typed text on the last line is never clipped.
+            let new_point_max: i64 = env.call("point-max", [])?.into_rust()?;
             let row_start = line_start as usize;
             for (start, end, fg, bg, attrs) in spans {
                 let face = self.build_face(env, &fg, &bg, &attrs)?;
                 if face.is_not_nil() {
-                    let start_pos = (row_start + start) as i64;
-                    let end_pos = (row_start + end) as i64;
+                    let start_pos = ((row_start + start) as i64).min(new_point_max);
+                    let end_pos = ((row_start + end) as i64).min(new_point_max);
 
-                    // Clamp to buffer bounds
-                    let start_pos = start_pos.min(point_max);
-                    let end_pos = end_pos.min(point_max);
-
-                    if start_pos >= point_max || start_pos >= end_pos {
+                    if start_pos >= end_pos {
                         continue;
                     }
 
@@ -944,7 +950,7 @@ impl BatchRenderer {
                         cell.chars[i]
                     };
                     text.push(ch);
-                    pos += ch.len_utf8();
+                    pos += 1;
                     if i == 0 && ch.width().unwrap_or(1) > 1 {
                         skip_next = true;
                     }
