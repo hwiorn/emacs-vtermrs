@@ -159,10 +159,14 @@ enum Commands {
 #[serde(tag = "type")]
 enum ClientMessage {
     Create {
+        #[serde(default)]
         name: Option<String>,
         shell: String,
+        #[serde(default)]
         args: Vec<String>,
+        #[serde(default)]
         cwd: String,
+        #[serde(default)]
         env: HashMap<String, String>,
         rows: u16,
         cols: u16,
@@ -171,10 +175,12 @@ enum ClientMessage {
     },
     Attach {
         session_id: String,
+        #[serde(default)]
         force: bool,
     },
     AttachBinary {
         session_id: String,
+        #[serde(default)]
         force: bool,
     },
     Detach {
@@ -529,6 +535,7 @@ struct Session {
     scrollback: Arc<parking_lot::Mutex<RingScrollback>>,
     pending_events: Arc<parking_lot::Mutex<Vec<TermEvent>>>,
     row_hashes: Arc<RowHashCache>,
+    binary_row_hashes: Arc<RowHashCache>,
     #[allow(dead_code)]
     pty_cmd_tx: Sender<PtyCommand>,
     shutdown: Arc<AtomicBool>,
@@ -596,6 +603,7 @@ impl Session {
             scrollback: Arc::new(parking_lot::Mutex::new(RingScrollback::new(10000))),
             pending_events: Arc::new(parking_lot::Mutex::new(Vec::new())),
             row_hashes: Arc::new(RowHashCache::new(rows as usize)),
+            binary_row_hashes: Arc::new(RowHashCache::new(rows as usize)),
             pty_cmd_tx,
             shutdown: Arc::new(AtomicBool::new(false)),
             backend_type,
@@ -629,7 +637,8 @@ impl Session {
             .context("Failed to resize PTY")?;
 
         self.backend.write().resize(rows, cols)?;
-        self.row_hashes.clear_all();
+        self.row_hashes = Arc::new(RowHashCache::new(rows as usize));
+        self.binary_row_hashes = Arc::new(RowHashCache::new(rows as usize));
 
         Ok(())
     }
@@ -714,10 +723,10 @@ impl Session {
                 .collect();
 
             let new_hash = hash_binary_row(&cells);
-            let old_hash = self.row_hashes.get(row_idx as usize);
+            let old_hash = self.binary_row_hashes.get(row_idx as usize);
 
             if force_full || new_hash != old_hash {
-                self.row_hashes.set(row_idx as usize, new_hash);
+                self.binary_row_hashes.set(row_idx as usize, new_hash);
                 changed_rows.push(BinaryRowData {
                     index: row_idx,
                     hash: new_hash,
@@ -777,7 +786,7 @@ type Sessions = Arc<parking_lot::RwLock<HashMap<String, Session>>>;
 struct Server {
     sessions: Sessions,
     socket_path: PathBuf,
-    next_id: AtomicU64,
+    next_id: Arc<AtomicU64>,
     default_backend: BackendType,
 }
 
@@ -786,7 +795,7 @@ impl Server {
         Self {
             sessions: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             socket_path,
-            next_id: AtomicU64::new(0),
+            next_id: Arc::new(AtomicU64::new(0)),
             default_backend,
         }
     }
@@ -840,12 +849,13 @@ impl Server {
                         let data = &buf[..n];
                         coalesce_buf.extend_from_slice(data);
 
+                        // Always emit a frame on each PTY read return so the final frame
+                        // (e.g., shell prompt after command output) is never dropped before
+                        // blocking on the next pty_reader.read().
                         let now = std::time::Instant::now();
-                        let should_send_frame = now.duration_since(last_frame_time)
-                            >= FRAME_INTERVAL
-                            || coalesce_buf.len() >= 16384;
+                        let _ = FRAME_INTERVAL;
 
-                        let (raw_msg, frame_msg) = {
+                        let (raw_msg, frame_msg, binary_frame) = {
                             let sessions_lock = sessions.read();
                             if let Some(session) = sessions_lock.get(&session_id) {
                                 if let Err(e) = session.process_pty_output(&coalesce_buf) {
@@ -856,7 +866,11 @@ impl Server {
                                     data: coalesce_buf.clone(),
                                 };
 
-                                let frame = if should_send_frame {
+                                let has_frame = session
+                                    .attached_clients
+                                    .iter()
+                                    .any(|c| c.mode == ClientMode::Frame);
+                                let frame = if has_frame {
                                     let f = session.get_frame(false);
                                     let events = session.drain_events();
                                     Some(ServerMessage::Frame { frame: f, events })
@@ -864,9 +878,19 @@ impl Server {
                                     None
                                 };
 
-                                (Some(raw), frame)
+                                let has_binary = session
+                                    .attached_clients
+                                    .iter()
+                                    .any(|c| c.mode == ClientMode::FrameBinary);
+                                let bframe = if has_binary {
+                                    Some(session.get_binary_frame(false))
+                                } else {
+                                    None
+                                };
+
+                                (Some(raw), frame, bframe)
                             } else {
-                                (None, None)
+                                (None, None, None)
                             }
                         };
 
@@ -881,22 +905,18 @@ impl Server {
                             );
                         }
 
-                        if should_send_frame {
-                            last_frame_time = now;
-                            if let Some(msg) = frame_msg {
-                                broadcast_to_session(
-                                    &sessions,
-                                    &session_id,
-                                    &msg,
-                                    Some(ClientMode::Frame),
-                                );
-                            }
-                            let sessions_lock = sessions.read();
-                            if let Some(session) = sessions_lock.get(&session_id) {
-                                let binary_frame = session.get_binary_frame(false);
-                                drop(sessions_lock);
-                                broadcast_binary_frame(&sessions, &session_id, &binary_frame);
-                            }
+                        last_frame_time = now;
+                        let _ = last_frame_time;
+                        if let Some(msg) = frame_msg {
+                            broadcast_to_session(
+                                &sessions,
+                                &session_id,
+                                &msg,
+                                Some(ClientMode::Frame),
+                            );
+                        }
+                        if let Some(bf) = binary_frame {
+                            broadcast_binary_frame(&sessions, &session_id, &bf);
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1260,13 +1280,14 @@ impl Server {
                 Ok(stream) => {
                     let sessions = Arc::clone(&self.sessions);
                     let socket_path = self.socket_path.clone();
+                    let next_id = Arc::clone(&self.next_id);
                     let default_backend = self.default_backend;
 
                     thread::spawn(move || {
                         let server = Server {
                             sessions,
                             socket_path,
-                            next_id: AtomicU64::new(0),
+                            next_id,
                             default_backend,
                         };
                         if let Err(e) = server.handle_client(stream) {

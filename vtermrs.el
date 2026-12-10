@@ -1024,26 +1024,26 @@ Returns non-nil if successful."
 Returns a string suitable for sending to the terminal."
   (let ((result nil))
     (cond
-     ;; Special keys
-     ((string= key "RET") (setq result "\r"))
-     ((string= key "TAB") (setq result "\t"))
-     ((string= key "ESC") (setq result "\e"))
-     ((string= key "DEL") (setq result "\177"))
-     ((string= key "backspace") (setq result "\177"))
-     ((string= key "SPC") (setq result " "))
-     ;; Arrow keys
-     ((string= key "up") (setq result "\e[A"))
-     ((string= key "down") (setq result "\e[B"))
-     ((string= key "right") (setq result "\e[C"))
-     ((string= key "left") (setq result "\e[D"))
-     ((string= key "home") (setq result "\e[H"))
-     ((string= key "end") (setq result "\e[F"))
-     ((string= key "prior") (setq result "\e[5~"))  ; Page Up
-     ((string= key "next") (setq result "\e[6~"))   ; Page Down
-     ((string= key "insert") (setq result "\e[2~"))
-     ((string= key "delete") (setq result "\e[3~"))
-     ;; Function keys
-     ((string-match "^f\\([0-9]+\\)$" key)
+     ;; Special keys (support both Emacs angle-bracket names and short names)
+     ((member key '("RET" "<return>")) (setq result "\r"))
+     ((member key '("TAB" "<tab>")) (setq result (if shift "\e[Z" "\t")))
+     ((member key '("<backtab>" "<iso-lefttab>")) (setq result "\e[Z"))
+     ((member key '("ESC" "<escape>")) (setq result "\e"))
+     ((member key '("DEL" "backspace" "<backspace>")) (setq result "\177"))
+     ((string= key "SPC") (setq result (if ctrl "\0" " ")))
+     ;; Arrow & navigation keys
+     ((member key '("up" "<up>")) (setq result "\e[A"))
+     ((member key '("down" "<down>")) (setq result "\e[B"))
+     ((member key '("right" "<right>")) (setq result "\e[C"))
+     ((member key '("left" "<left>")) (setq result "\e[D"))
+     ((member key '("home" "<home>")) (setq result "\e[H"))
+     ((member key '("end" "<end>")) (setq result "\e[F"))
+     ((member key '("prior" "<prior>")) (setq result "\e[5~"))  ; Page Up
+     ((member key '("next" "<next>")) (setq result "\e[6~"))   ; Page Down
+     ((member key '("insert" "<insert>")) (setq result "\e[2~"))
+     ((member key '("delete" "<delete>")) (setq result "\e[3~"))
+     ;; Function keys (f1..f12 or <f1>..<f12>)
+     ((string-match "^<?f\\([0-9]+\\)>?$" key)
       (let ((n (string-to-number (match-string 1 key))))
         (setq result (pcase n
                        (1 "\eOP") (2 "\eOQ") (3 "\eOR") (4 "\eOS")
@@ -1130,14 +1130,14 @@ Returns a list like: ((\"m\" shift meta ctrl))."
 (defun vtermrs--self-insert ()
   "Send invoking key to terminal."
   (interactive)
-  (when vtermrs--term
+  (when (or vtermrs--term (bound-and-true-p vtermrs--server-mode))
     (dolist (key (vtermrs--translate-event-to-args last-command-event))
       (apply #'vtermrs-send-key key))))
 
 (defun vtermrs--self-insert-meta ()
   "Send invoking key with meta to terminal."
   (interactive)
-  (when vtermrs--term
+  (when (or vtermrs--term (bound-and-true-p vtermrs--server-mode))
     (dolist (key (vtermrs--translate-event-to-args last-command-event :meta))
       (apply #'vtermrs-send-key key))))
 
@@ -2119,20 +2119,28 @@ a local Rust term handle. The buffer receives pre-rendered Frame data."
                                                   (force . :json-false)))
                                    "\n")))))
 
+(defvar-local vtermrs--server-pending-output ""
+  "Incomplete line buffer for Unix socket JSON stream from vtermrs server.")
+
 (defun vtermrs--server-filter (proc output)
   "Process filter for server connection.
-PROC is the network process, OUTPUT is the received data."
-  (when-let ((buf (process-buffer proc)))
+PROC is the network process, OUTPUT is the received data.
+Buffers partial socket reads so split JSON lines are never dropped."
+  (when-let* ((buf (process-buffer proc)))
     (when (buffer-live-p buf)
       (with-current-buffer buf
-        (let ((lines (split-string output "\n" t)))
-          (dolist (line lines)
-            (condition-case err
-                (let ((msg (json-read-from-string line)))
-                  (vtermrs--server-handle-message msg))
-              (error
-               (message "vtermrs: Failed to parse server message: %s" 
-                        (error-message-string err))))))))))
+        (let* ((combined (concat (or vtermrs--server-pending-output "") output))
+               (parts (split-string combined "\n"))
+               (complete-lines (butlast parts)))
+          (setq vtermrs--server-pending-output (car (last parts)))
+          (dolist (line complete-lines)
+            (when (> (length line) 0)
+              (condition-case err
+                  (let ((msg (json-read-from-string line)))
+                    (vtermrs--server-handle-message msg))
+                (error
+                 (message "vtermrs: Failed to parse server message: %s"
+                          (error-message-string err)))))))))))
 
 (defun vtermrs--server-handle-message (msg)
   "Handle a message MSG from the vtermrs server."
@@ -2235,24 +2243,27 @@ Handles both old format (fg/bg/attrs) and new compact format (f/b/a)."
     (apply #'append face-props)))
 
 (defun vtermrs--server-render-row (row-cells)
-  "Render ROW-CELLS to a propertized string.
-Handles both old format (char) and new compact format (c)."
+  "Render ROW-CELLS (vector or list) to a propertized string.
+Handles both old format (char) and new compact format (c), skipping width-0 continuation cells."
   (let ((result "")
         (current-text "")
-        (current-face nil))
-    (dolist (cell row-cells)
-      (let ((char (or (cdr (assoc 'c cell)) (cdr (assoc 'char cell))))
-            (face (vtermrs--server-cell-to-face cell)))
-        (when (and current-text (not (equal face current-face)))
-          (when (> (length current-text) 0)
-            (setq result (concat result
-                                 (if current-face
-                                     (propertize current-text 'face current-face)
-                                   current-text))))
-          (setq current-text "")
-          (setq current-face face))
-        (setq current-text (concat current-text (or char " ")))
-        (setq current-face face)))
+        (current-face nil)
+        (cells-list (if (vectorp row-cells) (append row-cells nil) row-cells)))
+    (dolist (cell cells-list)
+      (let ((width (or (cdr (assoc 'w cell)) 1)))
+        (unless (= width 0)
+          (let ((char (or (cdr (assoc 'c cell)) (cdr (assoc 'char cell))))
+                (face (vtermrs--server-cell-to-face cell)))
+            (when (and current-text (not (equal face current-face)))
+              (when (> (length current-text) 0)
+                (setq result (concat result
+                                     (if current-face
+                                         (propertize current-text 'face current-face)
+                                       current-text))))
+              (setq current-text "")
+              (setq current-face face))
+            (setq current-text (concat current-text (or char " ")))
+            (setq current-face face)))))
     (when (> (length current-text) 0)
       (setq result (concat result
                            (if current-face
@@ -2314,7 +2325,10 @@ Supports diff-based updates: only changed rows are sent."
                     (puthash row-idx rendered vtermrs--server-row-cache)
                     (save-excursion
                       (goto-char (point-min))
-                      (forward-line row-idx)
+                      (let ((rem (forward-line row-idx)))
+                        (when (> rem 0)
+                          (goto-char (point-max))
+                          (insert (make-string rem ?\n))))
                       (let ((line-start (point))
                             (line-end (line-end-position)))
                         (delete-region line-start line-end)
@@ -2591,12 +2605,13 @@ This bypasses server detection and always uses the Rust module directly."
 
 (defun vtermrs--resize-to-window ()
   "Resize terminal to current window size."
-  (when vtermrs--term
+  (when (or vtermrs--term (bound-and-true-p vtermrs--server-mode))
     (let ((height (max (window-body-height) 1))
           (width (max (window-body-width) 1)))
       (if (bound-and-true-p vtermrs--server-mode)
           (progn
-            (vtermrs--set-size vtermrs--term height width)
+            (when vtermrs--term
+              (vtermrs--set-size vtermrs--term height width))
             (vtermrs--server-send-resize height width))
         (when (and vtermrs--process (process-live-p vtermrs--process))
           (set-process-window-size vtermrs--process height width)

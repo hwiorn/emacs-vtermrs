@@ -1,0 +1,124 @@
+;;; vtermrs-server-e2e.el --- Live E2E test for vtermrs daemon & Emacs server mode -*- lexical-binding: t; -*-
+
+(require 'vtermrs)
+
+(defun vtermrs-server-e2e--rpc (sock payload)
+  "Send JSON PAYLOAD to Unix socket SOCK and return parsed JSON response."
+  (let* ((resp-str "")
+         (done nil)
+         (proc (make-network-process
+                :name "vtermrs-e2e-rpc"
+                :family 'local
+                :service sock
+                :coding 'utf-8-unix
+                :filter (lambda (_p out)
+                          (setq resp-str (concat resp-str out))
+                          (when (string-match-p "\n" resp-str)
+                            (setq done t))))))
+    (unwind-protect
+        (progn
+          (process-send-string proc (concat (json-encode payload) "\n"))
+          (let ((deadline (+ (float-time) 3.0)))
+            (while (and (not done) (< (float-time) deadline))
+              (accept-process-output proc 0.05)))
+          (unless done
+            (error "RPC timeout for %S" payload))
+          (json-read-from-string (car (split-string resp-str "\n" t))))
+      (when (process-live-p proc)
+        (delete-process proc)))))
+
+(defun vtermrs-server-e2e-run (sock)
+  "Run live E2E verification against a running vtermrs server at SOCK."
+  (setq vtermrs-server-socket sock)
+  (setq vtermrs-shell "/bin/sh")
+  ;; 1. Two concurrent session creations must receive distinct session IDs (no collision on "0")
+  (let* ((resp1 (vtermrs-server-e2e--rpc sock '((type . "Create") (rows . 24) (cols . 80) (shell . "/bin/sh") (cwd . "/tmp"))))
+         (resp2 (vtermrs-server-e2e--rpc sock '((type . "Create") (rows . 24) (cols . 80) (shell . "/bin/sh") (cwd . "/tmp"))))
+         (id1 (cdr (assoc 'session_id resp1)))
+         (id2 (cdr (assoc 'session_id resp2))))
+    (unless (and id1 id2 (not (string= id1 id2)))
+      (error "Session ID collision! resp1=%S resp2=%S" resp1 resp2))
+    (message "[PASS] 1. Concurrent session IDs unique: id1=%S id2=%S" id1 id2)
+
+    ;; Kill second session, attach Frame mode to first session
+    (vtermrs-server-e2e--rpc sock `((type . "Kill") (session_id . ,id2)))
+
+    ;; 2. Attach in Frame mode from Emacs and verify input, Korean, backspace, resize
+    (let ((buf (generate-new-buffer "*vtermrs-server-e2e*")))
+      (with-current-buffer buf
+        (vtermrs-mode)
+        (setq vtermrs--server-mode t
+              vtermrs--session-id id1
+              vtermrs--server-pending-output "")
+        (let ((proc (make-network-process
+                     :name "vtermrs-server-e2e"
+                     :buffer buf
+                     :family 'local
+                     :service sock
+                     :coding 'utf-8-unix
+                     :filter #'vtermrs--server-filter
+                     :sentinel #'vtermrs--server-sentinel)))
+          (setq vtermrs--server-process proc)
+          (process-send-string proc
+                               (concat (json-encode `((type . "Attach")
+                                                      (session_id . ,id1)
+                                                      (mode . "Frame")
+                                                      (force . :json-false)))
+                                       "\n"))
+          (accept-process-output proc 0.3)
+
+          ;; 2a. Echo + Korean UTF-8
+          (vtermrs-send-string "echo SERVER_E2E_OK 한글서버OK\n")
+          (let ((deadline (+ (float-time) 3.0)) (found nil))
+            (while (and (not found) (< (float-time) deadline))
+              (accept-process-output proc 0.05)
+              (when (string-match-p "SERVER_E2E_OK 한글서버OK"
+                                    (buffer-substring-no-properties (point-min) (point-max)))
+                (setq found t)))
+            (unless found
+              (error "Server Frame mode did not receive echo! Buffer:\n%s" (buffer-string))))
+          (message "[PASS] 2. Server Frame mode input->output + Korean rendered")
+
+          ;; 2b. <backspace> and <return> key translation in server mode
+          (vtermrs-send-string "echo xy")
+          (vtermrs-send-key "<backspace>" nil nil nil)
+          (vtermrs-send-string "z_BS_SERVER")
+          (vtermrs-send-key "<return>" nil nil nil)
+          (let ((deadline (+ (float-time) 3.0)) (found nil))
+            (while (and (not found) (< (float-time) deadline))
+              (accept-process-output proc 0.05)
+              (when (string-match-p "xz_BS_SERVER"
+                                    (buffer-substring-no-properties (point-min) (point-max)))
+                (setq found t)))
+            (unless found
+              (error "Server mode <backspace>/<return> failed! Buffer:\n%s" (buffer-string))))
+          (message "[PASS] 3. Server mode <backspace>/<return> key translation works")
+
+          ;; 2c. Resize 30x100 -> stty size inside server PTY
+          (vtermrs--server-send-resize 30 100)
+          (accept-process-output proc 0.1)
+          (vtermrs-send-string "stty size\n")
+          (let ((deadline (+ (float-time) 3.0)) (found nil))
+            (while (and (not found) (< (float-time) deadline))
+              (accept-process-output proc 0.05)
+              (when (string-match-p "30 100"
+                                    (buffer-substring-no-properties (point-min) (point-max)))
+                (setq found t)))
+            (unless found
+              (error "Server mode resize 30x100 failed! Buffer:\n%s" (buffer-string))))
+          (message "[PASS] 4. Server mode resize (30x100) reflected in PTY stty size")
+
+          (delete-process proc)))
+      (let ((kill-buffer-query-functions nil))
+        (kill-buffer buf)))
+
+    ;; 3. Kill session and verify List is empty
+    (vtermrs-server-e2e--rpc sock `((type . "Kill") (session_id . ,id1)))
+    (let* ((list-resp (vtermrs-server-e2e--rpc sock '((type . "List"))))
+           (sessions (cdr (assoc 'sessions list-resp))))
+      (unless (= (length sessions) 0)
+        (error "Expected 0 sessions after Kill, got %S" sessions))
+      (message "[PASS] 5. Session Kill + List verified (0 remaining)"))))
+
+(provide 'vtermrs-server-e2e)
+;;; vtermrs-server-e2e.el ends here
