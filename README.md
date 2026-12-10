@@ -38,7 +38,7 @@
 - **Zero-Overlay Batched Emacs Renderer**:
   - 100% `put-text-property` (no `make-overlay` overhead) with batched single `delete-region` + `insert`
   - `xxh3_64` SIMD row hashing, 144fps PTY frame coalescing, and 0ms terminal query (`CPR`/`DA1`) flush
-  - **2,600 – 6,000+ FPS** full 24×80 UTF-8/color rendering and **57,000 – 73,000+ FPS** incremental typing in Emacs 31
+  - **1,950 – 2,680+ FPS** full 24×80 multi-color CJK + ASCII rendering and **38,800 – 55,900+ FPS** incremental 1-row typing in Emacs 31
 - **O(1) Tiered Ring-Buffer & `zstd` Scrollback Compression**: Hot tier (1,024 recent lines uncompressed for O(1) access) + Cold tier (256-line `zstd` level-3 compressed blocks with O(1) head-offset eviction & 1-block decode cache — up to **94× / -98.9%** cold-tier memory reduction); full wide-char (CJK/Hangul/emoji) and color preservation
 - **Modern Terminal Protocols**: OSC 0/1/2/4/7/8/10–12/52/133/1337, Kitty Graphics & Keyboard, Sixel, DEC Mouse 1000/1002/1003/1006
 - **Persistent Session Server & TRAMP**: Sessions survive Emacs restarts/crashes via Unix socket IPC and SSH tunneling
@@ -89,12 +89,14 @@ Switch backends at any time via `vtermrs-backend` (`'libvtermrs`, `'ghostty`, `'
 
 ### Platform Compatibility
 
-| Backend | macOS (arm64/x64) | Linux (x64/arm64) | Windows (x64/arm64) | Notes |
+| Backend | macOS (arm64/x64) | Linux (x64/arm64) | Windows (x64/arm64)¹ | Notes |
 |---|:---:|:---:|:---:|---|
 | **`libvtermrs`** | ✅ | ✅ | ✅ | Pure Rust port of libvterm (NEON/SSE2 SIMD) |
 | **`ghostty`** | ✅ | ✅ | ✅ | Official `ghostty-vt` 0.9 (`libghostty-vt` 1.0 prebuilt) |
 | **`wezterm`** | ✅ | ✅ | ✅ | Pure Rust (`tattoy-wezterm-term`) |
 | **`alacritty`** | ✅ | ✅ | ✅ | Pure Rust (`alacritty_terminal` 0.26) |
+
+> **¹ Windows note:** All 4 VT backends are compiled and bundled in the Windows (`x86_64` / `aarch64`) prebuilt dynamic module via CI. However, Windows interactive PTY (ConPTY) and Unix-socket session server IPC are still experimental compared to macOS/Linux.
 
 ---
 
@@ -102,14 +104,16 @@ Switch backends at any time via `vtermrs-backend` (`'libvtermrs`, `'ghostty`, `'
 
 Measured on Apple Silicon with `--release` (`./target/release/backend_bench` and GNU Emacs 31.1).
 
-### Live Emacs 31.1 Buffer Rendering (24×80 Colored Korean + ASCII)
+### Live Emacs 31.1 Buffer Rendering (24×80 Colored CJK + ASCII)
+
+Measured via `vtermrs--redraw-diff` with every row updated per frame (RGB + bold Korean `한글` + Japanese `日本語` + Chinese `中文测试` + ASCII):
 
 | Backend | Full 24×80 Frame | Incremental Typing (1-Row Update) |
 |---|---:|---:|
-| **alacritty** | **6,062 FPS** (0.16 ms/frame) | **73,432 FPS** (0.01 ms/frame) |
-| **wezterm** | **5,111 FPS** (0.20 ms/frame) | **66,305 FPS** (0.02 ms/frame) |
-| **ghostty** | **4,154 FPS** (0.24 ms/frame) | **61,433 FPS** (0.02 ms/frame) |
-| **libvtermrs** | **2,617 FPS** (0.38 ms/frame) | **57,876 FPS** (0.02 ms/frame) |
+| **alacritty** | **2,679 FPS** (0.37 ms/frame) | **55,982 FPS** (0.02 ms/frame) |
+| **wezterm** | **2,316 FPS** (0.43 ms/frame) | **50,544 FPS** (0.02 ms/frame) |
+| **ghostty** | **2,277 FPS** (0.44 ms/frame) | **49,670 FPS** (0.02 ms/frame) |
+| **libvtermrs** | **1,955 FPS** (0.51 ms/frame) | **38,851 FPS** (0.03 ms/frame) |
 
 ### Pure VT Backend Throughput (`--release`, `./target/release/backend_bench`)
 
