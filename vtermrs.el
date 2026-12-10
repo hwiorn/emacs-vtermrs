@@ -4,7 +4,7 @@
 ;; Version: 0.1.0
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: terminals
-;; URL: https://github.com/user/emacs-vtermrs
+;; URL: https://github.com/hwiorn/emacs-vtermrs
 
 ;;; Commentary:
 
@@ -37,11 +37,21 @@
 (defconst vtermrs-module-name "vtermrs-module"
   "Name of the vtermrs dynamic module.")
 
-(defconst vtermrs-github-repo "user/emacs-vtermrs"
-  "GitHub repository for vtermrs releases.")
+(defcustom vtermrs-github-repo "hwiorn/emacs-vtermrs"
+  "GitHub repository (OWNER/REPO) for vtermrs prebuilt releases."
+  :type 'string
+  :group 'vtermrs)
 
-(defconst vtermrs-version "0.1.0"
-  "Current vtermrs version.")
+(defcustom vtermrs-version "0.1.0"
+  "Release version tag (without leading `v') or \"latest\" for prebuilt downloads."
+  :type 'string
+  :group 'vtermrs)
+
+(defcustom vtermrs-github-token nil
+  "Optional GitHub token (or env `VTERMRS_GITHUB_TOKEN' / `GITHUB_TOKEN') for downloading
+prebuilt binaries from private repositories."
+  :type '(choice (const :tag "None" nil) string)
+  :group 'vtermrs)
 
 (defvar vtermrs--module-loaded nil
   "Non-nil if the vtermrs module has been loaded.")
@@ -65,7 +75,7 @@ Used for both local and remote installations."
   :group 'vtermrs)
 
 (defcustom vtermrs-compile-features
-  '("backend-libvtermrs" "backend-wezterm" "backend-alacritty")
+  '("backend-libvtermrs" "backend-wezterm" "backend-ghostty" "backend-alacritty")
   "Cargo features to enable when compiling vtermrs module."
   :type '(repeat string)
   :group 'vtermrs)
@@ -105,34 +115,58 @@ Returns the path to the module or nil if not found."
                       (expand-file-name (concat "target/debug/libemacs_vtermrs" ext) vtermrs--source-dir))))
     (cl-find-if #'file-exists-p candidates)))
 
+(defun vtermrs--release-download-base-url ()
+  "Return GitHub release download base URL for `vtermrs-version'."
+  (if (or (null vtermrs-version)
+          (string= vtermrs-version "latest"))
+      (format "https://github.com/%s/releases/latest/download" vtermrs-github-repo)
+    (format "https://github.com/%s/releases/download/v%s"
+            vtermrs-github-repo vtermrs-version)))
+
 (defun vtermrs--download-url (artifact)
-  "Return download URL for ARTIFACT (module or server)."
+  "Return download URL for ARTIFACT (\"vtermrs-module\" or \"vtermrs\")."
   (let* ((info (vtermrs--system-info))
          (os (car info))
-         (arch (cdr info)))
+         (arch (cdr info))
+         (ext (cond
+               ((string= artifact "vtermrs-module") (vtermrs--module-extension))
+               ((string= os "windows") ".exe")
+               (t ""))))
     (unless (and os arch)
       (error "Unsupported system: %s" system-configuration))
-    (format "https://github.com/%s/releases/download/v%s/%s-%s-%s%s"
-            vtermrs-github-repo
-            vtermrs-version
+    (format "%s/%s-%s-%s%s"
+            (vtermrs--release-download-base-url)
             artifact
             os
             arch
-            (if (string= artifact "vtermrs-module")
-                (vtermrs--module-extension)
-              ""))))
+            ext)))
 
 (defun vtermrs--download-file (url dest &optional callback)
-  "Download file from URL to DEST.
+  "Download file from URL to DEST, verifying file size and permissions.
 If CALLBACK is provided, call it with (success . message) when done."
   (make-directory (file-name-directory dest) t)
-  (let ((temp-file (make-temp-file "vtermrs-download")))
-    (url-copy-file url temp-file t)
-    (rename-file temp-file dest t)
-    (when (string-suffix-p ".so" dest)
-      (set-file-modes dest #o755))
-    (when callback
-      (funcall callback (cons t (format "Downloaded to %s" dest))))))
+  (let* ((temp-file (make-temp-file "vtermrs-download"))
+         (token (or vtermrs-github-token
+                    (getenv "VTERMRS_GITHUB_TOKEN")
+                    (getenv "GITHUB_TOKEN")))
+         (url-request-extra-headers
+          (if token
+              `(("Authorization" . ,(format "Bearer %s" token))
+                ("Accept" . "application/octet-stream"))
+            '(("Accept" . "application/octet-stream")))))
+    (unwind-protect
+        (progn
+          (url-copy-file url temp-file t)
+          (unless (and (file-exists-p temp-file)
+                       (> (file-attribute-size (file-attributes temp-file)) 1024))
+            (error "Downloaded file from %s is empty or invalid" url))
+          (rename-file temp-file dest t)
+          (unless (eq system-type 'windows-nt)
+            (set-file-modes dest #o755))
+          (when callback
+            (funcall callback (cons t (format "Downloaded to %s" dest)))))
+      (when (file-exists-p temp-file)
+        (delete-file temp-file)))))
 
 (defun vtermrs--compile-module ()
   "Compile vtermrs module using Cargo."
@@ -285,14 +319,15 @@ If REMOTE is non-nil, detect remote system info."
                    (vtermrs--remote-system-info)
                  (vtermrs--system-info)))
          (os (car info))
-         (arch (cdr info)))
+         (arch (cdr info))
+         (ext (if (string= os "windows") ".exe" "")))
     (unless (and os arch)
       (error "Cannot detect system type%s" (if remote " on remote host" "")))
-    (format "https://github.com/%s/releases/download/v%s/vtermrs-%s-%s"
-            vtermrs-github-repo
-            vtermrs-version
+    (format "%s/vtermrs-%s-%s%s"
+            (vtermrs--release-download-base-url)
             os
-            arch)))
+            arch
+            ext)))
 
 ;;;###autoload
 (defun vtermrs-install-server (&optional remote-dir)
