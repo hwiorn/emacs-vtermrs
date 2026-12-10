@@ -1,5 +1,6 @@
 mod backend_conformance;
 mod backend_scrollback;
+mod backend_scrollback_edge_cases;
 mod libvterm_compat;
 mod ls_downloads_test;
 mod renderer_integration;

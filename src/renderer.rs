@@ -284,14 +284,31 @@ impl BatchRenderer {
         let cursor = backend.get_cursor();
 
         let just_initialized = if !self.initialized {
-            self.linenum = height;
-            self.sb_current = 0;
-            env.call("erase-buffer", [])?;
-            env.call("remove-overlays", [])?;
-            self.refresh_lines(env, backend, 0, height as i32, cols)?;
             self.initialized = true;
-            self.sb_window_start = 0;
-            self.sb_window_limit = 0;
+            if !self.alt_screen && !scrollback.is_empty() {
+                let full_damage = DamageRegion {
+                    start_row: 0,
+                    end_row: height as u16,
+                    is_full_redraw: true,
+                };
+                self.refresh_screen_with_scrollback(
+                    env,
+                    backend,
+                    scrollback,
+                    &full_damage,
+                    height,
+                    cols,
+                )?;
+            } else {
+                self.linenum = height;
+                self.sb_current = 0;
+                self.sb_pending = 0;
+                env.call("erase-buffer", [])?;
+                env.call("remove-overlays", [])?;
+                self.refresh_lines(env, backend, 0, height as i32, cols)?;
+                self.sb_window_start = 0;
+                self.sb_window_limit = 0;
+            }
             true
         } else {
             false
