@@ -1991,6 +1991,7 @@ This tests the elisp logic, not actual redisplay behavior."
 (ert-deftest vtermrs-install-functions-exist ()
   "Test that installation functions are defined."
   (should (fboundp 'vtermrs-download-module))
+  (should (fboundp 'vtermrs-download-module-and-server))
   (should (fboundp 'vtermrs-compile-module))
   (should (fboundp 'vtermrs-install-server))
   (should (fboundp 'vtermrs-start-server))
@@ -2000,6 +2001,36 @@ This tests the elisp logic, not actual redisplay behavior."
   (should (fboundp 'vtermrs--compile-module))
   (should (fboundp 'vtermrs--download-file))
   (should (fboundp 'vtermrs--install-server-remote)))
+
+(ert-deftest vtermrs-download-module-and-server-downloads-both ()
+  "Test that `vtermrs-download-module-and-server' downloads both module and server."
+  (should (commandp 'vtermrs-download-module-and-server))
+  (let* ((tmp-mod-dir (make-temp-file "vtermrs-mod-" t))
+         (tmp-srv-dir (make-temp-file "vtermrs-srv-" t))
+         (vtermrs-install-dir tmp-mod-dir)
+         (vtermrs-server-install-dir tmp-srv-dir)
+         (downloads nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'vtermrs--tramp-remote-p) (lambda () nil))
+                  ((symbol-function 'vtermrs--download-file)
+                   (lambda (url dest)
+                     (push (cons url dest) downloads)
+                     (with-temp-file dest (insert "stub")))))
+          (vtermrs-download-module-and-server)
+          (setq downloads (nreverse downloads))
+          (should (= (length downloads) 2))
+          ;; 1st download: dynamic module into vtermrs-install-dir
+          (should (string-match-p "/vtermrs-module-" (caar downloads)))
+          (should (equal (cdar downloads)
+                         (expand-file-name
+                          (concat "vtermrs-module" (vtermrs--module-extension))
+                          tmp-mod-dir)))
+          ;; 2nd download: server binary into vtermrs-server-install-dir
+          (should (string-match-p "/vtermrs-\\(linux\\|macos\\|windows\\)-" (caadr downloads)))
+          (should (equal (cdadr downloads)
+                         (expand-file-name (vtermrs--server-binary-name) tmp-srv-dir))))
+      (delete-directory tmp-mod-dir t)
+      (delete-directory tmp-srv-dir t))))
 
 (ert-deftest vtermrs-install-customization-options ()
   "Test installation customization options exist."

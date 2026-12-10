@@ -54,10 +54,9 @@
 (add-to-list 'load-path "/path/to/emacs-vtermrs")
 (require 'vtermrs)
 
-;; Download the prebuilt dynamic module for your platform (macOS/Linux/Windows)
-;; M-x vtermrs-download-module
-;; (Optional) Download the standalone session server binary
-;; M-x vtermrs-install-server
+;; Download both the prebuilt dynamic module and standalone session server binary
+;; M-x vtermrs-download-module-and-server
+;; (Or individually: M-x vtermrs-download-module / M-x vtermrs-install-server)
 
 ;; Start a terminal
 ;; M-x vtermrs
@@ -187,9 +186,10 @@ Measured via `vtermrs--redraw-diff` with every row updated per frame (RGB + bold
 
 ### Prebuilt Binary Commands
 
-- `M-x vtermrs-download-module` — Download prebuilt Emacs module from GitHub Releases
+- `M-x vtermrs-download-module-and-server` — Download both prebuilt Emacs module and `vtermrs` server binary in one step
+- `M-x vtermrs-download-module` — Download prebuilt Emacs module only from GitHub Releases
 - `M-x vtermrs-compile-module` — Compile module locally with `cargo`
-- `M-x vtermrs-install-server` — Download `vtermrs` server binary (local or remote over TRAMP)
+- `M-x vtermrs-install-server` — Download `vtermrs` server binary only (local or remote over TRAMP)
 - `M-x vtermrs-start-server` / `M-x vtermrs-start-remote-server` — Start local or remote session daemon
 
 ---
@@ -225,7 +225,7 @@ Explicit commands: `M-x vtermrs-direct`, `M-x vtermrs-session-server`, `M-x vter
 # Rust unit tests (1,178 passed, 0 failed — 4-backend conformance, scrollback edge cases, zstd compression)
 cargo test --lib -- --test-threads=4
 
-# Emacs ERT tests (195 passed — live PTY ls/find/htop, colored typing, release URLs, virtual scrollback)
+# Emacs ERT tests (196 passed — live PTY ls/find/htop, colored typing, release URLs, virtual scrollback)
 ./run_test.sh
 
 # Release benchmarks

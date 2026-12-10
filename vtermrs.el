@@ -237,6 +237,22 @@ If CALLBACK is provided, call it with (success . message) when done."
          (vtermrs--compile-module))))))
 
 ;;;###autoload
+(defun vtermrs-download-module-and-server (&optional remote-dir)
+  "Download both the prebuilt vtermrs dynamic module and the server binary.
+Downloads the dynamic module to `vtermrs-install-dir' via
+`vtermrs-download-module', then installs the standalone `vtermrs'
+session server binary via `vtermrs-install-server'.
+When called from a TRAMP buffer or with REMOTE-DIR, installs the
+server binary on the remote host."
+  (interactive
+   (list (when (vtermrs--tramp-remote-p)
+           (read-directory-name "Install server directory on remote: "
+                                (concat (file-remote-p default-directory)
+                                        (expand-file-name ".local/bin" "~"))))))
+  (vtermrs-download-module)
+  (vtermrs-install-server remote-dir))
+
+;;;###autoload
 (defun vtermrs-compile-module ()
   "Compile vtermrs module from source."
   (interactive)
