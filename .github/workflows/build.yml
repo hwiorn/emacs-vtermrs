@@ -15,6 +15,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  GHOSTTY_VT_PREBUILT_MSVC: "1"
 
 jobs:
   build:
@@ -76,26 +77,26 @@ jobs:
             archive: tar.gz
             run_tests: true
 
-          # Windows x86_64 (pure Rust backends)
+          # Windows x86_64 (all 4 backends)
           - name: windows-x86_64
             os: windows-latest
             target: x86_64-pc-windows-msvc
             platform: windows
             arch: x86_64
-            features: "backend-wezterm,backend-alacritty"
+            features: "backend-libvtermrs,backend-wezterm,backend-ghostty,backend-alacritty"
             lib_prefix: ""
             lib_ext: dll
             bin_ext: ".exe"
             archive: zip
             run_tests: true
 
-          # Windows ARM64 (pure Rust backends)
+          # Windows ARM64 (all 4 backends)
           - name: windows-aarch64
             os: windows-latest
             target: aarch64-pc-windows-msvc
             platform: windows
             arch: aarch64
-            features: "backend-wezterm,backend-alacritty"
+            features: "backend-libvtermrs,backend-wezterm,backend-ghostty,backend-alacritty"
             lib_prefix: ""
             lib_ext: dll
             bin_ext: ".exe"
@@ -106,15 +107,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Configure Git auth for private libvterm-rs dependency
+      - name: Configure Git auth for private libvterm-rs dependency (if private)
         if: ${{ contains(matrix.features, 'backend-libvtermrs') }}
         shell: bash
         env:
           LIBVTERM_RS_TOKEN: ${{ secrets.LIBVTERM_RS_TOKEN || secrets.GH_PAT }}
         run: |
           if [ -n "$LIBVTERM_RS_TOKEN" ]; then
+            git config --global url."https://x-access-token:${LIBVTERM_RS_TOKEN}@github.com/hwiorn/libvterm-rs".insteadOf "https://github.com/hwiorn/libvterm-rs"
             git config --global url."https://x-access-token:${LIBVTERM_RS_TOKEN}@github.com/".insteadOf "ssh://git@github.com/"
-            git config --global url."https://x-access-token:${LIBVTERM_RS_TOKEN}@github.com/".insteadOf "git@github.com:"
           fi
 
       - name: Setup SSH key for private libvterm-rs dependency (optional)

@@ -91,8 +91,8 @@ Switch backends at any time via `vtermrs-backend` (`'libvtermrs`, `'ghostty`, `'
 
 | Backend | macOS (arm64/x64) | Linux (x64/arm64) | Windows (x64/arm64) | Notes |
 |---|:---:|:---:|:---:|---|
-| **`libvtermrs`** | ✅ | ✅ | ⚠️ | Pure Rust port of libvterm (NEON/SSE2 SIMD) |
-| **`ghostty`** | ✅ | ✅ | ⚠️ | Official `ghostty-vt` 0.9 (`libghostty-vt` 1.0 prebuilt) |
+| **`libvtermrs`** | ✅ | ✅ | ✅ | Pure Rust port of libvterm (NEON/SSE2 SIMD) |
+| **`ghostty`** | ✅ | ✅ | ✅ | Official `ghostty-vt` 0.9 (`libghostty-vt` 1.0 prebuilt) |
 | **`wezterm`** | ✅ | ✅ | ✅ | Pure Rust (`tattoy-wezterm-term`) |
 | **`alacritty`** | ✅ | ✅ | ✅ | Pure Rust (`alacritty_terminal` 0.26) |
 
