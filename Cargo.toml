@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/ghostty_vt_sys", "crates/ghostty_vt"]
+members = ["."]
 resolver = "2"
 
 [package]
@@ -14,20 +14,20 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 # Emacs Module Interface
-emacs = "0.19.0"
+emacs = "0.23"
 
 # PTY Management
-portable-pty = "0.8"
+portable-pty = "0.9"
 
 # Parallel Processing
-rayon = "1.8"
+rayon = "1.12"
 
 # Async Runtime (for I/O)
-tokio = { version = "1.35", features = ["full"] }
+tokio = { version = "1.40", features = ["full"] }
 
 # Error Handling
 anyhow = "1.0"
-thiserror = "1.0"
+thiserror = "2.0"
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
@@ -35,21 +35,21 @@ serde_json = "1.0"
 
 # Utilities
 lazy_static = "1.4"
-parking_lot = "0.12"
-bitflags = "2.4"
+parking_lot = "0.13"
+bitflags = "2.6"
 crossbeam-channel = "0.5"
 libc = "0.2"
-similar = "2.4"
+similar = "3.2"
 base64-simd = "0.8"
 unicode-normalization = "0.1"
 unicode-width = "0.2"
-uuid = { version = "1.6", features = ["v4"] }
+uuid = { version = "1.11", features = ["v4"] }
 chrono = "0.4"
 ctrlc = "3.4"
-clap = { version = "4.4", features = ["derive"] }
+clap = { version = "4.6", features = ["derive"] }
 termion = "4.0"
 daemonize = "0.5"
-nix = { version = "0.29", features = ["signal", "term"] }
+nix = { version = "0.32", features = ["signal", "term"] }
 
 # SIMD-accelerated hashing
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
@@ -58,19 +58,19 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 rkyv = { version = "0.8", features = ["bytecheck"] }
 
 # Backend Options (Optional features)
-vtparse = { version = "0.6", optional = true }
-alacritty_terminal = { version = "0.25", optional = true }
-ghostty_vt = { path = "crates/ghostty_vt", optional = true }
-libvterm-rs = { path = "../libvterm-rs", optional = true }
+vtparse = { version = "0.7", optional = true }
+alacritty_terminal = { version = "0.26", optional = true }
+ghostty-vt = { version = "0.9", optional = true }
+libvterm-rs = { git = "ssh://git@github.com/hwiorn/libvterm-rs.git", branch = "main", optional = true }
 
 # Wezterm backend dependencies (tattoy forks)
 wezterm-term = { package = "tattoy-wezterm-term", version = "0.1.0-fork.5", optional = true }
 
 [features]
-default = ["backend-libvtermrs", "backend-ghostty", "backend-wezterm"]
+default = ["backend-libvtermrs", "backend-ghostty", "backend-wezterm", "backend-alacritty"]
 backend-libvterm = []
 backend-libvtermrs = ["dep:libvterm-rs"]
-backend-ghostty = ["dep:ghostty_vt"]
+backend-ghostty = ["dep:ghostty-vt"]
 backend-wezterm = ["dep:wezterm-term"]
 backend-alacritty = ["dep:alacritty_terminal"]
 

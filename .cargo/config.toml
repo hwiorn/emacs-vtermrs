@@ -3,6 +3,9 @@
 # 1. Nightly toolchain: rustup toolchain install nightly
 # 2. Cranelift component: rustup component add rustc-codegen-cranelift-preview --toolchain nightly
 
+[net]
+git-fetch-with-cli = true
+
 [alias]
 # Usage: cargo +nightly b-fast
 b-fast = ["build", "-Z", "codegen-backend=cranelift"]
