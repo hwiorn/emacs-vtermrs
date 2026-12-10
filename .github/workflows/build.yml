@@ -16,6 +16,8 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   GHOSTTY_VT_PREBUILT_MSVC: "1"
+  CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: lld-link
+  CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER: lld-link
 
 jobs:
   build:
@@ -27,7 +29,7 @@ jobs:
         include:
           # macOS Apple Silicon (all 4 backends)
           - name: macos-aarch64
-            os: macos-14
+            os: macos-15
             target: aarch64-apple-darwin
             platform: macos
             arch: aarch64
@@ -38,9 +40,9 @@ jobs:
             archive: tar.gz
             run_tests: true
 
-          # macOS Intel (cross-compiled from macos-14, all 4 backends)
+          # macOS Intel (cross-compiled from macos-15, all 4 backends)
           - name: macos-x86_64
-            os: macos-14
+            os: macos-15
             target: x86_64-apple-darwin
             platform: macos
             arch: x86_64
@@ -111,6 +113,21 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+
+      - name: Setup Zig 0.17.1 for Linux libghostty-vt build
+        if: ${{ matrix.platform == 'linux' }}
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Ensure lld-link is on PATH (Windows)
+        if: ${{ matrix.platform == 'windows' }}
+        shell: bash
+        run: |
+          if [ -d "/c/Program Files/LLVM/bin" ]; then
+            echo "/c/Program Files/LLVM/bin" >> "$GITHUB_PATH"
+          fi
+          which lld-link || "/c/Program Files/LLVM/bin/lld-link.exe" --version
 
       - name: Cache Cargo registry and target
         uses: Swatinem/rust-cache@v2
