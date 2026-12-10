@@ -74,7 +74,16 @@ impl LibvtermrsBackend {
     }
 
     pub fn set_event_sender(&mut self, tx: EventSender) {
+        let _guard = self.lock.lock();
         *self.ctx().event_tx.write() = Some(tx);
+        if self._callbacks.sb_pushline.is_none() {
+            self._callbacks.sb_pushline = Some(sb_pushline_callback);
+            vterm_screen_set_callbacks(
+                self.screen,
+                self._callbacks.as_ref(),
+                self.ctx as *mut c_void,
+            );
+        }
     }
 
     pub fn is_invalidated(&self) -> bool {
@@ -458,7 +467,7 @@ impl VtBackend for LibvtermrsBackend {
             settermprop: Some(settermprop_callback),
             bell: Some(bell_callback),
             resize: None,
-            sb_pushline: Some(sb_pushline_callback),
+            sb_pushline: None,
             sb_popline: Some(sb_popline_callback),
             sb_clear: Some(sb_clear_callback),
         });

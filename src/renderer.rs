@@ -347,12 +347,32 @@ impl BatchRenderer {
             self.goto_line(env, insert_line)?;
 
             let lines_to_render = (new_lines as usize).min(sb_len);
-            let mut rendered = 0i64;
+            let mut sb_rows: Vec<Vec<Cell>> = Vec::with_capacity(lines_to_render);
             for i in (0..lines_to_render).rev() {
                 if let Some(line) = scrollback.get(i) {
-                    self.render_line_from_cells(env, &line.cells, cols)?;
-                    env.call("insert", ["\n".into_lisp(env)?])?;
-                    rendered += 1;
+                    sb_rows.push(line.cells.clone());
+                }
+            }
+            let rendered = sb_rows.len() as i64;
+            if rendered > 0 {
+                let (block_text, block_spans) =
+                    Self::build_rows_block_text_and_spans(&sb_rows, cols, true);
+                let start_pos: i64 = env.call("point", [])?.into_rust()?;
+                env.call("insert", [block_text.as_str().into_lisp(env)?])?;
+                let face_sym = env.intern("face")?;
+                for (s, e, fg, bg, attrs) in block_spans {
+                    let face = self.build_face(env, &fg, &bg, &attrs)?;
+                    if face.is_not_nil() {
+                        env.call(
+                            "put-text-property",
+                            [
+                                (start_pos + s as i64).into_lisp(env)?,
+                                (start_pos + e as i64).into_lisp(env)?,
+                                face_sym,
+                                face,
+                            ],
+                        )?;
+                    }
                 }
             }
 
@@ -457,36 +477,52 @@ impl BatchRenderer {
             (damage.start_row, damage.end_row.min(height as u16))
         };
 
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/vtermrs-render.log")
-        {
-            use std::io::Write;
-            let _ = writeln!(
-                f,
-                "[refresh_damaged_screen_rows] updating rows {}-{} (full_redraw={})",
-                start_row, end_row, damage.is_full_redraw
-            );
-        }
-
         let all_rows = backend.get_screen_rows_batch(start_row, end_row);
+        if !all_rows.is_empty() {
+            let first_linenr = screen_start_line + start_row as i64;
+            let last_linenr = first_linenr + all_rows.len() as i64 - 1;
+            self.goto_line(env, first_linenr)?;
+            let block_start: i64 = env.call("line-beginning-position", [])?.into_rust()?;
+            self.goto_line(env, last_linenr)?;
+            let block_end: i64 = env.call("line-end-position", [])?.into_rust()?;
 
-        let vtermrs_sym = env.intern("vtermrs")?;
-        for (idx, cells) in all_rows.iter().enumerate() {
-            let row = start_row as i64 + idx as i64;
-            let linenr = screen_start_line + row;
-            self.goto_line(env, linenr)?;
-
-            let line_start = env.call("line-beginning-position", [])?;
-            let line_end = env.call("line-end-position", [])?;
+            let vtermrs_sym = env.intern("vtermrs")?;
             env.call(
                 "remove-overlays",
-                [line_start, line_end, vtermrs_sym, true.into_lisp(env)?],
+                [
+                    block_start.into_lisp(env)?,
+                    block_end.into_lisp(env)?,
+                    vtermrs_sym,
+                    true.into_lisp(env)?,
+                ],
             )?;
-            env.call("delete-region", [line_start, line_end])?;
+            if block_end > block_start {
+                env.call(
+                    "delete-region",
+                    [block_start.into_lisp(env)?, block_end.into_lisp(env)?],
+                )?;
+            }
+            env.call("goto-char", [block_start.into_lisp(env)?])?;
 
-            self.render_line_from_cells(env, cells, cols)?;
+            let (block_text, block_spans) =
+                Self::build_rows_block_text_and_spans(&all_rows, cols, false);
+            env.call("insert", [block_text.as_str().into_lisp(env)?])?;
+
+            let face_sym = env.intern("face")?;
+            for (s, e, fg, bg, attrs) in block_spans {
+                let face = self.build_face(env, &fg, &bg, &attrs)?;
+                if face.is_not_nil() {
+                    env.call(
+                        "put-text-property",
+                        [
+                            (block_start + s as i64).into_lisp(env)?,
+                            (block_start + e as i64).into_lisp(env)?,
+                            face_sym,
+                            face,
+                        ],
+                    )?;
+                }
+            }
         }
 
         let max_linenum = self.sb_current + height;
@@ -508,36 +544,109 @@ impl BatchRenderer {
         height: i64,
         cols: u16,
     ) -> Result<()> {
-        let screen_start_line = self.sb_current + 1;
+        let full = DamageRegion {
+            start_row: 0,
+            end_row: height as u16,
+            is_full_redraw: true,
+        };
+        self.refresh_damaged_screen_rows(env, backend, &full, height, cols)
+    }
 
-        let all_rows = backend.get_screen_rows_batch(0, height as u16);
+    fn build_rows_block_text_and_spans(
+        rows: &[Vec<Cell>],
+        cols: u16,
+        trailing_newline: bool,
+    ) -> (String, Vec<(usize, usize, Color, Color, CellAttrs)>) {
+        let mut block = String::with_capacity(rows.len() * (cols as usize + 1));
+        let mut all_spans = Vec::new();
+        let mut block_char_offset = 0usize;
 
-        let vtermrs_sym = env.intern("vtermrs")?;
-        for (row, cells) in all_rows.iter().enumerate() {
-            let linenr = screen_start_line + row as i64;
-            self.goto_line(env, linenr)?;
+        for (r_idx, cells) in rows.iter().enumerate() {
+            let mut line_text = String::with_capacity(cols as usize);
+            let mut line_spans: Vec<(usize, usize, Color, Color, CellAttrs)> = Vec::new();
+            let mut span_start = 0usize;
+            let mut char_pos = 0usize;
+            let mut last_fg = Color::Default;
+            let mut last_bg = Color::Default;
+            let mut last_attrs = CellAttrs::empty();
+            let mut first_cell = true;
 
-            let line_start = env.call("line-beginning-position", [])?;
-            let line_end = env.call("line-end-position", [])?;
-            env.call(
-                "remove-overlays",
-                [line_start, line_end, vtermrs_sym, true.into_lisp(env)?],
-            )?;
-            env.call("delete-region", [line_start, line_end])?;
+            let max_col = cells.len().min(cols as usize);
+            let mut col = 0;
+            while col < max_col {
+                let cell = &cells[col];
+                if cell.width == 0 {
+                    col += 1;
+                    continue;
+                }
+                if !first_cell
+                    && (cell.fg != last_fg || cell.bg != last_bg || cell.attrs != last_attrs)
+                {
+                    if char_pos > span_start
+                        && (last_fg != Color::Default
+                            || last_bg != Color::Default
+                            || !last_attrs.is_empty())
+                    {
+                        line_spans.push((span_start, char_pos, last_fg, last_bg, last_attrs));
+                    }
+                    span_start = char_pos;
+                }
+                last_fg = cell.fg.clone();
+                last_bg = cell.bg.clone();
+                last_attrs = cell.attrs;
+                first_cell = false;
 
-            self.render_line_from_cells(env, cells, cols)?;
+                if cell.char_count == 0 {
+                    line_text.push(' ');
+                    char_pos += 1;
+                } else {
+                    for i in 0..cell.char_count as usize {
+                        let ch = cell.chars[i];
+                        if ch != '\0' {
+                            line_text.push(ch);
+                            char_pos += 1;
+                        }
+                    }
+                }
+                col += 1;
+            }
+            if char_pos > span_start
+                && (last_fg != Color::Default
+                    || last_bg != Color::Default
+                    || !last_attrs.is_empty())
+            {
+                line_spans.push((span_start, char_pos, last_fg, last_bg, last_attrs));
+            }
+
+            let normalized = if line_text.is_ascii() {
+                line_text
+            } else {
+                line_text.nfc().collect()
+            };
+            let max_chars = normalized.chars().count();
+            for (s, e, fg, bg, attrs) in line_spans {
+                let cs = s.min(max_chars);
+                let ce = e.min(max_chars);
+                if ce > cs {
+                    all_spans.push((
+                        block_char_offset + cs,
+                        block_char_offset + ce,
+                        fg,
+                        bg,
+                        attrs,
+                    ));
+                }
+            }
+            block.push_str(&normalized);
+            block_char_offset += max_chars;
+
+            if trailing_newline || r_idx + 1 < rows.len() {
+                block.push('\n');
+                block_char_offset += 1;
+            }
         }
 
-        let max_linenum = self.sb_current + height;
-        if self.linenum > max_linenum {
-            let del_cnt = self.linenum - max_linenum;
-            let del_linenr = max_linenum + 1;
-            self.goto_line(env, del_linenr)?;
-            self.delete_lines(env, del_cnt)?;
-            self.linenum = max_linenum;
-        }
-
-        Ok(())
+        (block, all_spans)
     }
 
     fn refresh_damaged_rows(
@@ -552,23 +661,6 @@ impl BatchRenderer {
 
         if end_row <= start_row {
             return Ok(());
-        }
-
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/vtermrs-render.log")
-        {
-            use std::io::Write;
-            let _ = writeln!(
-                f,
-                "[refresh_damaged_rows] rows {}-{}, sb_current={}, linenr range {}-{}",
-                start_row,
-                end_row,
-                self.sb_current,
-                self.row_to_linenr(start_row as i32),
-                self.row_to_linenr(end_row as i32 - 1)
-            );
         }
 
         let all_rows = backend.get_screen_rows_batch(start_row, end_row);
@@ -1042,21 +1134,6 @@ impl BatchRenderer {
         let start: i64 = env.call("point", [])?.into_rust()?;
         env.call("forward-line", [count.into_lisp(env)?])?;
         let end: i64 = env.call("point", [])?.into_rust()?;
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/vtermrs-render.log")
-        {
-            use std::io::Write;
-            let _ = writeln!(
-                f,
-                "[delete_lines] count={}, start={}, end={}, deleting {} chars",
-                count,
-                start,
-                end,
-                end - start
-            );
-        }
         env.call(
             "delete-region",
             [start.into_lisp(env)?, end.into_lisp(env)?],
