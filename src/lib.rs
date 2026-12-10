@@ -3,7 +3,6 @@ use emacs::raw::emacs_value;
 use emacs::{defun, Env, IntoLisp, Result, Value};
 use parking_lot::RwLock;
 use std::ffi::c_void;
-#[cfg(unix)]
 use crate::event::RawFd;
 use std::sync::Arc;
 
@@ -104,7 +103,7 @@ fn init(env: &Env) -> Result<()> {
                     (env_ref.copy_string_contents.unwrap())(
                         env,
                         args_slice[1],
-                        key_buf.as_mut_ptr() as *mut i8,
+                        key_buf.as_mut_ptr() as *mut std::os::raw::c_char,
                         &mut key_len,
                     )
                 };
@@ -221,10 +220,19 @@ fn init(env: &Env) -> Result<()> {
         }
 
         if !output.is_empty() {
-            let flush_output_sym =
-                unsafe { intern(env, b"vtermrs--flush-output\0".as_ptr() as *const i8) };
-            let output_str =
-                unsafe { make_string(env, output.as_ptr() as *const i8, output.len() as isize) };
+            let flush_output_sym = unsafe {
+                intern(
+                    env,
+                    b"vtermrs--flush-output\0".as_ptr() as *const std::os::raw::c_char,
+                )
+            };
+            let output_str = unsafe {
+                make_string(
+                    env,
+                    output.as_ptr() as *const std::os::raw::c_char,
+                    output.len() as isize,
+                )
+            };
             let mut args = [output_str];
             unsafe { funcall(env, flush_output_sym, 1, args.as_mut_ptr()) };
         }
@@ -264,7 +272,12 @@ fn init(env: &Env) -> Result<()> {
         let skip_redraw = nargs == 2 && !has_key;
         if is_invalidated && !skip_redraw {
             let redraw_sym =
-                unsafe { intern(env, b"vtermrs--redraw-force\0".as_ptr() as *const i8) };
+                unsafe {
+                    intern(
+                        env,
+                        b"vtermrs--redraw-force\0".as_ptr() as *const std::os::raw::c_char,
+                    )
+                };
             let mut redraw_args = [args_slice[0]];
             unsafe { funcall(env, redraw_sym, 1, redraw_args.as_mut_ptr()) };
         }

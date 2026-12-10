@@ -80,7 +80,7 @@ impl ScrollbackLine {
                 for j in 0..6 {
                     out.chars[j] = cell.chars[j] as u32;
                 }
-                out.width = cell.width as i8;
+                out.width = cell.width as std::os::raw::c_char;
                 out.fg = color_to_vterm(&cell.fg);
                 out.bg = color_to_vterm(&cell.bg);
                 out.attrs = attrs_to_vterm(&cell.attrs);

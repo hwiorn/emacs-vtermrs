@@ -1458,7 +1458,10 @@ fn ensure_server_running(socket_path: &PathBuf, backend: BackendType) -> Result<
             unsafe {
                 libc::setsid();
 
-                let dev_null = libc::open(b"/dev/null\0".as_ptr() as *const i8, libc::O_RDWR);
+                let dev_null = libc::open(
+                    b"/dev/null\0".as_ptr() as *const std::os::raw::c_char,
+                    libc::O_RDWR,
+                );
                 if dev_null >= 0 {
                     libc::dup2(dev_null, 0);
                     libc::dup2(dev_null, 1);

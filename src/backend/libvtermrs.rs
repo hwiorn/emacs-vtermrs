@@ -398,7 +398,7 @@ fn scrollback_line_to_libvtermrs_cells(line: &ScrollbackLine, out: &mut [VTermSc
         for j in 0..(src.char_count as usize).min(6) {
             cell.chars[j] = src.chars[j] as u32;
         }
-        cell.width = src.width as i8;
+        cell.width = src.width as std::os::raw::c_char;
         cell.fg = color_to_libvtermrs(&src.fg);
         cell.bg = color_to_libvtermrs(&src.bg);
         let mut attrs = VTermScreenCellAttrs::default();
