@@ -34,6 +34,8 @@ mod imp {
         dirty_rows: BTreeSet<u16>,
         full_redraw: bool,
         is_invalidated: bool,
+        cached_rows: Vec<Vec<Cell>>,
+        cache_valid: bool,
         last_sb_ref: Option<TrackedGridRef>,
         was_alt_screen: bool,
         title: Option<String>,
@@ -431,6 +433,8 @@ mod imp {
                     dirty_rows: BTreeSet::new(),
                     full_redraw: true,
                     is_invalidated: true,
+                    cached_rows: Vec::new(),
+                    cache_valid: false,
                     last_sb_ref: None,
                     was_alt_screen: false,
                     title: None,
@@ -487,6 +491,7 @@ mod imp {
 
             // Union dirty rows into accumulated damage.
             inner.update_damage_from_render_state();
+            inner.cache_valid = false;
             inner.is_invalidated = true;
 
             Ok(())
@@ -557,26 +562,43 @@ mod imp {
                 return Vec::new();
             }
 
+            // Fast path: if no input/resize occurred since last sync, return cached rows
+            // with ZERO C FFI calls!
+            if inner.cache_valid && inner.cached_rows.len() == rows as usize {
+                return inner.cached_rows[clamped_start as usize..clamped_end as usize].to_vec();
+            }
+
             // Reuse cached RenderState + RowIterator + CellIterator with row/cell fast paths.
             let GhosttyInner {
                 ref terminal,
                 ref mut render_state,
                 ref mut row_iter,
                 ref mut cell_iter,
+                ref mut cached_rows,
+                ref mut cache_valid,
+                ref dirty_rows,
+                full_redraw,
                 ..
             } = *inner;
 
             if let Ok(snapshot) = render_state.update(terminal) {
+                let full_rebuild = full_redraw || cached_rows.len() != rows as usize;
+                if full_rebuild {
+                    cached_rows.resize_with(rows as usize, || vec![Cell::new(' '); cols as usize]);
+                }
+
                 if let Ok(mut rows_view) = row_iter.update(&snapshot) {
-                    let mut result = Vec::with_capacity((clamped_end - clamped_start) as usize);
                     let mut grapheme_buf = ['\0'; 6];
                     let mut current_row: u16 = 0;
 
                     while let Some(row) = rows_view.next() {
-                        if current_row >= clamped_end {
+                        if current_row >= rows {
                             break;
                         }
-                        if current_row >= clamped_start {
+                        let row_needs_read = full_rebuild
+                            || dirty_rows.contains(&current_row)
+                            || row.dirty().unwrap_or(false);
+                        if row_needs_read {
                             let raw_row = row.raw_row().ok();
                             let row_styled = raw_row
                                 .and_then(|r| r.is_styled().ok())
@@ -624,11 +646,13 @@ mod imp {
                                 row_cells.push(Cell::new(' '));
                             }
                             row_cells.truncate(cols as usize);
-                            result.push(row_cells);
+                            cached_rows[current_row as usize] = row_cells;
                         }
                         current_row = current_row.saturating_add(1);
                     }
-                    return result;
+                    let _ = snapshot.clean();
+                    *cache_valid = true;
+                    return cached_rows[clamped_start as usize..clamped_end as usize].to_vec();
                 }
             }
 
@@ -666,6 +690,8 @@ mod imp {
                 .map_err(|e| anyhow!("ghostty-vt resize failed: {:?}", e))?;
             inner.rows = safe_rows;
             inner.cols = safe_cols;
+            inner.cached_rows.clear();
+            inner.cache_valid = false;
             inner.full_redraw = true;
             inner.is_invalidated = true;
             inner.dirty_rows.clear();

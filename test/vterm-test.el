@@ -413,10 +413,11 @@ When a key is sent, the terminal should be invalidated (return 1)."
          (setq term nil)))))
 
 (defun vterm-test-get-face-at (pos)
-  "Get face property at POS from overlays."
-  (let ((overlays (overlays-at pos)))
-    (when overlays
-      (overlay-get (car overlays) 'face))))
+  "Get face property at POS from text-properties or overlays."
+  (or (get-text-property pos 'face)
+      (let ((overlays (overlays-at pos)))
+        (when overlays
+          (overlay-get (car overlays) 'face)))))
 
 (defun vterm-test-face-has-property (face prop value)
   "Check if FACE plist has PROP with VALUE."
@@ -516,8 +517,14 @@ When a key is sent, the terminal should be invalidated (return 1)."
   (vterm-test-with-rendered-term 24 80
     (vterm--write-input term "\033[31mAAA\033[32mBBB\033[34mCCC\033[0m")
     (vterm--redraw term)
-    (let ((overlays (overlays-in 1 10)))
-      (should (>= (length overlays) 3)))))
+    (let ((f1 (vterm-test-get-face-at 1))
+          (f2 (vterm-test-get-face-at 4))
+          (f3 (vterm-test-get-face-at 7)))
+      (should f1)
+      (should f2)
+      (should f3)
+      (should-not (equal f1 f2))
+      (should-not (equal f2 f3)))))
 
 (ert-deftest vterm-render-default-colors ()
   "Verify default colors don't create overlays (use Emacs default face)."

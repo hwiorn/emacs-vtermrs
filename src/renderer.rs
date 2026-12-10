@@ -631,7 +631,7 @@ impl BatchRenderer {
             }
         }
 
-        let vtermrs_sym = env.intern("vtermrs")?;
+        let face_sym = env.intern("face")?;
         for (start, end, face_str) in &frame.spans {
             if !face_str.is_empty() {
                 let face = self.parse_face_string(env, face_str)?;
@@ -639,16 +639,16 @@ impl BatchRenderer {
                     let c_start = byte_to_char[(*start).min(frame.text.len())];
                     let c_end = byte_to_char[(*end).min(frame.text.len())];
                     if c_end > c_start {
-                        let overlay_start = (c_start + 1) as i64;
-                        let overlay_end = (c_end + 1) as i64;
-                        let overlay = env.call(
-                            "make-overlay",
-                            [overlay_start.into_lisp(env)?, overlay_end.into_lisp(env)?],
-                        )?;
-                        env.call("overlay-put", [overlay, env.intern("face")?, face])?;
+                        let start_pos = (c_start + 1) as i64;
+                        let end_pos = (c_end + 1) as i64;
                         env.call(
-                            "overlay-put",
-                            [overlay, vtermrs_sym, true.into_lisp(env)?],
+                            "put-text-property",
+                            [
+                                start_pos.into_lisp(env)?,
+                                end_pos.into_lisp(env)?,
+                                face_sym,
+                                face,
+                            ],
                         )?;
                     }
                 }
@@ -1173,8 +1173,8 @@ impl BatchRenderer {
         let start_pos: i64 = env.call("point", [])?.into_rust()?;
         env.call("insert", [normalized_text.as_str().into_lisp(env)?])?;
 
-        // Phase 4: Create overlays for non-default spans using symbol 'vtermrs
-        let vtermrs_sym = env.intern("vtermrs")?;
+        // Phase 4: Apply text properties (ghostel-style: 1 FFI call/span, zero overlay overhead)
+        let face_sym = env.intern("face")?;
         for (span_start, span_end, fg, bg, attrs) in spans {
             let clamped_start = span_start.min(max_chars);
             let clamped_end = span_end.min(max_chars);
@@ -1183,16 +1183,16 @@ impl BatchRenderer {
             }
             let face = self.build_face(env, &fg, &bg, &attrs)?;
             if face.is_not_nil() {
-                let overlay_start = start_pos + clamped_start as i64;
-                let overlay_end = start_pos + clamped_end as i64;
-                let overlay = env.call(
-                    "make-overlay",
-                    [overlay_start.into_lisp(env)?, overlay_end.into_lisp(env)?],
-                )?;
-                env.call("overlay-put", [overlay, env.intern("face")?, face])?;
+                let prop_start = start_pos + clamped_start as i64;
+                let prop_end = start_pos + clamped_end as i64;
                 env.call(
-                    "overlay-put",
-                    [overlay, vtermrs_sym, true.into_lisp(env)?],
+                    "put-text-property",
+                    [
+                        prop_start.into_lisp(env)?,
+                        prop_end.into_lisp(env)?,
+                        face_sym,
+                        face,
+                    ],
                 )?;
             }
         }
@@ -1420,12 +1420,9 @@ impl BatchRenderer {
         }
     }
 
+    #[inline]
     fn simple_hash(s: &str) -> u64 {
-        let mut hash: u64 = 5381;
-        for byte in s.bytes() {
-            hash = hash.wrapping_mul(33).wrapping_add(byte as u64);
-        }
-        hash
+        xxhash_rust::xxh3::xxh3_64(s.as_bytes())
     }
 
     pub fn render_cells_to_hash(&self, cells: &[Cell]) -> RowHash {

@@ -86,7 +86,8 @@ fn init(env: &Env) -> Result<()> {
         let term_ptr = unsafe { (env_ref.get_user_ptr.unwrap())(env, args_slice[0]) };
         let handle_enum = unsafe { &*(term_ptr as *mut TermHandleEnum) };
 
-        if nargs > 1 {
+        let has_key = nargs > 1 && unsafe { (env_ref.is_not_nil.unwrap())(env, args_slice[1]) };
+        if has_key {
             let mut key_len: isize = 0;
             unsafe {
                 (env_ref.copy_string_contents.unwrap())(
@@ -260,7 +261,8 @@ fn init(env: &Env) -> Result<()> {
             }
         };
 
-        if is_invalidated {
+        let skip_redraw = nargs == 2 && !has_key;
+        if is_invalidated && !skip_redraw {
             let redraw_sym =
                 unsafe { intern(env, b"vtermrs--redraw-force\0".as_ptr() as *const i8) };
             let mut redraw_args = [args_slice[0]];

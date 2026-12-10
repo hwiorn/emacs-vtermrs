@@ -455,11 +455,11 @@ This reduces CPU usage and improves responsiveness."
   :type 'boolean
   :group 'vtermrs)
 
-(defcustom vtermrs-render-method 'char-diff
+(defcustom vtermrs-render-method 'normal
   "Rendering method to use.
-- `normal': Full redraw (most compatible)
-- `row-diff': Row-level diff (faster)
-- `char-diff': Character-level diff (fastest for small changes)"
+- `normal': Fast text-property redraw (recommended, zero overlays)
+- `row-diff': Row-level diff
+- `char-diff': Character-level diff"
   :type '(choice (const :tag "Normal (full redraw)" normal)
                  (const :tag "Row diff" row-diff)
                  (const :tag "Character diff" char-diff))
@@ -1012,8 +1012,13 @@ Returns non-nil if successful."
           (let ((inhibit-read-only t))
             (vtermrs--update-activity-time)
             (vtermrs--write-input vtermrs--term input)
-            (vtermrs--update vtermrs--term)
-            (vtermrs--schedule-render)))))))
+            (if (and (boundp 'vtermrs-enable-frame-coalescing)
+                     (not vtermrs-enable-frame-coalescing))
+                (vtermrs--update vtermrs--term)
+              ;; Flush terminal query replies (CPR/DA1 for htop/vim) immediately without
+              ;; forcing a synchronous full redraw; coalesce rendering at 144fps.
+              (vtermrs--update vtermrs--term nil)
+              (vtermrs--schedule-render))))))))
 
 ;;; ============================================================
 ;;; Key Handling
