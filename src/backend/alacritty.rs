@@ -16,7 +16,7 @@ mod imp {
     use alacritty_terminal::grid::Dimensions;
     use alacritty_terminal::index::{Column, Line, Point};
     use alacritty_terminal::term::cell::{Cell as AlacrittyCell, Flags};
-    use alacritty_terminal::term::{Config, Term, TermMode};
+    use alacritty_terminal::term::{Config, Term, TermDamage, TermMode};
     use alacritty_terminal::vte::ansi::{Color as AnsiColor, NamedColor, Processor};
     use parking_lot::{Mutex, RwLock};
     use std::sync::Arc;
@@ -89,6 +89,7 @@ mod imp {
         output_buffer: Arc<Mutex<Vec<u8>>>,
         title: Arc<RwLock<Option<String>>>,
         event_tx: Arc<RwLock<Option<EventSender>>>,
+        damage: DamageRegion,
         is_invalidated: bool,
         prev_scrollback_len: usize,
         was_alt_screen: bool,
@@ -249,6 +250,11 @@ mod imp {
             let is_alt = term.mode().contains(TermMode::ALT_SCREEN);
             if is_alt != self.was_alt_screen {
                 self.was_alt_screen = is_alt;
+                self.damage = DamageRegion {
+                    start_row: 0,
+                    end_row: self.rows,
+                    is_full_redraw: true,
+                };
                 if let Some(ref tx) = *self.event_tx.read() {
                     let _ = tx.send(TermEvent::AltScreenChanged(is_alt));
                 }
@@ -328,6 +334,11 @@ mod imp {
                 output_buffer,
                 title,
                 event_tx,
+                damage: DamageRegion {
+                    start_row: 0,
+                    end_row: safe_rows,
+                    is_full_redraw: true,
+                },
                 is_invalidated: true,
                 prev_scrollback_len: 0,
                 was_alt_screen: false,
@@ -348,7 +359,44 @@ mod imp {
                 }
             }
 
-            self.is_invalidated = true;
+            // Collect real partial row damage from alacritty_terminal and union into self.damage
+            match term.damage() {
+                TermDamage::Full => {
+                    self.damage = DamageRegion {
+                        start_row: 0,
+                        end_row: self.rows,
+                        is_full_redraw: true,
+                    };
+                    self.is_invalidated = true;
+                }
+                TermDamage::Partial(lines) => {
+                    let mut min_row = u16::MAX;
+                    let mut max_row = 0u16;
+                    let mut any = false;
+                    for bounds in lines {
+                        let r = (bounds.line as u16).min(self.rows.saturating_sub(1));
+                        min_row = min_row.min(r);
+                        max_row = max_row.max(r + 1);
+                        any = true;
+                    }
+                    if any {
+                        if !self.is_invalidated
+                            || (self.damage.start_row == 0 && self.damage.end_row == 0)
+                        {
+                            self.damage.start_row = min_row;
+                            self.damage.end_row = max_row.min(self.rows);
+                        } else if !self.damage.is_full_redraw {
+                            self.damage.start_row = self.damage.start_row.min(min_row);
+                            self.damage.end_row = self.damage.end_row.max(max_row).min(self.rows);
+                        }
+                        if self.damage.start_row == 0 && self.damage.end_row >= self.rows {
+                            self.damage.is_full_redraw = true;
+                        }
+                        self.is_invalidated = true;
+                    }
+                }
+            }
+            term.reset_damage();
             Ok(())
         }
 
@@ -404,6 +452,11 @@ mod imp {
             let safe_rows = rows.max(1);
             let safe_cols = cols.max(1);
             if safe_rows == self.rows && safe_cols == self.cols {
+                self.damage = DamageRegion {
+                    start_row: 0,
+                    end_row: self.rows,
+                    is_full_redraw: true,
+                };
                 self.is_invalidated = true;
                 return Ok(());
             }
@@ -413,11 +466,17 @@ mod imp {
             };
             let mut term = self.term.write();
             term.resize(size);
+            term.reset_damage();
             self.rows = safe_rows;
             self.cols = safe_cols;
             if !term.mode().contains(TermMode::ALT_SCREEN) {
                 self.prev_scrollback_len = term.grid().history_size();
             }
+            self.damage = DamageRegion {
+                start_row: 0,
+                end_row: safe_rows,
+                is_full_redraw: true,
+            };
             self.is_invalidated = true;
             Ok(())
         }
@@ -461,17 +520,14 @@ mod imp {
 
         fn get_damage(&self) -> DamageRegion {
             if self.is_invalidated {
-                DamageRegion {
-                    start_row: 0,
-                    end_row: self.rows,
-                    is_full_redraw: true,
-                }
+                self.damage.clone()
             } else {
                 DamageRegion::default()
             }
         }
 
         fn clear_damage(&mut self) {
+            self.damage = DamageRegion::default();
             self.is_invalidated = false;
         }
 

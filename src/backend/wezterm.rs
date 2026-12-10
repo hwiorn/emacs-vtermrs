@@ -84,6 +84,8 @@ mod imp {
         cols: u16,
         output: Arc<(Mutex<SharedWriterState>, Condvar)>,
         pending_async_write: bool,
+        damage: DamageRegion,
+        last_render_seqno: usize,
         is_invalidated: bool,
         event_tx: Option<EventSender>,
         prev_scrollback_len: usize,
@@ -241,6 +243,11 @@ mod imp {
             let is_alt = terminal.is_alt_screen_active();
             if is_alt != self.prev_alt_screen {
                 self.prev_alt_screen = is_alt;
+                self.damage = DamageRegion {
+                    start_row: 0,
+                    end_row: self.rows,
+                    is_full_redraw: true,
+                };
                 if let Some(ref tx) = self.event_tx {
                     let _ = tx.send(TermEvent::AltScreenChanged(is_alt));
                 }
@@ -375,6 +382,7 @@ mod imp {
             let terminal =
                 wezterm_term::Terminal::new(size, config.clone(), "vtermrs", "1.0", writer);
             let initial_title = terminal.get_title().to_string();
+            let initial_seqno = terminal.current_seqno();
 
             Ok(Self {
                 terminal: Arc::new(Mutex::new(terminal)),
@@ -383,6 +391,12 @@ mod imp {
                 cols: safe_cols,
                 output,
                 pending_async_write: false,
+                damage: DamageRegion {
+                    start_row: 0,
+                    end_row: safe_rows,
+                    is_full_redraw: true,
+                },
+                last_render_seqno: initial_seqno,
                 is_invalidated: true,
                 event_tx: None,
                 prev_scrollback_len: 0,
@@ -408,7 +422,41 @@ mod imp {
                 }
             }
 
-            self.is_invalidated = true;
+            // Detect partial dirty rows via wezterm SequenceNo (O(rows) integer compares)
+            let prev_seqno = self.last_render_seqno;
+            let new_seqno = terminal.current_seqno();
+            if new_seqno != prev_seqno {
+                let mut min_row = u16::MAX;
+                let mut max_row = 0u16;
+                let mut any = false;
+                {
+                    let screen = terminal.screen_mut();
+                    for r in 0..self.rows {
+                        let phys = screen.scrollback_or_visible_row(r as i32);
+                        if screen.line_mut(phys).changed_since(prev_seqno) {
+                            min_row = min_row.min(r);
+                            max_row = max_row.max(r + 1);
+                            any = true;
+                        }
+                    }
+                }
+                if any {
+                    if !self.is_invalidated
+                        || (self.damage.start_row == 0 && self.damage.end_row == 0)
+                    {
+                        self.damage.start_row = min_row;
+                        self.damage.end_row = max_row.min(self.rows);
+                    } else if !self.damage.is_full_redraw {
+                        self.damage.start_row = self.damage.start_row.min(min_row);
+                        self.damage.end_row = self.damage.end_row.max(max_row).min(self.rows);
+                    }
+                    if self.damage.start_row == 0 && self.damage.end_row >= self.rows {
+                        self.damage.is_full_redraw = true;
+                    }
+                    self.is_invalidated = true;
+                }
+                self.last_render_seqno = new_seqno;
+            }
             Ok(())
         }
 
@@ -509,6 +557,12 @@ mod imp {
                 let current = terminal.screen().scrollback_rows();
                 self.prev_scrollback_len = current.saturating_sub(safe_rows as usize);
             }
+            self.last_render_seqno = terminal.current_seqno();
+            self.damage = DamageRegion {
+                start_row: 0,
+                end_row: safe_rows,
+                is_full_redraw: true,
+            };
             self.is_invalidated = true;
             Ok(())
         }
@@ -561,17 +615,14 @@ mod imp {
 
         fn get_damage(&self) -> DamageRegion {
             if self.is_invalidated {
-                DamageRegion {
-                    start_row: 0,
-                    end_row: self.rows,
-                    is_full_redraw: true,
-                }
+                self.damage.clone()
             } else {
                 DamageRegion::default()
             }
         }
 
         fn clear_damage(&mut self) {
+            self.damage = DamageRegion::default();
             self.is_invalidated = false;
         }
 
