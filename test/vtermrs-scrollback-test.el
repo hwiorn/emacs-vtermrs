@@ -86,5 +86,82 @@
                (after-tp (get-text-property end 'face)))
            (should-not (or after-tp (cl-some (lambda (o) (overlay-get o 'face)) after-ovs)))))))))
 
+(defun vtermrs-test--pump-until (buf pred timeout)
+  "Pump PTY output and render BUF until PRED returns non-nil or TIMEOUT expires."
+  (let ((deadline (+ (float-time) timeout))
+        (ok nil))
+    (while (and (not ok) (< (float-time) deadline))
+      (accept-process-output nil 0.05)
+      (with-current-buffer buf
+        (when vtermrs--term
+          (vtermrs--do-render))
+        (when (funcall pred)
+          (setq ok t))))
+    ok))
+
+(ert-deftest vtermrs-scrollback-4backends-live-pty-ls-find-htop ()
+  "Live PTY workload across all 4 backends: ls, find streaming scrollback, and htop alt-screen."
+  (let ((htop-bin (executable-find "htop")))
+    (dolist (backend vtermrs-test--all-backends)
+      (let* ((vtermrs-backend backend)
+             (vtermrs-shell "/bin/sh")
+             (vtermrs-use-async-channel nil)
+             (buf (vtermrs-direct)))
+        (unwind-protect
+            (with-current-buffer buf
+              (accept-process-output nil 0.15)
+              ;; 1. ls command
+              (vtermrs-send-string "ls -la /Users/gglee/emacs-vtermrs; echo LS_ERT_DONE\n")
+              (should (vtermrs-test--pump-until
+                       buf
+                       (lambda ()
+                         (string-match-p "^LS_ERT_DONE"
+                                         (buffer-substring-no-properties (point-min) (point-max))))
+                       4.0))
+              (should (string-match-p "Cargo\\.toml"
+                                      (buffer-substring-no-properties (point-min) (point-max))))
+              ;; 2. find streaming scrollback
+              (vtermrs-send-string "find /Users/gglee/emacs-vtermrs/src -maxdepth 2; echo FIND_ERT_DONE\n")
+              (should (vtermrs-test--pump-until
+                       buf
+                       (lambda ()
+                         (string-match-p "^FIND_ERT_DONE"
+                                         (buffer-substring-no-properties (point-min) (point-max))))
+                       4.0))
+              (let ((lines-after-find (count-lines (point-min) (point-max))))
+                (should (> lines-after-find 30))
+                ;; 3. htop full-screen TUI (if installed)
+                (when htop-bin
+                  (vtermrs-send-string (format "TERM=xterm-256color %s\n" htop-bin))
+                  (should (vtermrs-test--pump-until
+                           buf
+                           (lambda ()
+                             (let ((s (buffer-substring-no-properties (point-min) (point-max))))
+                               (and (string-match-p "PID" s) (string-match-p "USER" s))))
+                           5.0))
+                  ;; Alt-screen buffer must not leak prior scrollback
+                  (should (<= (count-lines (point-min) (point-max)) 30))
+                  (vtermrs-send-key "<down>" nil nil nil)
+                  (accept-process-output nil 0.1)
+                  (vtermrs--do-render)
+                  (vtermrs-send-string "q")
+                  (accept-process-output nil 0.2)
+                  (vtermrs--do-render)
+                  (vtermrs-send-string "echo HTOP_ERT_DONE\n")
+                  (should (vtermrs-test--pump-until
+                           buf
+                           (lambda ()
+                             (string-match-p "^HTOP_ERT_DONE"
+                                             (buffer-substring-no-properties (point-min) (point-max))))
+                           4.0))
+                  (let ((txt-after (buffer-substring-no-properties (point-min) (point-max))))
+                    (should (string-match-p "FIND_ERT_DONE" txt-after))
+                    (should-not (string-match-p "F10Quit" txt-after)))))
+              (vtermrs-send-string "exit\n")
+              (accept-process-output nil 0.1))
+          (when (buffer-live-p buf)
+            (let ((kill-buffer-query-functions nil))
+              (kill-buffer buf))))))))
+
 (provide 'vtermrs-scrollback-test)
 ;;; vtermrs-scrollback-test.el ends here
