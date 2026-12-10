@@ -277,10 +277,7 @@ mod backend_scrollback_tests {
             backend.process_input(&output).unwrap();
 
             let events = event_channel.drain();
-            let scrollback_count = events
-                .iter()
-                .filter(|e| matches!(e, TermEvent::ScrollbackPush(_)))
-                .count();
+            let scrollback_count = count_scrollback_lines(&events);
 
             assert!(
                 scrollback_count >= 50,
@@ -299,10 +296,7 @@ mod backend_scrollback_tests {
             backend.process_input(&output).unwrap();
 
             let events = event_channel.drain();
-            let scrollback_count = events
-                .iter()
-                .filter(|e| matches!(e, TermEvent::ScrollbackPush(_)))
-                .count();
+            let scrollback_count = count_scrollback_lines(&events);
 
             assert!(
                 scrollback_count >= 500,

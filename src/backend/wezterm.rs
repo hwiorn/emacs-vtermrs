@@ -1,206 +1,253 @@
-use crate::backend::{
-    Cell, CellAttrs, Color, CursorPos, DamageRegion, Modifiers, TermKey, UnderlineStyle, VtBackend,
+//! WezTerm VT Backend (`tattoy-wezterm-term`).
+
+use super::{
+    encode_unichar, Cell, CellAttrs, Color, CursorPos, DamageRegion, Modifiers, TermKey,
+    UnderlineStyle, VtBackend,
 };
+use crate::event::EventSender;
 use anyhow::Result;
 
 #[cfg(feature = "backend-wezterm")]
-use crate::event::{EventSender, TermEvent};
-#[cfg(feature = "backend-wezterm")]
-use crate::scrollback::ScrollbackLine;
-#[cfg(feature = "backend-wezterm")]
-use parking_lot::RwLock;
-#[cfg(feature = "backend-wezterm")]
-use std::sync::Arc;
+mod imp {
+    use super::*;
+    use crate::event::TermEvent;
+    use crate::scrollback::ScrollbackLine;
+    use parking_lot::{Condvar, Mutex, RwLock};
+    use std::io;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use wezterm_term::color::{ColorAttribute, ColorPalette, SrgbaTuple};
+    use wezterm_term::{CellAttributes, KeyCode, KeyModifiers, TerminalConfiguration, Underline};
 
-#[cfg(feature = "backend-wezterm")]
-#[derive(Debug)]
-struct WeztermConfig {
-    scrollback_size: usize,
-    custom_fg: Option<(u8, u8, u8)>,
-    custom_bg: Option<(u8, u8, u8)>,
-}
+    const INPUT_CHUNK_BYTES: usize = 8192;
+    const HISTORY_FLUSH_THRESHOLD: usize = 4096;
 
-#[cfg(feature = "backend-wezterm")]
-impl wezterm_term::TerminalConfiguration for WeztermConfig {
-    fn scrollback_size(&self) -> usize {
-        self.scrollback_size
+    struct SharedWriterState {
+        buf: Vec<u8>,
+        flush_gen: u64,
     }
 
-    fn color_palette(&self) -> wezterm_term::color::ColorPalette {
-        let mut palette = wezterm_term::color::ColorPalette::default();
-        if let Some((r, g, b)) = self.custom_fg {
-            palette.foreground = wezterm_term::color::RgbColor::new_8bpc(r, g, b).into();
+    /// Shared `io::Write` sink passed to `wezterm_term::Terminal` so all terminal
+    /// query responses (DA1/DA2, DSR, CPR, OSC) and `key_down` outputs land in `output_buffer`.
+    struct SharedWriter(Arc<(Mutex<SharedWriterState>, Condvar)>);
+
+    impl io::Write for SharedWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let mut state = self.0 .0.lock();
+            state.buf.extend_from_slice(buf);
+            self.0 .1.notify_all();
+            Ok(buf.len())
         }
-        if let Some((r, g, b)) = self.custom_bg {
-            palette.background = wezterm_term::color::RgbColor::new_8bpc(r, g, b).into();
+
+        fn flush(&mut self) -> io::Result<()> {
+            let mut state = self.0 .0.lock();
+            state.flush_gen = state.flush_gen.wrapping_add(1);
+            self.0 .1.notify_all();
+            Ok(())
         }
-        palette
-    }
-}
-
-#[cfg(feature = "backend-wezterm")]
-struct SharedConfig(RwLock<WeztermConfig>);
-
-#[cfg(feature = "backend-wezterm")]
-impl std::fmt::Debug for SharedConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SharedConfig").finish()
-    }
-}
-
-#[cfg(feature = "backend-wezterm")]
-impl wezterm_term::TerminalConfiguration for SharedConfig {
-    fn scrollback_size(&self) -> usize {
-        self.0.read().scrollback_size
     }
 
-    fn color_palette(&self) -> wezterm_term::color::ColorPalette {
-        self.0.read().color_palette()
-    }
-}
-
-pub struct WeztermBackend {
-    #[cfg(feature = "backend-wezterm")]
-    terminal: Arc<RwLock<wezterm_term::Terminal>>,
-    #[cfg(feature = "backend-wezterm")]
-    config: Arc<SharedConfig>,
-    rows: u16,
-    cols: u16,
-    #[cfg(feature = "backend-wezterm")]
-    output_buffer: Vec<u8>,
-    #[cfg(feature = "backend-wezterm")]
-    is_invalidated: bool,
-    #[cfg(feature = "backend-wezterm")]
-    event_tx: Option<EventSender>,
-    #[cfg(feature = "backend-wezterm")]
-    prev_scrollback_len: usize,
-    #[cfg(feature = "backend-wezterm")]
-    damage: DamageRegion,
-    #[cfg(feature = "backend-wezterm")]
-    last_render_seqno: usize,
-    #[cfg(feature = "backend-wezterm")]
-    prev_alt_screen: bool,
-}
-
-#[cfg(feature = "backend-wezterm")]
-impl WeztermBackend {
-    pub fn set_event_sender(&mut self, tx: EventSender) {
-        self.event_tx = Some(tx);
+    #[derive(Debug)]
+    struct WeztermConfig {
+        scrollback_size: usize,
+        custom_fg: Option<(u8, u8, u8)>,
+        custom_bg: Option<(u8, u8, u8)>,
     }
 
-    pub fn is_invalidated(&self) -> bool {
-        self.is_invalidated
+    #[derive(Debug)]
+    struct SharedConfig(RwLock<WeztermConfig>);
+
+    impl TerminalConfiguration for SharedConfig {
+        fn scrollback_size(&self) -> usize {
+            self.0.read().scrollback_size
+        }
+
+        fn color_palette(&self) -> ColorPalette {
+            let mut palette = ColorPalette::default();
+            let cfg = self.0.read();
+            if let Some((r, g, b)) = cfg.custom_fg {
+                palette.foreground =
+                    SrgbaTuple(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0);
+            }
+            if let Some((r, g, b)) = cfg.custom_bg {
+                palette.background =
+                    SrgbaTuple(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0);
+            }
+            palette
+        }
     }
 
-    pub fn clear_invalidated(&mut self) {
-        self.is_invalidated = false;
+    pub struct WeztermBackend {
+        terminal: Arc<Mutex<wezterm_term::Terminal>>,
+        config: Arc<SharedConfig>,
+        rows: u16,
+        cols: u16,
+        output: Arc<(Mutex<SharedWriterState>, Condvar)>,
+        pending_async_write: bool,
+        is_invalidated: bool,
+        event_tx: Option<EventSender>,
+        prev_scrollback_len: usize,
+        prev_alt_screen: bool,
+        initial_title: String,
     }
 
-    pub fn set_default_colors(&mut self, fg: (u8, u8, u8), bg: (u8, u8, u8)) {
-        let mut config = self.config.0.write();
-        config.custom_fg = Some(fg);
-        config.custom_bg = Some(bg);
-    }
+    impl WeztermBackend {
+        pub fn set_event_sender(&mut self, tx: EventSender) {
+            self.event_tx = Some(tx);
+        }
 
-    fn convert_color(attr: wezterm_term::color::ColorAttribute) -> Color {
-        match attr {
-            wezterm_term::color::ColorAttribute::Default => Color::Default,
-            wezterm_term::color::ColorAttribute::PaletteIndex(idx) => Color::Indexed(idx),
-            wezterm_term::color::ColorAttribute::TrueColorWithDefaultFallback(c)
-            | wezterm_term::color::ColorAttribute::TrueColorWithPaletteFallback(c, _) => {
-                let (r, g, b, _) = c.to_srgb_u8();
-                Color::Rgb(r, g, b)
+        pub fn is_invalidated(&self) -> bool {
+            self.is_invalidated
+        }
+
+        pub fn clear_invalidated(&mut self) {
+            self.is_invalidated = false;
+        }
+
+        pub fn set_default_colors(&mut self, fg: (u8, u8, u8), bg: (u8, u8, u8)) {
+            let mut cfg = self.config.0.write();
+            cfg.custom_fg = Some(fg);
+            cfg.custom_bg = Some(bg);
+        }
+
+        #[inline]
+        fn convert_color(color: ColorAttribute) -> Color {
+            match color {
+                ColorAttribute::Default => Color::Default,
+                ColorAttribute::PaletteIndex(idx) => Color::Indexed(idx),
+                ColorAttribute::TrueColorWithPaletteFallback(rgba, _)
+                | ColorAttribute::TrueColorWithDefaultFallback(rgba) => {
+                    let (r, g, b, _) = rgba.to_srgb_u8();
+                    Color::Rgb(r, g, b)
+                }
             }
         }
-    }
 
-    fn convert_attrs(attrs: &wezterm_term::CellAttributes) -> CellAttrs {
-        use wezterm_term::{Blink, Intensity, Underline};
-
-        let mut cell_attrs = CellAttrs::empty();
-        if attrs.intensity() == Intensity::Bold {
-            cell_attrs |= CellAttrs::BOLD;
+        #[inline]
+        fn convert_attrs(attrs: &CellAttributes) -> CellAttrs {
+            let mut flags = CellAttrs::empty();
+            if attrs.intensity() == wezterm_term::Intensity::Bold {
+                flags.insert(CellAttrs::BOLD);
+            }
+            if attrs.italic() {
+                flags.insert(CellAttrs::ITALIC);
+            }
+            if attrs.underline() != Underline::None {
+                flags.insert(CellAttrs::UNDERLINE);
+            }
+            if attrs.blink() != wezterm_term::Blink::None {
+                flags.insert(CellAttrs::BLINK);
+            }
+            if attrs.reverse() {
+                flags.insert(CellAttrs::REVERSE);
+            }
+            if attrs.strikethrough() {
+                flags.insert(CellAttrs::STRIKE);
+            }
+            flags
         }
-        if attrs.italic() {
-            cell_attrs |= CellAttrs::ITALIC;
-        }
-        if attrs.underline() != Underline::None {
-            cell_attrs |= CellAttrs::UNDERLINE;
-        }
-        if attrs.blink() != Blink::None {
-            cell_attrs |= CellAttrs::BLINK;
-        }
-        if attrs.reverse() {
-            cell_attrs |= CellAttrs::REVERSE;
-        }
-        if attrs.strikethrough() {
-            cell_attrs |= CellAttrs::STRIKE;
-        }
-        cell_attrs
-    }
 
-    #[cfg(feature = "backend-wezterm")]
-    fn convert_underline_style(underline: wezterm_term::Underline) -> UnderlineStyle {
-        use wezterm_term::Underline;
-        match underline {
-            Underline::None => UnderlineStyle::None,
-            Underline::Single => UnderlineStyle::Single,
-            Underline::Double => UnderlineStyle::Double,
-            Underline::Curly => UnderlineStyle::Curly,
-            Underline::Dotted => UnderlineStyle::Dotted,
-            Underline::Dashed => UnderlineStyle::Dashed,
+        #[inline]
+        fn convert_underline_style(underline: Underline) -> UnderlineStyle {
+            match underline {
+                Underline::None => UnderlineStyle::None,
+                Underline::Single => UnderlineStyle::Single,
+                Underline::Double => UnderlineStyle::Double,
+                Underline::Curly => UnderlineStyle::Curly,
+                Underline::Dotted => UnderlineStyle::Dotted,
+                Underline::Dashed => UnderlineStyle::Dashed,
+            }
         }
-    }
-}
 
-#[cfg(feature = "backend-wezterm")]
-impl VtBackend for WeztermBackend {
-    fn new(rows: u16, cols: u16) -> Result<Self> {
-        let size = wezterm_term::TerminalSize {
-            rows: rows as usize,
-            cols: cols as usize,
-            pixel_width: 0,
-            pixel_height: 0,
-            dpi: 0,
-        };
+        #[inline]
+        fn convert_wez_line_cells(line: &mut wezterm_term::Line, cols: usize) -> Vec<Cell> {
+            let wez_cells = line.cells_mut();
+            let cell_count = wez_cells.len().min(cols);
+            let mut result = vec![Cell::new(' '); cols];
 
-        let config = Arc::new(SharedConfig(RwLock::new(WeztermConfig {
-            scrollback_size: 10000,
-            custom_fg: None,
-            custom_bg: None,
-        })));
+            let mut col = 0;
+            while col < cell_count {
+                let wez_cell = &wez_cells[col];
+                let width = wez_cell.width();
 
-        let terminal = wezterm_term::Terminal::new(
-            size,
-            config.clone(),
-            "vtermrs",
-            "1.0",
-            Box::<Vec<u8>>::default(),
-        );
+                if width == 0 {
+                    result[col] = Cell {
+                        chars: ['\0'; 6],
+                        char_count: 0,
+                        width: 0,
+                        fg: Color::Default,
+                        bg: Color::Default,
+                        attrs: CellAttrs::empty(),
+                        underline_style: UnderlineStyle::None,
+                        underline_color: None,
+                    };
+                    col += 1;
+                    continue;
+                }
 
-        Ok(Self {
-            terminal: Arc::new(RwLock::new(terminal)),
-            config,
-            rows,
-            cols,
-            output_buffer: Vec::with_capacity(256),
-            is_invalidated: true,
-            event_tx: None,
-            prev_scrollback_len: 0,
-            damage: DamageRegion {
-                start_row: 0,
-                end_row: rows,
-                is_full_redraw: true,
-            },
-            last_render_seqno: 0,
-            prev_alt_screen: false,
-        })
-    }
+                let mut chars = ['\0'; 6];
+                let mut char_count = 0;
+                for ch in wez_cell.str().chars().take(6) {
+                    chars[char_count] = ch;
+                    char_count += 1;
+                }
+                let attrs = wez_cell.attrs();
+                let fg = Self::convert_color(attrs.foreground());
+                let bg = Self::convert_color(attrs.background());
+                let cell_attrs = Self::convert_attrs(attrs);
+                let underline_style = Self::convert_underline_style(attrs.underline());
+                let underline_color = match attrs.underline_color() {
+                    ColorAttribute::Default => None,
+                    other => Some(Self::convert_color(other)),
+                };
 
-    fn process_input(&mut self, data: &[u8]) -> Result<()> {
-        {
-            let mut terminal = self.terminal.write();
-            terminal.advance_bytes(data);
+                result[col] = Cell {
+                    chars,
+                    char_count: char_count as u8,
+                    width: width as u8,
+                    fg: fg.clone(),
+                    bg: bg.clone(),
+                    attrs: cell_attrs,
+                    underline_style,
+                    underline_color: underline_color.clone(),
+                };
+
+                // Mark trailing continuation columns of wide characters with width = 0.
+                if width > 1 {
+                    for offset in 1..width {
+                        if col + offset < cols {
+                            result[col + offset] = Cell {
+                                chars: ['\0'; 6],
+                                char_count: 0,
+                                width: 0,
+                                fg: fg.clone(),
+                                bg: bg.clone(),
+                                attrs: cell_attrs,
+                                underline_style,
+                                underline_color: underline_color.clone(),
+                            };
+                        }
+                    }
+                    col += width;
+                } else {
+                    col += 1;
+                }
+            }
+
+            result
+        }
+
+        fn capture_scrollback_locked(&mut self, terminal: &mut wezterm_term::Terminal) {
+            let is_alt = terminal.is_alt_screen_active();
+            if is_alt != self.prev_alt_screen {
+                self.prev_alt_screen = is_alt;
+                if let Some(ref tx) = self.event_tx {
+                    let _ = tx.send(TermEvent::AltScreenChanged(is_alt));
+                }
+            }
+            if is_alt {
+                return;
+            }
 
             let current_scrollback = terminal.screen().scrollback_rows();
             let visible_rows = terminal.get_size().rows;
@@ -208,321 +255,363 @@ impl VtBackend for WeztermBackend {
 
             if actual_scrollback > self.prev_scrollback_len {
                 let delta = actual_scrollback - self.prev_scrollback_len;
-
-                let screen = terminal.screen_mut();
-                let mut lines_to_send = Vec::with_capacity(delta);
                 let cols = self.cols as usize;
+                let mut lines_to_send = Vec::with_capacity(delta);
 
-                for i in (0..delta).rev() {
-                    let row_index = -(i as i32 + 1);
-                    let phys_row = screen.scrollback_or_visible_row(row_index);
-                    let line = screen.line_mut(phys_row);
-                    let line_ref: &wezterm_term::Line = &*line;
-
-                    let mut cells = Vec::with_capacity(cols);
-                    let mut col = 0usize;
-
-                    for cell_ref in line_ref.visible_cells() {
-                        if col >= cols {
-                            break;
-                        }
-                        let mut chars = ['\0'; 6];
-                        let mut char_count = 0;
-                        for ch in cell_ref.str().chars().take(6) {
-                            chars[char_count] = ch;
-                            char_count += 1;
-                        }
-                        let attrs = cell_ref.attrs();
-                        let width = cell_ref.width() as u8;
-                        cells.push(Cell {
-                            chars,
-                            char_count: char_count as u8,
-                            width,
-                            fg: Self::convert_color(attrs.foreground()),
-                            bg: Self::convert_color(attrs.background()),
-                            attrs: Self::convert_attrs(attrs),
-                            underline_style: Self::convert_underline_style(attrs.underline()),
-                            underline_color: None,
-                        });
-                        col += width as usize;
+                {
+                    let screen = terminal.screen_mut();
+                    for i in (0..delta).rev() {
+                        let row_index = -(i as i32 + 1);
+                        let phys_row = screen.scrollback_or_visible_row(row_index);
+                        let line = screen.line_mut(phys_row);
+                        let wrapped = line.last_cell_was_wrapped();
+                        let cells = Self::convert_wez_line_cells(line, cols);
+                        lines_to_send.push(ScrollbackLine { cells, wrapped });
                     }
-
-                    while cells.len() < cols {
-                        cells.push(Cell::new(' '));
-                    }
-
-                    lines_to_send.push(ScrollbackLine {
-                        cells,
-                        wrapped: false,
-                    });
                 }
 
-                if let Some(tx) = &self.event_tx {
-                    let _ = tx.send(TermEvent::ScrollbackPushBatch(lines_to_send));
+                if let Some(ref tx) = self.event_tx {
+                    if lines_to_send.len() == 1 {
+                        let _ = tx.send(TermEvent::ScrollbackPush(
+                            lines_to_send.into_iter().next().unwrap(),
+                        ));
+                    } else if !lines_to_send.is_empty() {
+                        let _ = tx.send(TermEvent::ScrollbackPushBatch(lines_to_send));
+                    }
                 }
+
+                self.prev_scrollback_len = actual_scrollback;
+
+                if actual_scrollback >= HISTORY_FLUSH_THRESHOLD {
+                    terminal.erase_scrollback();
+                    self.prev_scrollback_len = 0;
+                }
+            } else if actual_scrollback < self.prev_scrollback_len {
                 self.prev_scrollback_len = actual_scrollback;
             }
         }
 
-        self.is_invalidated = true;
-        Ok(())
-    }
-
-    fn get_screen_cell(&self, row: u16, col: u16) -> Cell {
-        if row >= self.rows || col >= self.cols {
-            return Cell::new(' ');
-        }
-        let batch = self.get_screen_rows_batch(row, row + 1);
-        if batch.is_empty() || col as usize >= batch[0].len() {
-            Cell::new(' ')
-        } else {
-            batch[0][col as usize].clone()
-        }
-    }
-
-    fn get_screen_line(&self, row: u16) -> Vec<Cell> {
-        if row >= self.rows {
-            return vec![Cell::new(' '); self.cols as usize];
-        }
-        let batch = self.get_screen_rows_batch(row, row + 1);
-        if batch.is_empty() {
-            vec![Cell::new(' '); self.cols as usize]
-        } else {
-            batch[0].clone()
-        }
-    }
-
-    fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
-        let mut terminal = self.terminal.write();
-        let size = wezterm_term::TerminalSize {
-            rows: rows as usize,
-            cols: cols as usize,
-            pixel_width: 0,
-            pixel_height: 0,
-            dpi: 0,
-        };
-        terminal.resize(size);
-        self.rows = rows;
-        self.cols = cols;
-        self.is_invalidated = true;
-        Ok(())
-    }
-
-    fn get_cursor(&self) -> CursorPos {
-        let terminal = self.terminal.read();
-        let pos = terminal.cursor_pos();
-        CursorPos {
-            row: pos.y as u16,
-            col: pos.x as u16,
-        }
-    }
-
-    fn is_screen_eol(&self, row: u16, col: u16) -> bool {
-        let mut terminal = self.terminal.write();
-        let screen = terminal.screen_mut();
-        let phys_row = screen.scrollback_or_visible_row(row as i32);
-        let line = screen.line_mut(phys_row);
-        col as usize >= line.len()
-    }
-
-    fn get_title(&self) -> Option<String> {
-        let terminal = self.terminal.read();
-        Some(terminal.get_title().to_string())
-    }
-
-    fn get_directory(&self) -> Option<String> {
-        let terminal = self.terminal.read();
-        terminal.get_current_dir().map(|url| url.path().to_string())
-    }
-
-    fn get_damage(&self) -> DamageRegion {
-        if self.is_invalidated {
-            DamageRegion {
-                start_row: 0,
-                end_row: self.rows,
-                is_full_redraw: true,
+        fn map_mods(mods: Modifiers) -> KeyModifiers {
+            let mut out = KeyModifiers::NONE;
+            if mods.contains(Modifiers::SHIFT) {
+                out |= KeyModifiers::SHIFT;
             }
-        } else {
-            DamageRegion::default()
-        }
-    }
-
-    fn clear_damage(&mut self) {
-        self.is_invalidated = false;
-    }
-
-    fn keyboard_unichar(&mut self, c: char, modifiers: Modifiers) {
-        if modifiers.contains(Modifiers::CTRL) {
-            let ctrl_char = match c {
-                'a'..='z' => Some((c as u8) - b'a' + 1),
-                'A'..='Z' => Some((c as u8) - b'A' + 1),
-                '@' => Some(0),
-                '[' => Some(27),
-                '\\' => Some(28),
-                ']' => Some(29),
-                '^' => Some(30),
-                '_' => Some(31),
-                _ => None,
-            };
-            if let Some(byte) = ctrl_char {
-                if modifiers.contains(Modifiers::ALT) {
-                    self.output_buffer.push(0x1b);
-                }
-                self.output_buffer.push(byte);
-                return;
+            if mods.contains(Modifiers::ALT) {
+                out |= KeyModifiers::ALT;
             }
+            if mods.contains(Modifiers::CTRL) {
+                out |= KeyModifiers::CTRL;
+            }
+            out
         }
 
-        if modifiers.contains(Modifiers::ALT) {
-            self.output_buffer.push(0x1b);
-        }
-
-        let mut buf = [0u8; 4];
-        let encoded = c.encode_utf8(&mut buf);
-        self.output_buffer.extend_from_slice(encoded.as_bytes());
-    }
-
-    fn keyboard_key(&mut self, key: TermKey, modifiers: Modifiers) {
-        let base_seq: &[u8] = match key {
-            TermKey::Enter => b"\r",
-            TermKey::Tab => b"\t",
-            TermKey::Backspace => b"\x7f",
-            TermKey::Escape => b"\x1b",
-            TermKey::Up => b"\x1b[A",
-            TermKey::Down => b"\x1b[B",
-            TermKey::Right => b"\x1b[C",
-            TermKey::Left => b"\x1b[D",
-            TermKey::Insert => b"\x1b[2~",
-            TermKey::Delete => b"\x1b[3~",
-            TermKey::Home => b"\x1b[H",
-            TermKey::End => b"\x1b[F",
-            TermKey::PageUp => b"\x1b[5~",
-            TermKey::PageDown => b"\x1b[6~",
-            TermKey::Function(1) => b"\x1bOP",
-            TermKey::Function(2) => b"\x1bOQ",
-            TermKey::Function(3) => b"\x1bOR",
-            TermKey::Function(4) => b"\x1bOS",
-            TermKey::Function(5) => b"\x1b[15~",
-            TermKey::Function(6) => b"\x1b[17~",
-            TermKey::Function(7) => b"\x1b[18~",
-            TermKey::Function(8) => b"\x1b[19~",
-            TermKey::Function(9) => b"\x1b[20~",
-            TermKey::Function(10) => b"\x1b[21~",
-            TermKey::Function(11) => b"\x1b[23~",
-            TermKey::Function(12) => b"\x1b[24~",
-            TermKey::Keypad(0) => b"\x1bOp",
-            TermKey::Keypad(1) => b"\x1bOq",
-            TermKey::Keypad(2) => b"\x1bOr",
-            TermKey::Keypad(3) => b"\x1bOs",
-            TermKey::Keypad(4) => b"\x1bOt",
-            TermKey::Keypad(5) => b"\x1bOu",
-            TermKey::Keypad(6) => b"\x1bOv",
-            TermKey::Keypad(7) => b"\x1bOw",
-            TermKey::Keypad(8) => b"\x1bOx",
-            TermKey::Keypad(9) => b"\x1bOy",
-            TermKey::KeypadPlus => b"\x1bOk",
-            TermKey::KeypadMinus => b"\x1bOm",
-            TermKey::KeypadMult => b"\x1bOj",
-            TermKey::KeypadDivide => b"\x1bOo",
-            TermKey::KeypadEqual => b"\x1bOX",
-            TermKey::KeypadPeriod => b"\x1bOn",
-            TermKey::KeypadComma => b"\x1bOl",
-            TermKey::KeypadEnter => b"\x1bOM",
-            _ => return,
-        };
-
-        if modifiers.contains(Modifiers::ALT) && !base_seq.starts_with(b"\x1b") {
-            self.output_buffer.push(0x1b);
-        }
-
-        self.output_buffer.extend_from_slice(base_seq);
-    }
-
-    fn keyboard_start_paste(&mut self) {
-        self.output_buffer.extend_from_slice(b"\x1b[200~");
-    }
-
-    fn keyboard_end_paste(&mut self) {
-        self.output_buffer.extend_from_slice(b"\x1b[201~");
-    }
-
-    fn keyboard_string(&mut self, s: &str) {
-        self.output_buffer.extend_from_slice(s.as_bytes());
-    }
-
-    fn output_read(&mut self, buf: &mut [u8]) -> usize {
-        let len = self.output_buffer.len().min(buf.len());
-        buf[..len].copy_from_slice(&self.output_buffer[..len]);
-        self.output_buffer.drain(..len);
-        len
-    }
-
-    fn get_rows(&self) -> u16 {
-        self.rows
-    }
-
-    fn get_cols(&self) -> u16 {
-        self.cols
-    }
-
-    fn get_screen_rows_batch(&self, start_row: u16, end_row: u16) -> Vec<Vec<Cell>> {
-        let cols = self.cols as usize;
-        let mut terminal = self.terminal.write();
-        let screen = terminal.screen_mut();
-
-        (start_row..end_row)
-            .map(|row| {
-                let phys_row = screen.scrollback_or_visible_row(row as i32);
-                let line = screen.line_mut(phys_row);
-
-                // Use cells_mut() for O(1) slice access (VecStorage is already Vec<Cell>)
-                // This avoids the O(n) visible_cells().find() pattern
-                let wez_cells = line.cells_mut();
-                let cell_count = wez_cells.len().min(cols);
-
-                let mut result = vec![Cell::new(' '); cols];
-
-                let mut col = 0;
-                while col < cell_count {
-                    let wez_cell = &wez_cells[col];
-                    let width = wez_cell.width();
-
-                    // Skip placeholder cells (width 0) that follow wide characters
-                    if width == 0 {
-                        col += 1;
-                        continue;
-                    }
-
-                    let mut chars = ['\0'; 6];
-                    let mut char_count = 0;
-                    for ch in wez_cell.str().chars().take(6) {
-                        chars[char_count] = ch;
-                        char_count += 1;
-                    }
-                    let attrs = wez_cell.attrs();
-
-                    result[col] = Cell {
-                        chars,
-                        char_count: char_count as u8,
-                        width: width as u8,
-                        fg: Self::convert_color(attrs.foreground()),
-                        bg: Self::convert_color(attrs.background()),
-                        attrs: Self::convert_attrs(attrs),
-                        underline_style: Self::convert_underline_style(attrs.underline()),
-                        underline_color: None,
-                    };
-
-                    col += 1;
-                }
-                result
+        fn map_key(key: TermKey) -> Option<KeyCode> {
+            Some(match key {
+                TermKey::Enter => KeyCode::Char('\r'),
+                TermKey::Tab => KeyCode::Tab,
+                TermKey::Backspace => KeyCode::Backspace,
+                TermKey::Escape => KeyCode::Escape,
+                TermKey::Up => KeyCode::UpArrow,
+                TermKey::Down => KeyCode::DownArrow,
+                TermKey::Left => KeyCode::LeftArrow,
+                TermKey::Right => KeyCode::RightArrow,
+                TermKey::Insert => KeyCode::Insert,
+                TermKey::Delete => KeyCode::Delete,
+                TermKey::Home => KeyCode::Home,
+                TermKey::End => KeyCode::End,
+                TermKey::PageUp => KeyCode::PageUp,
+                TermKey::PageDown => KeyCode::PageDown,
+                TermKey::Function(n) => KeyCode::Function(n),
+                TermKey::Keypad(0) => KeyCode::Numpad0,
+                TermKey::Keypad(1) => KeyCode::Numpad1,
+                TermKey::Keypad(2) => KeyCode::Numpad2,
+                TermKey::Keypad(3) => KeyCode::Numpad3,
+                TermKey::Keypad(4) => KeyCode::Numpad4,
+                TermKey::Keypad(5) => KeyCode::Numpad5,
+                TermKey::Keypad(6) => KeyCode::Numpad6,
+                TermKey::Keypad(7) => KeyCode::Numpad7,
+                TermKey::Keypad(8) => KeyCode::Numpad8,
+                TermKey::Keypad(9) => KeyCode::Numpad9,
+                TermKey::Keypad(_) => return None,
+                TermKey::KeypadMult => KeyCode::Multiply,
+                TermKey::KeypadPlus => KeyCode::Add,
+                TermKey::KeypadComma => KeyCode::Separator,
+                TermKey::KeypadMinus => KeyCode::Subtract,
+                TermKey::KeypadPeriod => KeyCode::Decimal,
+                TermKey::KeypadDivide => KeyCode::Divide,
+                TermKey::KeypadEnter => KeyCode::Char('\r'),
+                TermKey::KeypadEqual => KeyCode::Char('='),
             })
-            .collect()
+        }
     }
+
+    impl VtBackend for WeztermBackend {
+        fn new(rows: u16, cols: u16) -> Result<Self> {
+            let safe_rows = rows.max(1);
+            let safe_cols = cols.max(1);
+            let size = wezterm_term::TerminalSize {
+                rows: safe_rows as usize,
+                cols: safe_cols as usize,
+                pixel_width: 0,
+                pixel_height: 0,
+                dpi: 0,
+            };
+
+            let config = Arc::new(SharedConfig(RwLock::new(WeztermConfig {
+                scrollback_size: 10000,
+                custom_fg: None,
+                custom_bg: None,
+            })));
+
+            let output = Arc::new((
+                Mutex::new(SharedWriterState {
+                    buf: Vec::with_capacity(256),
+                    flush_gen: 0,
+                }),
+                Condvar::new(),
+            ));
+            let writer = Box::new(SharedWriter(output.clone()));
+
+            let terminal =
+                wezterm_term::Terminal::new(size, config.clone(), "vtermrs", "1.0", writer);
+            let initial_title = terminal.get_title().to_string();
+
+            Ok(Self {
+                terminal: Arc::new(Mutex::new(terminal)),
+                config,
+                rows: safe_rows,
+                cols: safe_cols,
+                output,
+                pending_async_write: false,
+                is_invalidated: true,
+                event_tx: None,
+                prev_scrollback_len: 0,
+                prev_alt_screen: false,
+                initial_title,
+            })
+        }
+
+        fn process_input(&mut self, data: &[u8]) -> Result<()> {
+            if data.contains(&0x1b) {
+                self.pending_async_write = true;
+            }
+            let term_arc = self.terminal.clone();
+            let mut terminal = term_arc.lock();
+
+            if data.len() <= INPUT_CHUNK_BYTES {
+                terminal.advance_bytes(data);
+                self.capture_scrollback_locked(&mut terminal);
+            } else {
+                for chunk in data.chunks(INPUT_CHUNK_BYTES) {
+                    terminal.advance_bytes(chunk);
+                    self.capture_scrollback_locked(&mut terminal);
+                }
+            }
+
+            self.is_invalidated = true;
+            Ok(())
+        }
+
+        fn get_screen_cell(&self, row: u16, col: u16) -> Cell {
+            if row >= self.rows || col >= self.cols {
+                return Cell::new(' ');
+            }
+            let batch = self.get_screen_rows_batch(row, row + 1);
+            if batch.is_empty() || col as usize >= batch[0].len() {
+                Cell::new(' ')
+            } else {
+                batch[0][col as usize].clone()
+            }
+        }
+
+        fn get_screen_line(&self, row: u16) -> Vec<Cell> {
+            if row >= self.rows {
+                return vec![Cell::new(' '); self.cols as usize];
+            }
+            let batch = self.get_screen_rows_batch(row, row + 1);
+            if batch.is_empty() {
+                vec![Cell::new(' '); self.cols as usize]
+            } else {
+                batch[0].clone()
+            }
+        }
+
+        fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
+            let safe_rows = rows.max(1);
+            let safe_cols = cols.max(1);
+            let mut terminal = self.terminal.lock();
+            let size = wezterm_term::TerminalSize {
+                rows: safe_rows as usize,
+                cols: safe_cols as usize,
+                pixel_width: 0,
+                pixel_height: 0,
+                dpi: 0,
+            };
+            terminal.resize(size);
+            self.rows = safe_rows;
+            self.cols = safe_cols;
+            if !terminal.is_alt_screen_active() {
+                let current = terminal.screen().scrollback_rows();
+                self.prev_scrollback_len = current.saturating_sub(safe_rows as usize);
+            }
+            self.is_invalidated = true;
+            Ok(())
+        }
+
+        fn get_cursor(&self) -> CursorPos {
+            let terminal = self.terminal.lock();
+            let pos = terminal.cursor_pos();
+            CursorPos {
+                row: (pos.y.max(0) as u16).min(self.rows.saturating_sub(1)),
+                col: (pos.x as u16).min(self.cols.saturating_sub(1)),
+            }
+        }
+
+        fn is_screen_eol(&self, row: u16, col: u16) -> bool {
+            if row >= self.rows || col >= self.cols {
+                return true;
+            }
+            let mut terminal = self.terminal.lock();
+            let screen = terminal.screen_mut();
+            let phys_row = screen.scrollback_or_visible_row(row as i32);
+            let line = screen.line_mut(phys_row);
+            let cells = line.cells_mut();
+            for cell in cells.iter().skip(col as usize).take((self.cols - col) as usize) {
+                let s = cell.str();
+                if !s.is_empty() && s != " " {
+                    return false;
+                }
+            }
+            true
+        }
+
+        fn is_alt_screen(&self) -> bool {
+            self.terminal.lock().is_alt_screen_active()
+        }
+
+        fn get_title(&self) -> Option<String> {
+            let terminal = self.terminal.lock();
+            let t = terminal.get_title();
+            if t.is_empty() || t == self.initial_title {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        }
+
+        fn get_directory(&self) -> Option<String> {
+            let terminal = self.terminal.lock();
+            terminal.get_current_dir().map(|url| url.path().to_string())
+        }
+
+        fn get_damage(&self) -> DamageRegion {
+            if self.is_invalidated {
+                DamageRegion {
+                    start_row: 0,
+                    end_row: self.rows,
+                    is_full_redraw: true,
+                }
+            } else {
+                DamageRegion::default()
+            }
+        }
+
+        fn clear_damage(&mut self) {
+            self.is_invalidated = false;
+        }
+
+        fn keyboard_unichar(&mut self, c: char, modifiers: Modifiers) {
+            let bytes = encode_unichar(c, modifiers);
+            self.output.0.lock().buf.extend_from_slice(&bytes);
+        }
+
+        fn keyboard_key(&mut self, key: TermKey, modifiers: Modifiers) {
+            if let Some(kc) = Self::map_key(key) {
+                let prev_gen = self.output.0.lock().flush_gen;
+                {
+                    let mut terminal = self.terminal.lock();
+                    let _ = terminal.key_down(kc, Self::map_mods(modifiers));
+                }
+                // Wait briefly for wezterm's ThreadedWriter to flush the encoded key.
+                let mut state = self.output.0.lock();
+                if state.flush_gen == prev_gen && state.buf.is_empty() {
+                    let _ = self.output.1.wait_for(&mut state, Duration::from_millis(5));
+                }
+            }
+        }
+
+        fn keyboard_start_paste(&mut self) {
+            if self.terminal.lock().bracketed_paste_enabled() {
+                self.output.0.lock().buf.extend_from_slice(b"\x1b[200~");
+            }
+        }
+
+        fn keyboard_end_paste(&mut self) {
+            if self.terminal.lock().bracketed_paste_enabled() {
+                self.output.0.lock().buf.extend_from_slice(b"\x1b[201~");
+            }
+        }
+
+        fn keyboard_string(&mut self, s: &str) {
+            self.output.0.lock().buf.extend_from_slice(s.as_bytes());
+        }
+
+        fn output_read(&mut self, buf: &mut [u8]) -> usize {
+            let mut state = self.output.0.lock();
+            if state.buf.is_empty() && self.pending_async_write {
+                let _ = self.output.1.wait_for(&mut state, Duration::from_millis(2));
+                self.pending_async_write = false;
+            }
+            let len = state.buf.len().min(buf.len());
+            if len > 0 {
+                buf[..len].copy_from_slice(&state.buf[..len]);
+                state.buf.drain(..len);
+            }
+            len
+        }
+
+        fn get_rows(&self) -> u16 {
+            self.rows
+        }
+
+        fn get_cols(&self) -> u16 {
+            self.cols
+        }
+
+        fn get_screen_rows_batch(&self, start_row: u16, end_row: u16) -> Vec<Vec<Cell>> {
+            let clamped_start = start_row.min(self.rows);
+            let clamped_end = end_row.min(self.rows);
+            if clamped_start >= clamped_end {
+                return Vec::new();
+            }
+
+            let cols = self.cols as usize;
+            let mut terminal = self.terminal.lock();
+            let screen = terminal.screen_mut();
+
+            (clamped_start..clamped_end)
+                .map(|row| {
+                    let phys_row = screen.scrollback_or_visible_row(row as i32);
+                    let line = screen.line_mut(phys_row);
+                    Self::convert_wez_line_cells(line, cols)
+                })
+                .collect()
+        }
+    }
+}
+
+#[cfg(feature = "backend-wezterm")]
+pub use imp::WeztermBackend;
+
+#[cfg(not(feature = "backend-wezterm"))]
+pub struct WeztermBackend {
+    rows: u16,
+    cols: u16,
 }
 
 #[cfg(not(feature = "backend-wezterm"))]
 impl WeztermBackend {
-    pub fn set_event_sender(&mut self, _tx: crate::event::EventSender) {}
+    pub fn set_event_sender(&mut self, _tx: EventSender) {}
     pub fn is_invalidated(&self) -> bool {
         false
     }
@@ -535,70 +624,51 @@ impl VtBackend for WeztermBackend {
     fn new(rows: u16, cols: u16) -> Result<Self> {
         Ok(Self { rows, cols })
     }
-
     fn process_input(&mut self, _data: &[u8]) -> Result<()> {
         Ok(())
     }
-
     fn get_screen_cell(&self, _row: u16, _col: u16) -> Cell {
         Cell::new(' ')
     }
-
     fn get_screen_line(&self, _row: u16) -> Vec<Cell> {
         vec![Cell::new(' '); self.cols as usize]
     }
-
-    fn get_screen_rows_batch(&self, _start_row: u16, _end_row: u16) -> Vec<Vec<Cell>> {
-        vec![vec![Cell::new(' '); self.cols as usize]; (_end_row - _start_row) as usize]
+    fn get_screen_rows_batch(&self, start_row: u16, end_row: u16) -> Vec<Vec<Cell>> {
+        let count = end_row.saturating_sub(start_row) as usize;
+        vec![vec![Cell::new(' '); self.cols as usize]; count]
     }
-
     fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
         self.rows = rows;
         self.cols = cols;
         Ok(())
     }
-
     fn get_cursor(&self) -> CursorPos {
         CursorPos { row: 0, col: 0 }
     }
-
     fn is_screen_eol(&self, _row: u16, _col: u16) -> bool {
-        false
+        true
     }
-
     fn get_title(&self) -> Option<String> {
         None
     }
-
     fn get_directory(&self) -> Option<String> {
         None
     }
-
     fn get_damage(&self) -> DamageRegion {
         DamageRegion::default()
     }
-
     fn clear_damage(&mut self) {}
-
     fn keyboard_unichar(&mut self, _c: char, _modifiers: Modifiers) {}
     fn keyboard_key(&mut self, _key: TermKey, _modifiers: Modifiers) {}
     fn keyboard_start_paste(&mut self) {}
     fn keyboard_end_paste(&mut self) {}
-
     fn output_read(&mut self, _buf: &mut [u8]) -> usize {
         0
     }
-
     fn get_rows(&self) -> u16 {
         self.rows
     }
-
     fn get_cols(&self) -> u16 {
         self.cols
     }
 }
-
-#[cfg(feature = "backend-wezterm")]
-unsafe impl Send for WeztermBackend {}
-#[cfg(feature = "backend-wezterm")]
-unsafe impl Sync for WeztermBackend {}

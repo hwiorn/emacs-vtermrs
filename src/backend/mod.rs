@@ -1,5 +1,10 @@
 #![allow(dead_code)]
 
+#[cfg(all(feature = "backend-libvterm", feature = "backend-libvtermrs"))]
+compile_error!(
+    "Features `backend-libvterm` and `backend-libvtermrs` cannot be enabled simultaneously due to C FFI symbol conflicts. Use `--no-default-features` and enable only one."
+);
+
 pub mod alacritty;
 pub mod ghostty;
 pub mod libvterm;
@@ -368,4 +373,157 @@ mod tests {
         let style: UnderlineStyle = Default::default();
         assert_eq!(style, UnderlineStyle::None);
     }
+}
+
+/// Shared xterm-compatible key encoder for backends that don't expose a native key encoder.
+pub(crate) fn encode_xterm_key(
+    key: TermKey,
+    mods: Modifiers,
+    app_cursor: bool,
+    app_keypad: bool,
+) -> Vec<u8> {
+    let mut param: u8 = 1;
+    if mods.contains(Modifiers::SHIFT) {
+        param += 1;
+    }
+    if mods.contains(Modifiers::ALT) {
+        param += 2;
+    }
+    if mods.contains(Modifiers::CTRL) {
+        param += 4;
+    }
+
+    let csi_letter = |ch: char, use_ss3_plain: bool| -> Vec<u8> {
+        if param == 1 {
+            if use_ss3_plain {
+                format!("\x1bO{}", ch).into_bytes()
+            } else {
+                format!("\x1b[{}", ch).into_bytes()
+            }
+        } else {
+            format!("\x1b[1;{}{}", param, ch).into_bytes()
+        }
+    };
+
+    let csi_tilde = |num: u8| -> Vec<u8> {
+        if param == 1 {
+            format!("\x1b[{}~", num).into_bytes()
+        } else {
+            format!("\x1b[{};{}~", num, param).into_bytes()
+        }
+    };
+
+    match key {
+        TermKey::Enter => {
+            if mods.contains(Modifiers::ALT) {
+                b"\x1b\r".to_vec()
+            } else {
+                b"\r".to_vec()
+            }
+        }
+        TermKey::Tab => {
+            if mods.contains(Modifiers::SHIFT) {
+                b"\x1b[Z".to_vec()
+            } else if mods.contains(Modifiers::ALT) {
+                b"\x1b\t".to_vec()
+            } else {
+                b"\t".to_vec()
+            }
+        }
+        TermKey::Backspace => {
+            if mods.contains(Modifiers::ALT) {
+                b"\x1b\x7f".to_vec()
+            } else {
+                b"\x7f".to_vec()
+            }
+        }
+        TermKey::Escape => b"\x1b".to_vec(),
+        TermKey::Up => csi_letter('A', app_cursor),
+        TermKey::Down => csi_letter('B', app_cursor),
+        TermKey::Right => csi_letter('C', app_cursor),
+        TermKey::Left => csi_letter('D', app_cursor),
+        TermKey::Home => csi_letter('H', app_cursor),
+        TermKey::End => csi_letter('F', app_cursor),
+        TermKey::Insert => csi_tilde(2),
+        TermKey::Delete => csi_tilde(3),
+        TermKey::PageUp => csi_tilde(5),
+        TermKey::PageDown => csi_tilde(6),
+        TermKey::Function(1) => csi_letter('P', true),
+        TermKey::Function(2) => csi_letter('Q', true),
+        TermKey::Function(3) => csi_letter('R', true),
+        TermKey::Function(4) => csi_letter('S', true),
+        TermKey::Function(5) => csi_tilde(15),
+        TermKey::Function(6) => csi_tilde(17),
+        TermKey::Function(7) => csi_tilde(18),
+        TermKey::Function(8) => csi_tilde(19),
+        TermKey::Function(9) => csi_tilde(20),
+        TermKey::Function(10) => csi_tilde(21),
+        TermKey::Function(11) => csi_tilde(23),
+        TermKey::Function(12) => csi_tilde(24),
+        TermKey::Function(_) => Vec::new(),
+        TermKey::Keypad(n) if n <= 9 => {
+            if app_keypad {
+                vec![0x1b, b'O', b'p' + n]
+            } else {
+                vec![b'0' + n]
+            }
+        }
+        TermKey::Keypad(_) => Vec::new(),
+        TermKey::KeypadPlus => {
+            if app_keypad { b"\x1bOk".to_vec() } else { b"+".to_vec() }
+        }
+        TermKey::KeypadMinus => {
+            if app_keypad { b"\x1bOm".to_vec() } else { b"-".to_vec() }
+        }
+        TermKey::KeypadMult => {
+            if app_keypad { b"\x1bOj".to_vec() } else { b"*".to_vec() }
+        }
+        TermKey::KeypadDivide => {
+            if app_keypad { b"\x1bOo".to_vec() } else { b"/".to_vec() }
+        }
+        TermKey::KeypadEqual => {
+            if app_keypad { b"\x1bOX".to_vec() } else { b"=".to_vec() }
+        }
+        TermKey::KeypadPeriod => {
+            if app_keypad { b"\x1bOn".to_vec() } else { b".".to_vec() }
+        }
+        TermKey::KeypadComma => {
+            if app_keypad { b"\x1bOl".to_vec() } else { b",".to_vec() }
+        }
+        TermKey::KeypadEnter => {
+            if app_keypad { b"\x1bOM".to_vec() } else { b"\r".to_vec() }
+        }
+    }
+}
+
+/// Shared unichar keyboard encoder supporting Ctrl+[@ Space a-z [ \ ] ^ _ ?] and Alt prefix.
+pub(crate) fn encode_unichar(c: char, mods: Modifiers) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8);
+    if mods.contains(Modifiers::CTRL) {
+        let ctrl_byte = match c {
+            '@' | ' ' => Some(0x00),
+            'a'..='z' => Some((c as u8) - b'a' + 1),
+            'A'..='Z' => Some((c as u8) - b'A' + 1),
+            '[' => Some(0x1b),
+            '\\' => Some(0x1c),
+            ']' => Some(0x1d),
+            '^' => Some(0x1e),
+            '_' => Some(0x1f),
+            '?' => Some(0x7f),
+            _ => None,
+        };
+        if let Some(byte) = ctrl_byte {
+            if mods.contains(Modifiers::ALT) {
+                out.push(0x1b);
+            }
+            out.push(byte);
+            return out;
+        }
+    }
+    if mods.contains(Modifiers::ALT) {
+        out.push(0x1b);
+    }
+    let mut buf = [0u8; 4];
+    out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+    out
 }

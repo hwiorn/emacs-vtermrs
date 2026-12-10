@@ -1,3 +1,4 @@
+mod backend_conformance;
 mod backend_scrollback;
 mod libvterm_compat;
 mod ls_downloads_test;

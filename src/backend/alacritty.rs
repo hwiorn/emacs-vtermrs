@@ -1,530 +1,524 @@
-use crate::backend::{
-    Cell, CellAttrs, Color, CursorPos, DamageRegion, Modifiers, TermKey, UnderlineStyle, VtBackend,
+//! Alacritty VT Backend (`alacritty_terminal` 0.26).
+
+use super::{
+    encode_unichar, encode_xterm_key, Cell, CellAttrs, Color, CursorPos, DamageRegion, Modifiers,
+    TermKey, UnderlineStyle, VtBackend,
 };
+use crate::event::EventSender;
 use anyhow::Result;
 
 #[cfg(feature = "backend-alacritty")]
-use crate::event::{EventSender, TermEvent};
-#[cfg(feature = "backend-alacritty")]
-use crate::scrollback::ScrollbackLine;
-#[cfg(feature = "backend-alacritty")]
-use alacritty_terminal::grid::Dimensions;
-#[cfg(feature = "backend-alacritty")]
-use alacritty_terminal::index::{Column, Line, Point};
-#[cfg(feature = "backend-alacritty")]
-use alacritty_terminal::term::cell::Flags;
-#[cfg(feature = "backend-alacritty")]
-use alacritty_terminal::term::{Config, Term};
-#[cfg(feature = "backend-alacritty")]
-use alacritty_terminal::vte::ansi::Processor;
-#[cfg(feature = "backend-alacritty")]
-use parking_lot::RwLock;
-#[cfg(feature = "backend-alacritty")]
-use std::sync::Arc;
+mod imp {
+    use super::*;
+    use crate::event::TermEvent;
+    use crate::scrollback::ScrollbackLine;
+    use alacritty_terminal::event::{Event as AlacrittyEvent, EventListener};
+    use alacritty_terminal::grid::Dimensions;
+    use alacritty_terminal::index::{Column, Line, Point};
+    use alacritty_terminal::term::cell::{Cell as AlacrittyCell, Flags};
+    use alacritty_terminal::term::{Config, Term, TermMode};
+    use alacritty_terminal::vte::ansi::{Color as AnsiColor, NamedColor, Processor};
+    use parking_lot::{Mutex, RwLock};
+    use std::sync::Arc;
 
-/// Size information for terminal dimensions
-#[cfg(feature = "backend-alacritty")]
-#[derive(Debug, Clone, Copy)]
-struct TermSize {
-    columns: usize,
-    screen_lines: usize,
-}
+    /// Chunk size for `process_input` so even huge single bursts never overflow `scrolling_history`.
+    const INPUT_CHUNK_BYTES: usize = 8192;
+    /// Internal history clear threshold (well below `scrolling_history = 10_000`).
+    const HISTORY_FLUSH_THRESHOLD: usize = 4096;
 
-#[cfg(feature = "backend-alacritty")]
-impl TermSize {
-    fn new(columns: usize, screen_lines: usize) -> Self {
-        Self {
-            columns,
-            screen_lines,
+    struct TermSize {
+        cols: usize,
+        lines: usize,
+    }
+
+    impl Dimensions for TermSize {
+        fn total_lines(&self) -> usize {
+            self.lines
+        }
+
+        fn screen_lines(&self) -> usize {
+            self.lines
+        }
+
+        fn columns(&self) -> usize {
+            self.cols
         }
     }
-}
 
-#[cfg(feature = "backend-alacritty")]
-impl Dimensions for TermSize {
-    fn total_lines(&self) -> usize {
-        self.screen_lines
+    #[derive(Clone)]
+    struct AlacrittyEventProxy {
+        output_buffer: Arc<Mutex<Vec<u8>>>,
+        title: Arc<RwLock<Option<String>>>,
+        event_tx: Arc<RwLock<Option<EventSender>>>,
     }
 
-    fn screen_lines(&self) -> usize {
-        self.screen_lines
-    }
-
-    fn columns(&self) -> usize {
-        self.columns
-    }
-}
-
-/// Void event listener that discards all events
-#[cfg(feature = "backend-alacritty")]
-#[derive(Debug, Clone, Copy)]
-struct VoidListener;
-
-#[cfg(feature = "backend-alacritty")]
-impl alacritty_terminal::event::EventListener for VoidListener {
-    fn send_event(&self, _event: alacritty_terminal::event::Event) {}
-}
-
-pub struct AlacrittyBackend {
-    #[cfg(feature = "backend-alacritty")]
-    term: Arc<RwLock<Term<VoidListener>>>,
-    #[cfg(feature = "backend-alacritty")]
-    parser: RwLock<Processor>,
-    rows: u16,
-    cols: u16,
-    #[cfg(feature = "backend-alacritty")]
-    output_buffer: Vec<u8>,
-    #[cfg(feature = "backend-alacritty")]
-    is_invalidated: bool,
-    #[cfg(feature = "backend-alacritty")]
-    event_tx: Option<EventSender>,
-    #[cfg(feature = "backend-alacritty")]
-    prev_scrollback_len: usize,
-}
-
-#[cfg(feature = "backend-alacritty")]
-impl AlacrittyBackend {
-    pub fn set_event_sender(&mut self, tx: EventSender) {
-        self.event_tx = Some(tx);
-    }
-
-    pub fn is_invalidated(&self) -> bool {
-        self.is_invalidated
-    }
-
-    pub fn clear_invalidated(&mut self) {
-        self.is_invalidated = false;
-    }
-
-    fn convert_color(color: &alacritty_terminal::vte::ansi::Color) -> Color {
-        use alacritty_terminal::vte::ansi::Color as AColor;
-        use alacritty_terminal::vte::ansi::NamedColor;
-
-        match color {
-            AColor::Named(NamedColor::Foreground) | AColor::Named(NamedColor::Background) => {
-                Color::Default
+    impl EventListener for AlacrittyEventProxy {
+        fn send_event(&self, event: AlacrittyEvent) {
+            match event {
+                AlacrittyEvent::PtyWrite(text) => {
+                    self.output_buffer.lock().extend_from_slice(text.as_bytes());
+                }
+                AlacrittyEvent::Title(title) => {
+                    *self.title.write() = if title.is_empty() {
+                        None
+                    } else {
+                        Some(title.clone())
+                    };
+                    if let Some(ref tx) = *self.event_tx.read() {
+                        let _ = tx.send(TermEvent::TitleChanged(title));
+                    }
+                }
+                AlacrittyEvent::ResetTitle => {
+                    *self.title.write() = None;
+                }
+                AlacrittyEvent::Bell => {
+                    if let Some(ref tx) = *self.event_tx.read() {
+                        let _ = tx.send(TermEvent::Bell);
+                    }
+                }
+                _ => {}
             }
-            AColor::Named(named) => {
-                let idx = match named {
-                    NamedColor::Black => 0,
-                    NamedColor::Red => 1,
-                    NamedColor::Green => 2,
-                    NamedColor::Yellow => 3,
-                    NamedColor::Blue => 4,
-                    NamedColor::Magenta => 5,
-                    NamedColor::Cyan => 6,
-                    NamedColor::White => 7,
-                    NamedColor::BrightBlack => 8,
-                    NamedColor::BrightRed => 9,
-                    NamedColor::BrightGreen => 10,
-                    NamedColor::BrightYellow => 11,
-                    NamedColor::BrightBlue => 12,
-                    NamedColor::BrightMagenta => 13,
-                    NamedColor::BrightCyan => 14,
-                    NamedColor::BrightWhite => 15,
-                    _ => return Color::Default,
-                };
-                Color::Indexed(idx)
-            }
-            AColor::Spec(rgb) => Color::Rgb(rgb.r, rgb.g, rgb.b),
-            AColor::Indexed(idx) => Color::Indexed(*idx),
         }
     }
 
-    fn convert_attrs(flags: Flags) -> CellAttrs {
-        let mut attrs = CellAttrs::empty();
-
-        if flags.contains(Flags::BOLD) {
-            attrs |= CellAttrs::BOLD;
-        }
-        if flags.contains(Flags::ITALIC) {
-            attrs |= CellAttrs::ITALIC;
-        }
-        if flags.contains(Flags::UNDERLINE)
-            || flags.contains(Flags::DOUBLE_UNDERLINE)
-            || flags.contains(Flags::UNDERCURL)
-            || flags.contains(Flags::DOTTED_UNDERLINE)
-            || flags.contains(Flags::DASHED_UNDERLINE)
-        {
-            attrs |= CellAttrs::UNDERLINE;
-        }
-        if flags.contains(Flags::STRIKEOUT) {
-            attrs |= CellAttrs::STRIKE;
-        }
-        if flags.contains(Flags::INVERSE) {
-            attrs |= CellAttrs::REVERSE;
-        }
-
-        attrs
+    pub struct AlacrittyBackend {
+        term: Arc<RwLock<Term<AlacrittyEventProxy>>>,
+        parser: Processor,
+        rows: u16,
+        cols: u16,
+        output_buffer: Arc<Mutex<Vec<u8>>>,
+        title: Arc<RwLock<Option<String>>>,
+        event_tx: Arc<RwLock<Option<EventSender>>>,
+        is_invalidated: bool,
+        prev_scrollback_len: usize,
+        was_alt_screen: bool,
     }
 
-    fn convert_underline_style(flags: Flags) -> UnderlineStyle {
-        if flags.contains(Flags::UNDERCURL) {
-            UnderlineStyle::Curly
-        } else if flags.contains(Flags::DOUBLE_UNDERLINE) {
-            UnderlineStyle::Double
-        } else if flags.contains(Flags::DOTTED_UNDERLINE) {
-            UnderlineStyle::Dotted
-        } else if flags.contains(Flags::DASHED_UNDERLINE) {
-            UnderlineStyle::Dashed
-        } else if flags.contains(Flags::UNDERLINE) {
-            UnderlineStyle::Single
-        } else {
-            UnderlineStyle::None
+    impl AlacrittyBackend {
+        pub fn set_event_sender(&mut self, tx: EventSender) {
+            *self.event_tx.write() = Some(tx);
         }
-    }
 
-    fn cell_from_alacritty(cell: &alacritty_terminal::term::cell::Cell) -> Cell {
-        use unicode_width::UnicodeWidthChar;
+        pub fn is_invalidated(&self) -> bool {
+            self.is_invalidated
+        }
 
-        let c = cell.c;
-        let fg = Self::convert_color(&cell.fg);
-        let bg = Self::convert_color(&cell.bg);
-        let attrs = Self::convert_attrs(cell.flags);
-        let underline_style = Self::convert_underline_style(cell.flags);
+        pub fn clear_invalidated(&mut self) {
+            self.is_invalidated = false;
+        }
 
-        let mut chars = ['\0'; 6];
-        chars[0] = c;
-        let mut char_count = 1u8;
+        pub fn set_default_colors(&mut self, _fg: (u8, u8, u8), _bg: (u8, u8, u8)) {}
 
-        if let Some(zerowidth) = cell.zerowidth() {
-            for (i, extra) in zerowidth.iter().take(5).enumerate() {
-                chars[i + 1] = *extra;
-                char_count += 1;
+        #[inline]
+        fn convert_color(color: AnsiColor) -> Color {
+            match color {
+                AnsiColor::Named(named) => match named {
+                    NamedColor::Black | NamedColor::DimBlack => Color::Indexed(0),
+                    NamedColor::Red | NamedColor::DimRed => Color::Indexed(1),
+                    NamedColor::Green | NamedColor::DimGreen => Color::Indexed(2),
+                    NamedColor::Yellow | NamedColor::DimYellow => Color::Indexed(3),
+                    NamedColor::Blue | NamedColor::DimBlue => Color::Indexed(4),
+                    NamedColor::Magenta | NamedColor::DimMagenta => Color::Indexed(5),
+                    NamedColor::Cyan | NamedColor::DimCyan => Color::Indexed(6),
+                    NamedColor::White | NamedColor::DimWhite => Color::Indexed(7),
+                    NamedColor::BrightBlack => Color::Indexed(8),
+                    NamedColor::BrightRed => Color::Indexed(9),
+                    NamedColor::BrightGreen => Color::Indexed(10),
+                    NamedColor::BrightYellow => Color::Indexed(11),
+                    NamedColor::BrightBlue => Color::Indexed(12),
+                    NamedColor::BrightMagenta => Color::Indexed(13),
+                    NamedColor::BrightCyan => Color::Indexed(14),
+                    NamedColor::BrightWhite => Color::Indexed(15),
+                    NamedColor::Foreground
+                    | NamedColor::BrightForeground
+                    | NamedColor::DimForeground
+                    | NamedColor::Background
+                    | NamedColor::Cursor => Color::Default,
+                },
+                AnsiColor::Spec(rgb) => Color::Rgb(rgb.r, rgb.g, rgb.b),
+                AnsiColor::Indexed(idx) => Color::Indexed(idx),
             }
         }
 
-        let width = if cell.flags.contains(Flags::WIDE_CHAR) {
-            2
-        } else if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-            0
-        } else {
-            c.width().unwrap_or(1) as u8
-        };
+        #[inline]
+        fn convert_attrs(flags: Flags) -> (CellAttrs, UnderlineStyle) {
+            let mut attrs = CellAttrs::empty();
+            if flags.contains(Flags::BOLD) {
+                attrs.insert(CellAttrs::BOLD);
+            }
+            if flags.contains(Flags::ITALIC) {
+                attrs.insert(CellAttrs::ITALIC);
+            }
+            if flags.contains(Flags::INVERSE) {
+                attrs.insert(CellAttrs::REVERSE);
+            }
+            if flags.contains(Flags::STRIKEOUT) {
+                attrs.insert(CellAttrs::STRIKE);
+            }
 
-        Cell {
-            chars,
-            char_count,
-            width,
-            fg,
-            bg,
-            attrs,
-            underline_style,
-            underline_color: None,
+            let underline_style = if flags.contains(Flags::UNDERCURL) {
+                attrs.insert(CellAttrs::UNDERLINE);
+                UnderlineStyle::Curly
+            } else if flags.contains(Flags::DOUBLE_UNDERLINE) {
+                attrs.insert(CellAttrs::UNDERLINE);
+                UnderlineStyle::Double
+            } else if flags.contains(Flags::DOTTED_UNDERLINE) {
+                attrs.insert(CellAttrs::UNDERLINE);
+                UnderlineStyle::Dotted
+            } else if flags.contains(Flags::DASHED_UNDERLINE) {
+                attrs.insert(CellAttrs::UNDERLINE);
+                UnderlineStyle::Dashed
+            } else if flags.contains(Flags::UNDERLINE) {
+                attrs.insert(CellAttrs::UNDERLINE);
+                UnderlineStyle::Single
+            } else {
+                UnderlineStyle::None
+            };
+
+            (attrs, underline_style)
         }
-    }
-}
 
-#[cfg(feature = "backend-alacritty")]
-impl VtBackend for AlacrittyBackend {
-    fn new(rows: u16, cols: u16) -> Result<Self> {
-        let size = TermSize::new(cols as usize, rows as usize);
-        let config = Config::default();
-        let term = Term::new(config, &size, VoidListener);
+        #[inline]
+        fn cell_from_alacritty(cell: &AlacrittyCell) -> Cell {
+            let mut chars = ['\0'; 6];
+            let mut char_count = 0u8;
 
-        Ok(Self {
-            term: Arc::new(RwLock::new(term)),
-            parser: RwLock::new(Processor::new()),
-            rows,
-            cols,
-            output_buffer: Vec::with_capacity(256),
-            is_invalidated: true,
-            event_tx: None,
-            prev_scrollback_len: 0,
-        })
-    }
+            let width = if cell.flags.contains(Flags::WIDE_CHAR) {
+                2
+            } else if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+                || cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                0
+            } else {
+                1
+            };
 
-    fn process_input(&mut self, data: &[u8]) -> Result<()> {
-        {
-            let mut term = self.term.write();
-            let mut parser = self.parser.write();
+            if width > 0 {
+                let c = cell.c;
+                if c != '\0' {
+                    chars[0] = c;
+                    char_count = 1;
+                }
+                if let Some(zerowidth) = cell.zerowidth() {
+                    for &zw in zerowidth.iter().take(5) {
+                        if (char_count as usize) < 6 {
+                            chars[char_count as usize] = zw;
+                            char_count += 1;
+                        }
+                    }
+                }
+            }
 
-            parser.advance(&mut *term, data);
+            let (attrs, underline_style) = Self::convert_attrs(cell.flags);
+            let underline_color = cell.underline_color().map(Self::convert_color);
 
-            let history_size = term.history_size();
+            Cell {
+                chars,
+                char_count,
+                width,
+                fg: Self::convert_color(cell.fg),
+                bg: Self::convert_color(cell.bg),
+                attrs,
+                underline_style,
+                underline_color,
+            }
+        }
+
+        fn capture_scrollback_locked(&mut self, term: &mut Term<AlacrittyEventProxy>) {
+            let is_alt = term.mode().contains(TermMode::ALT_SCREEN);
+            if is_alt != self.was_alt_screen {
+                self.was_alt_screen = is_alt;
+                if let Some(ref tx) = *self.event_tx.read() {
+                    let _ = tx.send(TermEvent::AltScreenChanged(is_alt));
+                }
+            }
+            if is_alt {
+                return;
+            }
+
+            let history_size = term.grid().history_size();
             if history_size > self.prev_scrollback_len {
                 let delta = history_size - self.prev_scrollback_len;
                 let cols = self.cols as usize;
-                let grid = term.grid();
-
                 let mut lines_to_send = Vec::with_capacity(delta);
 
-                for i in 0..delta {
-                    let line = Line(-(i as i32 + 1));
+                // Push oldest-first: Line(-delta) ..= Line(-1)
+                for i in (0..delta).rev() {
+                    let line_idx = Line(-(i as i32 + 1));
+                    let row = &term.grid()[line_idx];
                     let mut cells = Vec::with_capacity(cols);
-
                     for col in 0..cols {
-                        let point = Point::new(line, Column(col));
-                        let cell = &grid[point];
-                        cells.push(Self::cell_from_alacritty(cell));
+                        cells.push(Self::cell_from_alacritty(&row[Column(col)]));
                     }
-
-                    lines_to_send.push(ScrollbackLine {
-                        cells,
-                        wrapped: false,
-                    });
+                    let wrapped = cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+                    lines_to_send.push(ScrollbackLine { cells, wrapped });
                 }
 
-                if let Some(tx) = &self.event_tx {
-                    let _ = tx.send(TermEvent::ScrollbackPushBatch(lines_to_send));
+                if let Some(ref tx) = *self.event_tx.read() {
+                    if lines_to_send.len() == 1 {
+                        let _ = tx.send(TermEvent::ScrollbackPush(
+                            lines_to_send.into_iter().next().unwrap(),
+                        ));
+                    } else if !lines_to_send.is_empty() {
+                        let _ = tx.send(TermEvent::ScrollbackPushBatch(lines_to_send));
+                    }
                 }
+
+                self.prev_scrollback_len = history_size;
+
+                // Prevent hitting the internal scrolling_history cap (10,000) so scrollback never stops.
+                if history_size >= HISTORY_FLUSH_THRESHOLD {
+                    term.grid_mut().clear_history();
+                    self.prev_scrollback_len = 0;
+                }
+            } else if history_size < self.prev_scrollback_len {
+                // History was cleared (e.g. CSI 3 J) or shrunk.
                 self.prev_scrollback_len = history_size;
             }
         }
-
-        self.is_invalidated = true;
-        Ok(())
     }
 
-    fn get_screen_cell(&self, row: u16, col: u16) -> Cell {
-        if row >= self.rows || col >= self.cols {
-            return Cell::new(' ');
-        }
-
-        let term = self.term.read();
-        let grid = term.grid();
-        let point = Point::new(Line(row as i32), Column(col as usize));
-        let cell = &grid[point];
-        Self::cell_from_alacritty(cell)
-    }
-
-    fn get_screen_line(&self, row: u16) -> Vec<Cell> {
-        if row >= self.rows {
-            return vec![Cell::new(' '); self.cols as usize];
-        }
-
-        let term = self.term.read();
-        let grid = term.grid();
-        let line = Line(row as i32);
-        let cols = self.cols as usize;
-
-        grid[line][..]
-            .iter()
-            .take(cols)
-            .map(|cell| Self::cell_from_alacritty(cell))
-            .collect()
-    }
-
-    fn get_screen_rows_batch(&self, start_row: u16, end_row: u16) -> Vec<Vec<Cell>> {
-        let term = self.term.read();
-        let grid = term.grid();
-        let cols = self.cols as usize;
-
-        (start_row..end_row)
-            .map(|row| {
-                let line = Line(row as i32);
-                grid[line][..]
-                    .iter()
-                    .take(cols)
-                    .map(|cell| Self::cell_from_alacritty(cell))
-                    .collect()
-            })
-            .collect()
-    }
-
-    fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
-        self.rows = rows;
-        self.cols = cols;
-
-        let size = TermSize::new(cols as usize, rows as usize);
-        let mut term = self.term.write();
-        term.resize(size);
-        self.is_invalidated = true;
-
-        Ok(())
-    }
-
-    fn get_cursor(&self) -> CursorPos {
-        let term = self.term.read();
-        let grid = term.grid();
-        let cursor = grid.cursor.point;
-        CursorPos {
-            row: cursor.line.0 as u16,
-            col: cursor.column.0 as u16,
-        }
-    }
-
-    fn is_screen_eol(&self, row: u16, col: u16) -> bool {
-        let term = self.term.read();
-        let grid = term.grid();
-        let line = Line(row as i32);
-
-        let row_slice = &grid[line][..];
-        for c in (col as usize..self.cols as usize).rev() {
-            if row_slice[c].c != ' ' && row_slice[c].c != '\0' {
-                return col as usize > c;
-            }
-        }
-        true
-    }
-
-    fn get_title(&self) -> Option<String> {
-        None
-    }
-
-    fn get_directory(&self) -> Option<String> {
-        None
-    }
-
-    fn get_damage(&self) -> DamageRegion {
-        if self.is_invalidated {
-            DamageRegion {
-                start_row: 0,
-                end_row: self.rows,
-                is_full_redraw: true,
-            }
-        } else {
-            DamageRegion::default()
-        }
-    }
-
-    fn clear_damage(&mut self) {
-        self.is_invalidated = false;
-    }
-
-    fn is_alt_screen(&self) -> bool {
-        use alacritty_terminal::term::TermMode;
-        let term = self.term.read();
-        term.mode().contains(TermMode::ALT_SCREEN)
-    }
-
-    fn keyboard_unichar(&mut self, c: char, modifiers: Modifiers) {
-        if modifiers.contains(Modifiers::CTRL) {
-            let ctrl_char = match c {
-                'a'..='z' => Some((c as u8) - b'a' + 1),
-                'A'..='Z' => Some((c as u8) - b'A' + 1),
-                '@' => Some(0),
-                '[' => Some(27),
-                '\\' => Some(28),
-                ']' => Some(29),
-                '^' => Some(30),
-                '_' => Some(31),
-                _ => None,
+    impl VtBackend for AlacrittyBackend {
+        fn new(rows: u16, cols: u16) -> Result<Self> {
+            let safe_rows = rows.max(1);
+            let safe_cols = cols.max(1);
+            let size = TermSize {
+                cols: safe_cols as usize,
+                lines: safe_rows as usize,
             };
-            if let Some(byte) = ctrl_char {
-                if modifiers.contains(Modifiers::ALT) {
-                    self.output_buffer.push(0x1b);
+            let config = Config::default();
+            let output_buffer = Arc::new(Mutex::new(Vec::with_capacity(256)));
+            let title = Arc::new(RwLock::new(None));
+            let event_tx = Arc::new(RwLock::new(None));
+            let proxy = AlacrittyEventProxy {
+                output_buffer: output_buffer.clone(),
+                title: title.clone(),
+                event_tx: event_tx.clone(),
+            };
+            let term = Term::new(config, &size, proxy);
+
+            Ok(Self {
+                term: Arc::new(RwLock::new(term)),
+                parser: Processor::new(),
+                rows: safe_rows,
+                cols: safe_cols,
+                output_buffer,
+                title,
+                event_tx,
+                is_invalidated: true,
+                prev_scrollback_len: 0,
+                was_alt_screen: false,
+            })
+        }
+
+        fn process_input(&mut self, data: &[u8]) -> Result<()> {
+            let term_arc = self.term.clone();
+            let mut term = term_arc.write();
+
+            if data.len() <= INPUT_CHUNK_BYTES {
+                self.parser.advance(&mut *term, data);
+                self.capture_scrollback_locked(&mut term);
+            } else {
+                for chunk in data.chunks(INPUT_CHUNK_BYTES) {
+                    self.parser.advance(&mut *term, chunk);
+                    self.capture_scrollback_locked(&mut term);
                 }
-                self.output_buffer.push(byte);
-                return;
+            }
+
+            self.is_invalidated = true;
+            Ok(())
+        }
+
+        fn get_screen_cell(&self, row: u16, col: u16) -> Cell {
+            if row >= self.rows || col >= self.cols {
+                return Cell::new(' ');
+            }
+            let term = self.term.read();
+            let grid = term.grid();
+            let point = Point::new(Line(row as i32), Column(col as usize));
+            Self::cell_from_alacritty(&grid[point])
+        }
+
+        fn get_screen_line(&self, row: u16) -> Vec<Cell> {
+            if row >= self.rows {
+                return vec![Cell::new(' '); self.cols as usize];
+            }
+            let term = self.term.read();
+            let grid = term.grid();
+            let grid_row = &grid[Line(row as i32)];
+            let cols = self.cols as usize;
+            let mut cells = Vec::with_capacity(cols);
+            for col in 0..cols {
+                cells.push(Self::cell_from_alacritty(&grid_row[Column(col)]));
+            }
+            cells
+        }
+
+        fn get_screen_rows_batch(&self, start_row: u16, end_row: u16) -> Vec<Vec<Cell>> {
+            let clamped_start = start_row.min(self.rows);
+            let clamped_end = end_row.min(self.rows);
+            if clamped_start >= clamped_end {
+                return Vec::new();
+            }
+
+            let term = self.term.read();
+            let grid = term.grid();
+            let cols = self.cols as usize;
+
+            (clamped_start..clamped_end)
+                .map(|row| {
+                    let grid_row = &grid[Line(row as i32)];
+                    let mut cells = Vec::with_capacity(cols);
+                    for col in 0..cols {
+                        cells.push(Self::cell_from_alacritty(&grid_row[Column(col)]));
+                    }
+                    cells
+                })
+                .collect()
+        }
+
+        fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
+            let safe_rows = rows.max(1);
+            let safe_cols = cols.max(1);
+            let size = TermSize {
+                cols: safe_cols as usize,
+                lines: safe_rows as usize,
+            };
+            let mut term = self.term.write();
+            term.resize(size);
+            self.rows = safe_rows;
+            self.cols = safe_cols;
+            if !term.mode().contains(TermMode::ALT_SCREEN) {
+                self.prev_scrollback_len = term.grid().history_size();
+            }
+            self.is_invalidated = true;
+            Ok(())
+        }
+
+        fn get_cursor(&self) -> CursorPos {
+            let term = self.term.read();
+            let cursor = term.grid().cursor.point;
+            CursorPos {
+                row: (cursor.line.0.max(0) as u16).min(self.rows.saturating_sub(1)),
+                col: (cursor.column.0 as u16).min(self.cols.saturating_sub(1)),
             }
         }
 
-        if modifiers.contains(Modifiers::ALT) {
-            self.output_buffer.push(0x1b);
+        fn is_screen_eol(&self, row: u16, col: u16) -> bool {
+            if row >= self.rows || col >= self.cols {
+                return true;
+            }
+            let term = self.term.read();
+            let grid = term.grid();
+            let grid_row = &grid[Line(row as i32)];
+            for c in (col as usize)..(self.cols as usize) {
+                let cell = &grid_row[Column(c)];
+                if cell.c != ' ' && cell.c != '\0' {
+                    return false;
+                }
+            }
+            true
         }
 
-        let mut buf = [0u8; 4];
-        let encoded = c.encode_utf8(&mut buf);
-        self.output_buffer.extend_from_slice(encoded.as_bytes());
-    }
-
-    fn keyboard_key(&mut self, key: TermKey, modifiers: Modifiers) {
-        use alacritty_terminal::term::TermMode;
-
-        let app_cursor = self.term.read().mode().contains(TermMode::APP_CURSOR);
-
-        let base_seq: &[u8] = match key {
-            TermKey::Enter => b"\r",
-            TermKey::Tab => b"\t",
-            TermKey::Backspace => b"\x7f",
-            TermKey::Escape => b"\x1b",
-            TermKey::Up if app_cursor => b"\x1bOA",
-            TermKey::Down if app_cursor => b"\x1bOB",
-            TermKey::Right if app_cursor => b"\x1bOC",
-            TermKey::Left if app_cursor => b"\x1bOD",
-            TermKey::Up => b"\x1b[A",
-            TermKey::Down => b"\x1b[B",
-            TermKey::Right => b"\x1b[C",
-            TermKey::Left => b"\x1b[D",
-            TermKey::Insert => b"\x1b[2~",
-            TermKey::Delete => b"\x1b[3~",
-            TermKey::Home if app_cursor => b"\x1bOH",
-            TermKey::End if app_cursor => b"\x1bOF",
-            TermKey::Home => b"\x1b[H",
-            TermKey::End => b"\x1b[F",
-            TermKey::PageUp => b"\x1b[5~",
-            TermKey::PageDown => b"\x1b[6~",
-            TermKey::Function(1) => b"\x1bOP",
-            TermKey::Function(2) => b"\x1bOQ",
-            TermKey::Function(3) => b"\x1bOR",
-            TermKey::Function(4) => b"\x1bOS",
-            TermKey::Function(5) => b"\x1b[15~",
-            TermKey::Function(6) => b"\x1b[17~",
-            TermKey::Function(7) => b"\x1b[18~",
-            TermKey::Function(8) => b"\x1b[19~",
-            TermKey::Function(9) => b"\x1b[20~",
-            TermKey::Function(10) => b"\x1b[21~",
-            TermKey::Function(11) => b"\x1b[23~",
-            TermKey::Function(12) => b"\x1b[24~",
-            TermKey::Keypad(0) => b"\x1bOp",
-            TermKey::Keypad(1) => b"\x1bOq",
-            TermKey::Keypad(2) => b"\x1bOr",
-            TermKey::Keypad(3) => b"\x1bOs",
-            TermKey::Keypad(4) => b"\x1bOt",
-            TermKey::Keypad(5) => b"\x1bOu",
-            TermKey::Keypad(6) => b"\x1bOv",
-            TermKey::Keypad(7) => b"\x1bOw",
-            TermKey::Keypad(8) => b"\x1bOx",
-            TermKey::Keypad(9) => b"\x1bOy",
-            TermKey::KeypadPlus => b"\x1bOk",
-            TermKey::KeypadMinus => b"\x1bOm",
-            TermKey::KeypadMult => b"\x1bOj",
-            TermKey::KeypadDivide => b"\x1bOo",
-            TermKey::KeypadEqual => b"\x1bOX",
-            TermKey::KeypadPeriod => b"\x1bOn",
-            TermKey::KeypadComma => b"\x1bOl",
-            TermKey::KeypadEnter => b"\x1bOM",
-            _ => return,
-        };
-
-        if modifiers.contains(Modifiers::ALT) && !base_seq.starts_with(b"\x1b") {
-            self.output_buffer.push(0x1b);
+        fn is_alt_screen(&self) -> bool {
+            self.term.read().mode().contains(TermMode::ALT_SCREEN)
         }
 
-        self.output_buffer.extend_from_slice(base_seq);
-    }
+        fn get_title(&self) -> Option<String> {
+            self.title.read().clone()
+        }
 
-    fn keyboard_start_paste(&mut self) {
-        self.output_buffer.extend_from_slice(b"\x1b[200~");
-    }
+        fn get_directory(&self) -> Option<String> {
+            None
+        }
 
-    fn keyboard_end_paste(&mut self) {
-        self.output_buffer.extend_from_slice(b"\x1b[201~");
-    }
+        fn get_damage(&self) -> DamageRegion {
+            if self.is_invalidated {
+                DamageRegion {
+                    start_row: 0,
+                    end_row: self.rows,
+                    is_full_redraw: true,
+                }
+            } else {
+                DamageRegion::default()
+            }
+        }
 
-    fn keyboard_string(&mut self, s: &str) {
-        self.output_buffer.extend_from_slice(s.as_bytes());
-    }
+        fn clear_damage(&mut self) {
+            self.is_invalidated = false;
+        }
 
-    fn output_read(&mut self, buf: &mut [u8]) -> usize {
-        let len = self.output_buffer.len().min(buf.len());
-        buf[..len].copy_from_slice(&self.output_buffer[..len]);
-        self.output_buffer.drain(..len);
-        len
-    }
+        fn keyboard_unichar(&mut self, c: char, modifiers: Modifiers) {
+            let bytes = encode_unichar(c, modifiers);
+            self.output_buffer.lock().extend_from_slice(&bytes);
+        }
 
-    fn get_rows(&self) -> u16 {
-        self.rows
-    }
+        fn keyboard_key(&mut self, key: TermKey, modifiers: Modifiers) {
+            let (app_cursor, app_keypad) = {
+                let term = self.term.read();
+                let mode = term.mode();
+                (
+                    mode.contains(TermMode::APP_CURSOR),
+                    mode.contains(TermMode::APP_KEYPAD),
+                )
+            };
+            let bytes = encode_xterm_key(key, modifiers, app_cursor, app_keypad);
+            self.output_buffer.lock().extend_from_slice(&bytes);
+        }
 
-    fn get_cols(&self) -> u16 {
-        self.cols
+        fn keyboard_start_paste(&mut self) {
+            if self.term.read().mode().contains(TermMode::BRACKETED_PASTE) {
+                self.output_buffer.lock().extend_from_slice(b"\x1b[200~");
+            }
+        }
+
+        fn keyboard_end_paste(&mut self) {
+            if self.term.read().mode().contains(TermMode::BRACKETED_PASTE) {
+                self.output_buffer.lock().extend_from_slice(b"\x1b[201~");
+            }
+        }
+
+        fn keyboard_string(&mut self, s: &str) {
+            self.output_buffer.lock().extend_from_slice(s.as_bytes());
+        }
+
+        fn output_read(&mut self, buf: &mut [u8]) -> usize {
+            let mut out = self.output_buffer.lock();
+            let len = out.len().min(buf.len());
+            if len > 0 {
+                buf[..len].copy_from_slice(&out[..len]);
+                out.drain(..len);
+            }
+            len
+        }
+
+        fn get_rows(&self) -> u16 {
+            self.rows
+        }
+
+        fn get_cols(&self) -> u16 {
+            self.cols
+        }
     }
 }
 
 #[cfg(feature = "backend-alacritty")]
-unsafe impl Send for AlacrittyBackend {}
-#[cfg(feature = "backend-alacritty")]
-unsafe impl Sync for AlacrittyBackend {}
+pub use imp::AlacrittyBackend;
+
+#[cfg(not(feature = "backend-alacritty"))]
+pub struct AlacrittyBackend {
+    rows: u16,
+    cols: u16,
+}
 
 #[cfg(not(feature = "backend-alacritty"))]
 impl AlacrittyBackend {
-    pub fn set_event_sender(&mut self, _tx: crate::event::EventSender) {}
+    pub fn set_event_sender(&mut self, _tx: EventSender) {}
     pub fn is_invalidated(&self) -> bool {
         false
     }
     pub fn clear_invalidated(&mut self) {}
+    pub fn set_default_colors(&mut self, _fg: (u8, u8, u8), _bg: (u8, u8, u8)) {}
 }
 
 #[cfg(not(feature = "backend-alacritty"))]
@@ -532,64 +526,50 @@ impl VtBackend for AlacrittyBackend {
     fn new(rows: u16, cols: u16) -> Result<Self> {
         Ok(Self { rows, cols })
     }
-
     fn process_input(&mut self, _data: &[u8]) -> Result<()> {
         Ok(())
     }
-
     fn get_screen_cell(&self, _row: u16, _col: u16) -> Cell {
         Cell::new(' ')
     }
-
     fn get_screen_line(&self, _row: u16) -> Vec<Cell> {
         vec![Cell::new(' '); self.cols as usize]
     }
-
     fn get_screen_rows_batch(&self, start_row: u16, end_row: u16) -> Vec<Vec<Cell>> {
-        vec![vec![Cell::new(' '); self.cols as usize]; (end_row - start_row) as usize]
+        let count = end_row.saturating_sub(start_row) as usize;
+        vec![vec![Cell::new(' '); self.cols as usize]; count]
     }
-
     fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
         self.rows = rows;
         self.cols = cols;
         Ok(())
     }
-
     fn get_cursor(&self) -> CursorPos {
         CursorPos { row: 0, col: 0 }
     }
-
     fn is_screen_eol(&self, _row: u16, _col: u16) -> bool {
-        false
+        true
     }
-
     fn get_title(&self) -> Option<String> {
         None
     }
-
     fn get_directory(&self) -> Option<String> {
         None
     }
-
     fn get_damage(&self) -> DamageRegion {
         DamageRegion::default()
     }
-
     fn clear_damage(&mut self) {}
-
     fn keyboard_unichar(&mut self, _c: char, _modifiers: Modifiers) {}
     fn keyboard_key(&mut self, _key: TermKey, _modifiers: Modifiers) {}
     fn keyboard_start_paste(&mut self) {}
     fn keyboard_end_paste(&mut self) {}
-
     fn output_read(&mut self, _buf: &mut [u8]) -> usize {
         0
     }
-
     fn get_rows(&self) -> u16 {
         self.rows
     }
-
     fn get_cols(&self) -> u16 {
         self.cols
     }
