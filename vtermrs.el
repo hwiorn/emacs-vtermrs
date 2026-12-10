@@ -57,8 +57,9 @@ prebuilt binaries from private repositories."
   "Non-nil if the vtermrs module has been loaded.")
 
 (defvar vtermrs--source-dir
-  (file-name-directory (or load-file-name buffer-file-name default-directory))
-  "Directory containing vtermrs source files.")
+  (file-name-directory
+   (file-truename (or load-file-name buffer-file-name default-directory)))
+  "Directory containing vtermrs source files (symlinks resolved for Elpaca/straight).")
 
 (defcustom vtermrs-install-dir
   (expand-file-name "vtermrs" user-emacs-directory)
@@ -168,18 +169,39 @@ If CALLBACK is provided, call it with (success . message) when done."
       (when (file-exists-p temp-file)
         (delete-file temp-file)))))
 
+(defun vtermrs--resolve-compile-features ()
+  "Return the list of Cargo features safe to compile on the current host.
+On Linux, `backend-ghostty' requires Zig 0.17.x; if unavailable, omit it
+so local source builds succeed out of the box."
+  (let ((features (copy-sequence vtermrs-compile-features)))
+    (when (and (eq system-type 'gnu/linux)
+               (member "backend-ghostty" features))
+      (let ((zig-ver (and (executable-find "zig")
+                          (string-trim (shell-command-to-string "zig version 2>/dev/null")))))
+        (unless (and zig-ver (string-prefix-p "0.17." zig-ver))
+          (setq features (delete "backend-ghostty" features)))))
+    features))
+
 (defun vtermrs--compile-module ()
   "Compile vtermrs module using Cargo."
   (interactive)
   (unless (executable-find "cargo")
     (error "Cargo not found. Please install Rust: https://rustup.rs"))
-  (let* ((default-directory vtermrs--source-dir)
-         (features (mapconcat #'identity vtermrs-compile-features ","))
-         (cmd (format "cargo build --release --no-default-features --features \"%s\"" features))
+  (let* ((source-dir (file-truename vtermrs--source-dir))
+         (default-directory source-dir)
+         (feature-list (vtermrs--resolve-compile-features))
+         (features (mapconcat #'identity feature-list ","))
+         (cmd (format "cargo build --release --lib --no-default-features --features \"%s\"" features))
          (buffer (get-buffer-create "*vtermrs-compile*")))
+    (unless (file-exists-p (expand-file-name "Cargo.toml" source-dir))
+      (error "vtermrs: Cargo.toml not found in %s" source-dir))
     (with-current-buffer buffer
       (erase-buffer)
-      (insert (format "Compiling vtermrs module...\n\n$ %s\n\n" cmd)))
+      (insert (format "Compiling vtermrs module in %s...\n" source-dir))
+      (when (and (member "backend-ghostty" vtermrs-compile-features)
+                 (not (member "backend-ghostty" feature-list)))
+        (insert "Note: Zig 0.17.x not found on Linux; building without backend-ghostty.\n"))
+      (insert (format "\n$ %s\n\n" cmd)))
     (display-buffer buffer)
     (let ((proc (start-process-shell-command "vtermrs-compile" buffer cmd)))
       (set-process-sentinel
@@ -193,7 +215,10 @@ If CALLBACK is provided, call it with (success . message) when done."
                    (insert "\n\nCompilation successful!\n")
                    (insert "Installing module...\n"))
                  (vtermrs--install-compiled-module)
-                 (message "vtermrs: Module compiled and installed successfully"))
+                 (unless vtermrs--module-loaded
+                   (when (vtermrs--find-module)
+                     (vtermrs--load-module)))
+                 (message "vtermrs: Module compiled, installed, and loaded successfully"))
              (with-current-buffer buffer
                (goto-char (point-max))
                (insert "\n\nCompilation FAILED.\n"))
@@ -266,14 +291,20 @@ If module is not found, prompt user to download or compile it."
       (unless module-path
         (vtermrs--prompt-install-module)
         (setq module-path (vtermrs--find-module)))
-      (unless module-path
-        (error "vtermrs: Cannot find dynamic module after installation attempt"))
-      (message "vtermrs: Loading module from %s" module-path)
-      (module-load module-path)
-      (setq vtermrs--module-loaded t))))
+      (cond
+       (module-path
+        (message "vtermrs: Loading module from %s" module-path)
+        (module-load module-path)
+        (setq vtermrs--module-loaded t))
+       ((get-process "vtermrs-compile")
+        (user-error "vtermrs: Compiling module in *vtermrs-compile*; please retry once compilation finishes"))
+       (t
+        (error "vtermrs: Cannot find dynamic module after installation attempt"))))))
 
-;; Load module immediately
-(vtermrs--load-module)
+;; Load module silently at load time only if already present on disk, so autoloaded
+;; install commands (e.g. `vtermrs-download-module-and-server') can run cleanly first.
+(when (vtermrs--find-module)
+  (vtermrs--load-module))
 
 ;;; ============================================================
 ;;; Server Binary Installation
@@ -1350,6 +1381,7 @@ These keys will not be sent to the terminal."
 (define-derived-mode vtermrs-mode fundamental-mode "VTermRS"
   "Major mode for vtermrs terminal emulator."
   :group 'vtermrs
+  (vtermrs--load-module)
   (buffer-disable-undo)
   (setq buffer-read-only t)
   (setq-local scroll-conservatively 101)
