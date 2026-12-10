@@ -782,12 +782,15 @@ ARGS is ignored (for compatibility)."
   (and vtermrs-use-async-channel
        (>= emacs-major-version 28)))
 
-(defun vtermrs--pipe-filter (_proc output)
+(defun vtermrs--pipe-filter (proc output)
   "Process filter for pipe process notifications.
 OUTPUT is ignored; we just use this as a signal to render."
   (ignore output)
-  (when (and vtermrs--term (buffer-live-p (current-buffer)))
-    (vtermrs--schedule-render)))
+  (let ((buf (process-buffer proc)))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (when vtermrs--term
+          (vtermrs--schedule-render))))))
 
 (defun vtermrs--setup-async-channel ()
   "Set up async channel for event notification.
@@ -796,7 +799,7 @@ Returns non-nil if successful."
     (condition-case err
         (let ((pipe (make-pipe-process
                      :name "vtermrs-pipe"
-                     :buffer nil
+                     :buffer (current-buffer)
                      :filter #'vtermrs--pipe-filter
                      :noquery t)))
           (vtermrs--set-channel vtermrs--term pipe)
@@ -2278,7 +2281,7 @@ Supports diff-based updates: only changed rows are sent."
       (when rows
         (unless vtermrs--server-row-cache
           (setq vtermrs--server-row-cache (make-hash-table :test 'eql)))
-        (if (or is-full-frame
+        (if (or (eq is-full-frame t)
                 (and (vectorp rows) (> (length rows) 0)
                      (not (cdr (assoc 'i (aref rows 0))))))
             (progn
@@ -2316,12 +2319,12 @@ Supports diff-based updates: only changed rows are sent."
                             (line-end (line-end-position)))
                         (delete-region line-start line-end)
                         (insert rendered)))))))))
-        (when (and cursor-row cursor-col cursor-visible)
+        (when (and cursor-row cursor-col cursor-visible (not (eq cursor-visible :json-false)))
           (goto-char (point-min))
           (forward-line cursor-row)
           (move-to-column cursor-col)))))
   (when events
-    (dolist (event events)
+    (dolist (event (if (vectorp events) (append events nil) events))
       (let ((event-type (cdr (assoc 'event_type event))))
         (pcase event-type
           ("Bell" (ding))

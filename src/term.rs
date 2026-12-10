@@ -21,6 +21,8 @@ pub struct Term<B: BackendExt + Send + Sync + 'static> {
     pub backend: Arc<RwLock<B>>,
     pub scrollback: Arc<RwLock<RingScrollback>>,
     pub event_channel: SharedEventChannel,
+    pending_render_events: Mutex<Vec<TermEvent>>,
+    pending_protocol_events: Mutex<Vec<TermEvent>>,
     pub renderer: Mutex<BatchRenderer>,
     pub interceptor: Mutex<OscInterceptor>,
     pub width: u16,
@@ -42,6 +44,8 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
             backend,
             scrollback,
             event_channel,
+            pending_render_events: Mutex::new(Vec::new()),
+            pending_protocol_events: Mutex::new(Vec::new()),
             renderer: Mutex::new(BatchRenderer::new()),
             interceptor: Mutex::new(interceptor),
             width: cols,
@@ -94,12 +98,47 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
         self.backend.write().output_read(buf)
     }
 
+    /// Partition newly arrived channel events into render vs protocol queues so
+    /// `poll_events` and `redraw` never destroy each other's events.
+    fn partition_channel_events(&self) {
+        let raw = self.event_channel.drain();
+        if raw.is_empty() {
+            return;
+        }
+        let mut render_q = self.pending_render_events.lock();
+        let mut proto_q = self.pending_protocol_events.lock();
+        for ev in raw {
+            match ev {
+                TermEvent::ScrollbackPush(_)
+                | TermEvent::ScrollbackPushBatch(_)
+                | TermEvent::AltScreenChanged(_)
+                | TermEvent::Damage { .. } => render_q.push(ev),
+                other => proto_q.push(other),
+            }
+        }
+    }
+
+    pub fn drain_render_events(&self) -> Vec<TermEvent> {
+        self.partition_channel_events();
+        std::mem::take(&mut *self.pending_render_events.lock())
+    }
+
+    pub fn drain_protocol_events(&self) -> Vec<TermEvent> {
+        self.partition_channel_events();
+        std::mem::take(&mut *self.pending_protocol_events.lock())
+    }
+
     pub fn drain_events(&self) -> Vec<TermEvent> {
-        self.event_channel.drain()
+        self.partition_channel_events();
+        let mut all = std::mem::take(&mut *self.pending_render_events.lock());
+        all.extend(std::mem::take(&mut *self.pending_protocol_events.lock()));
+        all
     }
 
     pub fn has_pending_events(&self) -> bool {
         self.event_channel.has_pending()
+            || !self.pending_render_events.lock().is_empty()
+            || !self.pending_protocol_events.lock().is_empty()
     }
 
     pub fn push_scrollback(&self, line: ScrollbackLine) {

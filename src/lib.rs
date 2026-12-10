@@ -346,10 +346,9 @@ fn new<'a>(
         }
         #[cfg(not(feature = "backend-wezterm"))]
         "wezterm" => {
-            env.message("vtermrs: wezterm backend not compiled, using libvterm")?;
-            let backend = LibvtermBackend::new(rows, cols)?;
-            let term = Term::new(backend, rows, cols)?;
-            TermHandleEnum::Libvterm(Arc::new(RwLock::new(term)))
+            return Err(anyhow::anyhow!(
+                "vtermrs: wezterm backend not compiled (enable feature backend-wezterm)"
+            ))
         }
         #[cfg(feature = "backend-libvtermrs")]
         "libvtermrs" => {
@@ -366,7 +365,8 @@ fn new<'a>(
         }
         #[cfg(feature = "backend-alacritty")]
         "alacritty" => {
-            let backend = AlacrittyBackend::new(rows, cols)?;
+            let mut backend = AlacrittyBackend::new(rows, cols)?;
+            backend.set_default_colors(fg_color, bg_color);
             let term = Term::new(backend, rows, cols)?;
             TermHandleEnum::Alacritty(Arc::new(RwLock::new(term)))
         }
@@ -376,10 +376,17 @@ fn new<'a>(
                 "vtermrs: alacritty backend not compiled (enable feature backend-alacritty)"
             ))
         }
-        _ => {
+        #[cfg(feature = "backend-libvterm")]
+        "libvterm" => {
             let backend = LibvtermBackend::new(rows, cols)?;
             let term = Term::new(backend, rows, cols)?;
             TermHandleEnum::Libvterm(Arc::new(RwLock::new(term)))
+        }
+        other => {
+            return Err(anyhow::anyhow!(
+                "vtermrs: unknown or uncompiled backend '{}'",
+                other
+            ))
         }
     };
 
@@ -478,7 +485,7 @@ fn process_key_generic<B: VtBackend>(backend: &mut B, key: &str, modifiers: Modi
         "<start_paste>" => backend.keyboard_start_paste(),
         "<end_paste>" => backend.keyboard_end_paste(),
         "<tab>" => backend.keyboard_key(TermKey::Tab, modifiers),
-        "<backtab>" | "<iso-lefttab>" => backend.keyboard_key(TermKey::Tab, Modifiers::SHIFT),
+        "<backtab>" | "<iso-lefttab>" => backend.keyboard_key(TermKey::Tab, modifiers | Modifiers::SHIFT),
         "<backspace>" => backend.keyboard_key(TermKey::Backspace, modifiers),
         "<escape>" => backend.keyboard_key(TermKey::Escape, modifiers),
         "<return>" | "RET" => backend.keyboard_unichar('\r', modifiers),
@@ -972,7 +979,7 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
     term: &Term<B>,
     force_redraw: bool,
 ) -> Result<Value<'a>> {
-    let events = term.drain_events();
+    let events = term.drain_render_events();
     let mut scrollback_count = 0i64;
     let mut alt_screen_change: Option<bool> = None;
 
@@ -1093,22 +1100,26 @@ fn get_scrollback_slice<'a>(
         let mut last_bg = Color::Default;
         let mut last_attrs = CellAttrs::empty();
         let mut first_cell = true;
+        let mut char_pos: usize = 0;
 
         for cell in &line.cells {
+            if cell.width == 0 {
+                continue;
+            }
             if !first_cell && (cell.fg != last_fg || cell.bg != last_bg || cell.attrs != last_attrs)
             {
                 let face = BatchRenderer::build_face_string_static(&last_fg, &last_bg, &last_attrs);
-                if !face.is_empty() && text.len() > span_start {
+                if !face.is_empty() && char_pos > span_start {
                     spans_vec.push(env.call(
                         "vector",
                         [
                             (span_start as i64).into_lisp(env)?,
-                            (text.len() as i64).into_lisp(env)?,
+                            (char_pos as i64).into_lisp(env)?,
                             face.into_lisp(env)?,
                         ],
                     )?);
                 }
-                span_start = text.len();
+                span_start = char_pos;
             }
 
             last_fg = cell.fg.clone();
@@ -1116,23 +1127,29 @@ fn get_scrollback_slice<'a>(
             last_attrs = cell.attrs;
             first_cell = false;
 
-            for i in 0..cell.char_count as usize {
-                let ch = if cell.chars[i] == '\0' {
-                    ' '
-                } else {
-                    cell.chars[i]
-                };
-                text.push(ch);
+            if cell.char_count == 0 {
+                text.push(' ');
+                char_pos += 1;
+            } else {
+                for i in 0..cell.char_count as usize {
+                    let ch = if cell.chars[i] == '\0' {
+                        ' '
+                    } else {
+                        cell.chars[i]
+                    };
+                    text.push(ch);
+                    char_pos += 1;
+                }
             }
         }
 
         let face = BatchRenderer::build_face_string_static(&last_fg, &last_bg, &last_attrs);
-        if !face.is_empty() && text.len() > span_start {
+        if !face.is_empty() && char_pos > span_start {
             spans_vec.push(env.call(
                 "vector",
                 [
                     (span_start as i64).into_lisp(env)?,
-                    (text.len() as i64).into_lisp(env)?,
+                    (char_pos as i64).into_lisp(env)?,
                     face.into_lisp(env)?,
                 ],
             )?);
@@ -1239,15 +1256,15 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
     let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
 
     let events = match handle_enum {
-        TermHandleEnum::Libvterm(handle) => handle.read().drain_events(),
+        TermHandleEnum::Libvterm(handle) => handle.read().drain_protocol_events(),
         #[cfg(feature = "backend-ghostty")]
-        TermHandleEnum::Ghostty(handle) => handle.read().drain_events(),
+        TermHandleEnum::Ghostty(handle) => handle.read().drain_protocol_events(),
         #[cfg(feature = "backend-wezterm")]
-        TermHandleEnum::Wezterm(handle) => handle.read().drain_events(),
+        TermHandleEnum::Wezterm(handle) => handle.read().drain_protocol_events(),
         #[cfg(feature = "backend-libvtermrs")]
-        TermHandleEnum::Libvtermrs(handle) => handle.read().drain_events(),
+        TermHandleEnum::Libvtermrs(handle) => handle.read().drain_protocol_events(),
         #[cfg(feature = "backend-alacritty")]
-        TermHandleEnum::Alacritty(handle) => handle.read().drain_events(),
+        TermHandleEnum::Alacritty(handle) => handle.read().drain_protocol_events(),
     };
 
     if events.is_empty() {
@@ -2089,7 +2106,7 @@ fn do_redraw_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
     env: &'a Env,
     term: &Term<B>,
 ) -> Result<Value<'a>> {
-    let events = term.drain_events();
+    let events = term.drain_render_events();
     let mut scrollback_count = 0i64;
     let mut alt_screen_change: Option<bool> = None;
 
@@ -2180,7 +2197,7 @@ fn do_redraw_char_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
     env: &'a Env,
     term: &Term<B>,
 ) -> Result<Value<'a>> {
-    let events = term.drain_events();
+    let events = term.drain_render_events();
     let mut scrollback_count = 0i64;
     let mut alt_screen_change: Option<bool> = None;
 
@@ -2754,9 +2771,19 @@ fn default_backend<'a>(env: &'a Env) -> Result<Value<'a>> {
             not(feature = "backend-libvtermrs"),
             not(feature = "backend-wezterm"),
             not(feature = "backend-ghostty"),
-            not(feature = "backend-alacritty")
+            not(feature = "backend-alacritty"),
+            feature = "backend-libvterm"
         ))]
         return env.intern("libvterm");
+
+        #[cfg(all(
+            not(feature = "backend-libvtermrs"),
+            not(feature = "backend-wezterm"),
+            not(feature = "backend-ghostty"),
+            not(feature = "backend-alacritty"),
+            not(feature = "backend-libvterm")
+        ))]
+        return Err(anyhow::anyhow!("No VT backend compiled into vtermrs-module"));
     }
 
     #[cfg(windows)]

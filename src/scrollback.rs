@@ -232,6 +232,7 @@ pub struct RingScrollback {
 
 impl RingScrollback {
     pub fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
         let mut buffer = Vec::with_capacity(capacity);
         buffer.resize_with(capacity, || None);
         Self {
