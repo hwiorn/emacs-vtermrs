@@ -22,7 +22,7 @@ mod imp {
     use std::sync::Arc;
 
     /// Chunk size for `process_input` so even huge single bursts never overflow `scrolling_history`.
-    const INPUT_CHUNK_BYTES: usize = 8192;
+    const INPUT_CHUNK_BYTES: usize = 32768;
     /// Internal history clear threshold (well below `scrolling_history = 10_000`).
     const HISTORY_FLUSH_THRESHOLD: usize = 4096;
 
@@ -180,13 +180,34 @@ mod imp {
 
         #[inline]
         fn cell_from_alacritty(cell: &AlacrittyCell) -> Cell {
+            let flags = cell.flags;
+            if flags.is_empty() && cell.zerowidth().is_none() {
+                let mut chars = ['\0'; 6];
+                let char_count = if cell.c != '\0' {
+                    chars[0] = cell.c;
+                    1
+                } else {
+                    0
+                };
+                return Cell {
+                    chars,
+                    char_count,
+                    width: 1,
+                    fg: Self::convert_color(cell.fg),
+                    bg: Self::convert_color(cell.bg),
+                    attrs: CellAttrs::empty(),
+                    underline_style: UnderlineStyle::None,
+                    underline_color: None,
+                };
+            }
+
             let mut chars = ['\0'; 6];
             let mut char_count = 0u8;
 
-            let width = if cell.flags.contains(Flags::WIDE_CHAR) {
+            let width = if flags.contains(Flags::WIDE_CHAR) {
                 2
-            } else if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
-                || cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+            } else if flags.contains(Flags::WIDE_CHAR_SPACER)
+                || flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
             {
                 0
             } else {
@@ -209,7 +230,7 @@ mod imp {
                 }
             }
 
-            let (attrs, underline_style) = Self::convert_attrs(cell.flags);
+            let (attrs, underline_style) = Self::convert_attrs(flags);
             let underline_color = cell.underline_color().map(Self::convert_color);
 
             Cell {
@@ -380,6 +401,10 @@ mod imp {
         fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
             let safe_rows = rows.max(1);
             let safe_cols = cols.max(1);
+            if safe_rows == self.rows && safe_cols == self.cols {
+                self.is_invalidated = true;
+                return Ok(());
+            }
             let size = TermSize {
                 cols: safe_cols as usize,
                 lines: safe_rows as usize,

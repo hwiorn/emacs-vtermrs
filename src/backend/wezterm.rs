@@ -19,7 +19,7 @@ mod imp {
     use wezterm_term::color::{ColorAttribute, ColorPalette, SrgbaTuple};
     use wezterm_term::{CellAttributes, KeyCode, KeyModifiers, TerminalConfiguration, Underline};
 
-    const INPUT_CHUNK_BYTES: usize = 8192;
+    const INPUT_CHUNK_BYTES: usize = 32768;
     const HISTORY_FLUSH_THRESHOLD: usize = 4096;
 
     struct SharedWriterState {
@@ -416,11 +416,66 @@ mod imp {
             if row >= self.rows || col >= self.cols {
                 return Cell::new(' ');
             }
-            let batch = self.get_screen_rows_batch(row, row + 1);
-            if batch.is_empty() || col as usize >= batch[0].len() {
-                Cell::new(' ')
-            } else {
-                batch[0][col as usize].clone()
+            let mut terminal = self.terminal.lock();
+            let screen = terminal.screen_mut();
+            let phys_row = screen.scrollback_or_visible_row(row as i32);
+            let line = screen.line_mut(phys_row);
+            let wez_cells = line.cells_mut();
+            let col_idx = col as usize;
+            if col_idx >= wez_cells.len() {
+                return Cell::new(' ');
+            }
+            // Check if previous column is a wide char whose continuation lands on `col_idx`
+            if col_idx > 0 && wez_cells[col_idx - 1].width() > 1 {
+                let prev = &wez_cells[col_idx - 1];
+                let attrs = prev.attrs();
+                return Cell {
+                    chars: ['\0'; 6],
+                    char_count: 0,
+                    width: 0,
+                    fg: Self::convert_color(attrs.foreground()),
+                    bg: Self::convert_color(attrs.background()),
+                    attrs: Self::convert_attrs(attrs),
+                    underline_style: Self::convert_underline_style(attrs.underline()),
+                    underline_color: match attrs.underline_color() {
+                        ColorAttribute::Default => None,
+                        other => Some(Self::convert_color(other)),
+                    },
+                };
+            }
+            let wez_cell = &wez_cells[col_idx];
+            let width = wez_cell.width();
+            if width == 0 {
+                return Cell {
+                    chars: ['\0'; 6],
+                    char_count: 0,
+                    width: 0,
+                    fg: Color::Default,
+                    bg: Color::Default,
+                    attrs: CellAttrs::empty(),
+                    underline_style: UnderlineStyle::None,
+                    underline_color: None,
+                };
+            }
+            let mut chars = ['\0'; 6];
+            let mut char_count = 0u8;
+            for ch in wez_cell.str().chars().take(6) {
+                chars[char_count as usize] = ch;
+                char_count += 1;
+            }
+            let attrs = wez_cell.attrs();
+            Cell {
+                chars,
+                char_count,
+                width: width as u8,
+                fg: Self::convert_color(attrs.foreground()),
+                bg: Self::convert_color(attrs.background()),
+                attrs: Self::convert_attrs(attrs),
+                underline_style: Self::convert_underline_style(attrs.underline()),
+                underline_color: match attrs.underline_color() {
+                    ColorAttribute::Default => None,
+                    other => Some(Self::convert_color(other)),
+                },
             }
         }
 

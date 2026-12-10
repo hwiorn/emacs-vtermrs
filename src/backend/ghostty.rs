@@ -24,6 +24,8 @@ mod imp {
     struct GhosttyInner {
         terminal: Terminal,
         render_state: RenderState,
+        row_iter: RowIterator,
+        cell_iter: CellIterator,
         key_encoder: KeyEncoder,
         rows: u16,
         cols: u16,
@@ -74,7 +76,11 @@ mod imp {
     }
 
     #[inline]
-    fn build_cell(raw_cell: RawCell, style: Style, graphemes: &[char]) -> Cell {
+    fn build_cell_fast(
+        raw_cell: RawCell,
+        style: Option<Style>,
+        graphemes: &[char],
+    ) -> Cell {
         let wide = raw_cell.wide().unwrap_or(CellWide::Narrow);
         let width: u8 = match wide {
             CellWide::Narrow => 1,
@@ -104,6 +110,30 @@ mod imp {
                 }
             }
         }
+
+        let Some(style) = style else {
+            let bg = match raw_cell.content_tag().unwrap_or(CellContentTag::Codepoint) {
+                CellContentTag::BgColorPalette => raw_cell
+                    .bg_color_palette()
+                    .map(|p| Color::Indexed(p.0))
+                    .unwrap_or(Color::Default),
+                CellContentTag::BgColorRgb => raw_cell
+                    .bg_color_rgb()
+                    .map(|rgb| Color::Rgb(rgb.r, rgb.g, rgb.b))
+                    .unwrap_or(Color::Default),
+                _ => Color::Default,
+            };
+            return Cell {
+                chars,
+                char_count,
+                width,
+                fg: Color::Default,
+                bg,
+                attrs: CellAttrs::empty(),
+                underline_style: UnderlineStyle::None,
+                underline_color: None,
+            };
+        };
 
         let fg = convert_style_color(style.fg_color);
         let bg = match style.bg_color {
@@ -157,6 +187,11 @@ mod imp {
             underline_style,
             underline_color,
         }
+    }
+
+    #[inline]
+    fn build_cell(raw_cell: RawCell, style: Style, graphemes: &[char]) -> Cell {
+        build_cell_fast(raw_cell, Some(style), graphemes)
     }
 
     fn read_history_line(terminal: &Terminal, y: u32, cols: u16) -> Option<ScrollbackLine> {
@@ -294,24 +329,33 @@ mod imp {
         }
 
         fn update_damage_from_render_state(&mut self) {
-            if let Ok(snapshot) = self.render_state.update(&self.terminal) {
+            let GhosttyInner {
+                ref terminal,
+                ref mut render_state,
+                ref mut row_iter,
+                ref mut dirty_rows,
+                ref mut full_redraw,
+                ref mut is_invalidated,
+                rows,
+                ..
+            } = *self;
+
+            if let Ok(snapshot) = render_state.update(terminal) {
                 match snapshot.dirty().unwrap_or(Dirty::Full) {
                     Dirty::Clean => {}
                     Dirty::Full => {
-                        self.full_redraw = true;
-                        self.is_invalidated = true;
-                        for r in 0..self.rows {
-                            self.dirty_rows.insert(r);
+                        *full_redraw = true;
+                        *is_invalidated = true;
+                        for r in 0..rows {
+                            dirty_rows.insert(r);
                         }
                     }
                     Dirty::Partial => {
-                        self.is_invalidated = true;
-                        if let Ok(mut row_iter) = RowIterator::new() {
-                            if let Ok(mut rows_view) = row_iter.update(&snapshot) {
-                                while let Some((y, _row)) = rows_view.next_dirty() {
-                                    if y < self.rows {
-                                        self.dirty_rows.insert(y);
-                                    }
+                        *is_invalidated = true;
+                        if let Ok(mut rows_view) = row_iter.update(&snapshot) {
+                            while let Some((y, _row)) = rows_view.next_dirty() {
+                                if y < rows {
+                                    dirty_rows.insert(y);
                                 }
                             }
                         }
@@ -319,8 +363,8 @@ mod imp {
                 }
                 let _ = snapshot.clean();
             } else {
-                self.full_redraw = true;
-                self.is_invalidated = true;
+                *full_redraw = true;
+                *is_invalidated = true;
             }
         }
     }
@@ -366,6 +410,10 @@ mod imp {
 
             let render_state = RenderState::new()
                 .map_err(|e| anyhow!("Failed to create ghostty-vt render state: {:?}", e))?;
+            let row_iter = RowIterator::new()
+                .map_err(|e| anyhow!("Failed to create ghostty-vt row iterator: {:?}", e))?;
+            let cell_iter = CellIterator::new()
+                .map_err(|e| anyhow!("Failed to create ghostty-vt cell iterator: {:?}", e))?;
             let key_encoder = KeyEncoder::new()
                 .map_err(|e| anyhow!("Failed to create ghostty-vt key encoder: {:?}", e))?;
 
@@ -373,6 +421,8 @@ mod imp {
                 inner: Mutex::new(GhosttyInner {
                     terminal,
                     render_state,
+                    row_iter,
+                    cell_iter,
                     key_encoder,
                     rows: safe_rows,
                     cols: safe_cols,
@@ -458,10 +508,18 @@ mod imp {
                 Ok(c) => c,
                 Err(_) => return Cell::new(' '),
             };
-            let style = gref.style().unwrap_or_default();
+            let style = if raw_cell.has_styling().unwrap_or(false) {
+                gref.style().ok()
+            } else {
+                None
+            };
             let mut grapheme_buf = ['\0'; 6];
-            let g_len = gref.graphemes(&mut grapheme_buf).unwrap_or(0).min(6);
-            build_cell(raw_cell, style, &grapheme_buf[..g_len])
+            let g_len = if matches!(raw_cell.content_tag(), Ok(CellContentTag::CodepointGrapheme)) {
+                gref.graphemes(&mut grapheme_buf).unwrap_or(0).min(6)
+            } else {
+                0
+            };
+            build_cell_fast(raw_cell, style, &grapheme_buf[..g_len])
         }
 
         fn get_screen_line(&self, row: u16) -> Vec<Cell> {
@@ -499,50 +557,78 @@ mod imp {
                 return Vec::new();
             }
 
-            // Use RenderState for fast batch row/cell iteration when possible.
+            // Reuse cached RenderState + RowIterator + CellIterator with row/cell fast paths.
             let GhosttyInner {
                 ref terminal,
                 ref mut render_state,
+                ref mut row_iter,
+                ref mut cell_iter,
                 ..
             } = *inner;
 
             if let Ok(snapshot) = render_state.update(terminal) {
-                if let (Ok(mut row_iter), Ok(mut cell_iter)) = (RowIterator::new(), CellIterator::new()) {
-                    if let Ok(mut rows_view) = row_iter.update(&snapshot) {
-                        let mut result = Vec::with_capacity((clamped_end - clamped_start) as usize);
-                        let mut grapheme_buf = ['\0'; 6];
-                        let mut current_row: u16 = 0;
+                if let Ok(mut rows_view) = row_iter.update(&snapshot) {
+                    let mut result = Vec::with_capacity((clamped_end - clamped_start) as usize);
+                    let mut grapheme_buf = ['\0'; 6];
+                    let mut current_row: u16 = 0;
 
-                        while let Some(row) = rows_view.next() {
-                            if current_row >= clamped_end {
-                                break;
-                            }
-                            if current_row >= clamped_start {
-                                let mut row_cells = Vec::with_capacity(cols as usize);
-                                if let Ok(mut cells_view) = cell_iter.update(row) {
-                                    while let Some(cell_handle) = cells_view.next() {
-                                        if let Ok(raw_cell) = cell_handle.raw_cell() {
-                                            let style = cell_handle.style().unwrap_or_default();
-                                            let g_len = cell_handle.graphemes_len().unwrap_or(0).min(6);
-                                            if g_len > 0 {
-                                                let _ = cell_handle.graphemes_buf(&mut grapheme_buf[..g_len]);
-                                            }
-                                            row_cells.push(build_cell(raw_cell, style, &grapheme_buf[..g_len]));
+                    while let Some(row) = rows_view.next() {
+                        if current_row >= clamped_end {
+                            break;
+                        }
+                        if current_row >= clamped_start {
+                            let raw_row = row.raw_row().ok();
+                            let row_styled = raw_row
+                                .and_then(|r| r.is_styled().ok())
+                                .unwrap_or(true);
+                            let row_has_graphemes = raw_row
+                                .and_then(|r| r.has_grapheme_cluster().ok())
+                                .unwrap_or(true);
+
+                            let mut row_cells = Vec::with_capacity(cols as usize);
+                            if let Ok(mut cells_view) = cell_iter.update(row) {
+                                while let Some(cell_handle) = cells_view.next() {
+                                    if let Ok(raw_cell) = cell_handle.raw_cell() {
+                                        let style = if row_styled
+                                            && raw_cell.has_styling().unwrap_or(false)
+                                        {
+                                            cell_handle.style().ok()
                                         } else {
-                                            row_cells.push(Cell::new(' '));
-                                        }
+                                            None
+                                        };
+                                        let g_len = if row_has_graphemes
+                                            && matches!(
+                                                raw_cell.content_tag(),
+                                                Ok(CellContentTag::CodepointGrapheme)
+                                            ) {
+                                            let n = cell_handle.graphemes_len().unwrap_or(0).min(6);
+                                            if n > 0 {
+                                                let _ = cell_handle
+                                                    .graphemes_buf(&mut grapheme_buf[..n]);
+                                            }
+                                            n
+                                        } else {
+                                            0
+                                        };
+                                        row_cells.push(build_cell_fast(
+                                            raw_cell,
+                                            style,
+                                            &grapheme_buf[..g_len],
+                                        ));
+                                    } else {
+                                        row_cells.push(Cell::new(' '));
                                     }
                                 }
-                                while row_cells.len() < cols as usize {
-                                    row_cells.push(Cell::new(' '));
-                                }
-                                row_cells.truncate(cols as usize);
-                                result.push(row_cells);
                             }
-                            current_row = current_row.saturating_add(1);
+                            while row_cells.len() < cols as usize {
+                                row_cells.push(Cell::new(' '));
+                            }
+                            row_cells.truncate(cols as usize);
+                            result.push(row_cells);
                         }
-                        return result;
+                        current_row = current_row.saturating_add(1);
                     }
+                    return result;
                 }
             }
 

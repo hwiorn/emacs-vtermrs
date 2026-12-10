@@ -1514,7 +1514,11 @@ impl BatchRenderer {
             spans.push((span_start, char_pos, face_str));
         }
 
-        let normalized_content: String = content.nfc().collect();
+        let normalized_content: String = if content.is_ascii() {
+            content
+        } else {
+            content.nfc().collect()
+        };
         let content_trimmed = normalized_content.trim_end().to_string();
         let max_chars = content_trimmed.chars().count();
         spans.retain_mut(|(s, e, _)| {
@@ -1631,11 +1635,19 @@ impl BatchRenderer {
 
         let all_rows = backend.get_screen_rows_batch(0, rows);
 
-        // Parallel: compute row hashes for all rows concurrently
-        let row_hashes: Vec<RowHash> = all_rows
-            .par_iter()
-            .map(|row_cells| Self::render_cells_to_hash_static(row_cells))
-            .collect();
+        // Avoid Rayon thread-pool dispatch overhead on small screens (< 48 rows);
+        // parallelize on large screens (e.g. 100x200).
+        let row_hashes: Vec<RowHash> = if all_rows.len() >= 48 {
+            all_rows
+                .par_iter()
+                .map(|row_cells| Self::render_cells_to_hash_static(row_cells))
+                .collect()
+        } else {
+            all_rows
+                .iter()
+                .map(|row_cells| Self::render_cells_to_hash_static(row_cells))
+                .collect()
+        };
 
         // Sequential: merge results (must maintain order)
         let mut text = String::with_capacity((rows as usize) * (cols as usize + 1));

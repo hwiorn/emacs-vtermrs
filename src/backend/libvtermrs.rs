@@ -109,9 +109,32 @@ impl LibvtermrsBackend {
 
     #[inline]
     fn cell_from_vterm(cell: &VTermScreenCell) -> Cell {
+        let width = cell.width.max(0) as u8;
+        if cell.chars[0] == 0
+            && width == 1
+            && cell.fg.is_default_fg()
+            && cell.bg.is_default_bg()
+            && !cell.attrs.bold()
+            && !cell.attrs.italic()
+            && cell.attrs.underline() == 0
+            && !cell.attrs.blink()
+            && !cell.attrs.reverse()
+            && !cell.attrs.strike()
+        {
+            return Cell {
+                chars: ['\0'; 6],
+                char_count: 0,
+                width: 1,
+                fg: Color::Default,
+                bg: Color::Default,
+                attrs: CellAttrs::empty(),
+                underline_style: UnderlineStyle::None,
+                underline_color: None,
+            };
+        }
+
         let mut chars = ['\0'; 6];
         let mut char_count = 0u8;
-        let width = cell.width.max(0) as u8;
 
         if width > 0 {
             for &ch in cell.chars.iter().take(6) {
