@@ -89,7 +89,7 @@ impl TerminalState {
         end_index: usize,
     ) -> Vec<Vec<Cell>> {
         (start_index..end_index)
-            .filter_map(|i| self.scrollback.get(i).map(|line| line.cells.clone()))
+            .filter_map(|i| self.scrollback.get_line(i).map(|line| line.cells))
             .collect()
     }
 
@@ -163,7 +163,7 @@ impl TerminalState {
     pub fn is_eol(&self, row: i32, col: u16) -> bool {
         if row < 0 {
             let sb_index = (-row - 1) as usize;
-            if let Some(line) = self.scrollback.get(sb_index) {
+            if let Some(line) = self.scrollback.get_line(sb_index) {
                 for c in col as usize..line.cells.len() {
                     let ch = line.cells[c].char();
                     if ch != ' ' && ch != '\0' {

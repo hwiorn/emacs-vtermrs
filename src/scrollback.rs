@@ -1,6 +1,10 @@
 #![allow(dead_code)]
 
-use crate::backend::{Cell, CellAttrs, Color};
+use std::collections::VecDeque;
+
+use parking_lot::Mutex;
+
+use crate::backend::{Cell, CellAttrs, Color, UnderlineStyle};
 
 #[cfg(feature = "backend-libvterm")]
 use crate::backend::vterm_ffi::VTermScreenCell;
@@ -222,92 +226,408 @@ fn attrs_to_vterm(a: &CellAttrs) -> crate::backend::vterm_ffi::VTermScreenCellAt
     VTermScreenCellAttrs::from_bits(bits)
 }
 
+/// Number of most recent lines kept uncompressed in the hot tier for O(1) access.
+const HOT_TIER_LINES: usize = 1024;
+/// Number of lines packed into each zstd-compressed cold block.
+const COLD_BLOCK_SIZE: usize = 256;
+/// Zstd compression level (level 3 gives fast ~5-15x compression on terminal text).
+const ZSTD_COMPRESSION_LEVEL: i32 = 3;
+
+struct CompressedBlock {
+    id: u64,
+    data: Vec<u8>,
+    line_count: usize,
+    uncompressed_bytes: usize,
+}
+
+#[inline]
+fn encode_color(out: &mut Vec<u8>, color: &Color) {
+    match *color {
+        Color::Default => out.push(0),
+        Color::Indexed(idx) => {
+            out.push(1);
+            out.push(idx);
+        }
+        Color::Rgb(r, g, b) => {
+            out.push(2);
+            out.push(r);
+            out.push(g);
+            out.push(b);
+        }
+    }
+}
+
+#[inline]
+fn decode_color(input: &[u8], pos: &mut usize) -> Option<Color> {
+    let tag = *input.get(*pos)?;
+    *pos += 1;
+    match tag {
+        0 => Some(Color::Default),
+        1 => {
+            let idx = *input.get(*pos)?;
+            *pos += 1;
+            Some(Color::Indexed(idx))
+        }
+        2 => {
+            let r = *input.get(*pos)?;
+            let g = *input.get(*pos + 1)?;
+            let b = *input.get(*pos + 2)?;
+            *pos += 3;
+            Some(Color::Rgb(r, g, b))
+        }
+        _ => None,
+    }
+}
+
+fn encode_lines(lines: &[ScrollbackLine]) -> Vec<u8> {
+    let approx_cells: usize = lines.iter().map(|l| l.cells.len()).sum();
+    let mut out = Vec::with_capacity(4 + lines.len() * 5 + approx_cells * 12);
+    out.extend_from_slice(&(lines.len() as u32).to_le_bytes());
+
+    for line in lines {
+        out.push(if line.wrapped { 1 } else { 0 });
+        out.extend_from_slice(&(line.cells.len() as u32).to_le_bytes());
+        for cell in &line.cells {
+            let count = (cell.char_count as usize).min(cell.chars.len());
+            out.push(count as u8);
+            for i in 0..count {
+                out.extend_from_slice(&(cell.chars[i] as u32).to_le_bytes());
+            }
+            out.push(cell.width);
+            encode_color(&mut out, &cell.fg);
+            encode_color(&mut out, &cell.bg);
+            out.push(cell.attrs.bits());
+            out.push(cell.underline_style.to_sgr_param() as u8);
+            match &cell.underline_color {
+                None => out.push(0),
+                Some(c) => {
+                    out.push(1);
+                    encode_color(&mut out, c);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn read_u32(input: &[u8], pos: &mut usize) -> Option<u32> {
+    let bytes: [u8; 4] = input.get(*pos..*pos + 4)?.try_into().ok()?;
+    *pos += 4;
+    Some(u32::from_le_bytes(bytes))
+}
+
+fn decode_lines(input: &[u8]) -> Option<Vec<ScrollbackLine>> {
+    let mut pos = 0usize;
+    let line_count = read_u32(input, &mut pos)? as usize;
+    let mut lines = Vec::with_capacity(line_count);
+
+    for _ in 0..line_count {
+        let wrapped = *input.get(pos)? != 0;
+        pos += 1;
+        let cell_count = read_u32(input, &mut pos)? as usize;
+        let mut cells = Vec::with_capacity(cell_count);
+
+        for _ in 0..cell_count {
+            let char_count = *input.get(pos)?;
+            pos += 1;
+            let count = (char_count as usize).min(6);
+            let mut chars = ['\0'; 6];
+            for i in 0..count {
+                let cp = read_u32(input, &mut pos)?;
+                chars[i] = char::from_u32(cp).unwrap_or('\u{FFFD}');
+            }
+            let width = *input.get(pos)?;
+            pos += 1;
+            let fg = decode_color(input, &mut pos)?;
+            let bg = decode_color(input, &mut pos)?;
+            let attrs_bits = *input.get(pos)?;
+            pos += 1;
+            let underline_param = *input.get(pos)?;
+            pos += 1;
+            let has_ul_color = *input.get(pos)?;
+            pos += 1;
+            let underline_color = if has_ul_color != 0 {
+                Some(decode_color(input, &mut pos)?)
+            } else {
+                None
+            };
+
+            cells.push(Cell {
+                chars,
+                char_count: count as u8,
+                width,
+                fg,
+                bg,
+                attrs: CellAttrs::from_bits_truncate(attrs_bits),
+                underline_style: UnderlineStyle::from_sgr_param(underline_param as u32),
+                underline_color,
+            });
+        }
+        lines.push(ScrollbackLine { cells, wrapped });
+    }
+    Some(lines)
+}
+
+/// Two-tier scrollback ring buffer:
+/// - **Hot tier**: up to `HOT_TIER_LINES` most recent lines stored uncompressed for O(1) push/pop/get.
+/// - **Cold tier**: older lines compressed in `COLD_BLOCK_SIZE`-line chunks via `zstd`, with a
+///   single-block decompression cache for fast sequential reads and O(1) head-offset eviction.
 pub struct RingScrollback {
-    buffer: Vec<Option<ScrollbackLine>>,
-    head: usize,
-    tail: usize,
-    len: usize,
+    hot: VecDeque<ScrollbackLine>,
+    cold_blocks: VecDeque<CompressedBlock>,
+    /// Number of logical lines currently retained across all `cold_blocks`.
+    cold_line_count: usize,
+    /// Number of evicted leading lines in `cold_blocks[0]` for O(1) capacity eviction.
+    cold_head_offset: usize,
     capacity: usize,
+    next_block_id: u64,
+    decoded_cache: Mutex<Option<(u64, Vec<ScrollbackLine>)>>,
 }
 
 impl RingScrollback {
     pub fn new(capacity: usize) -> Self {
         let capacity = capacity.max(1);
-        let mut buffer = Vec::with_capacity(capacity);
-        buffer.resize_with(capacity, || None);
+        let initial_hot_cap = capacity.min(HOT_TIER_LINES + COLD_BLOCK_SIZE);
         Self {
-            buffer,
-            head: 0,
-            tail: 0,
-            len: 0,
+            hot: VecDeque::with_capacity(initial_hot_cap),
+            cold_blocks: VecDeque::new(),
+            cold_line_count: 0,
+            cold_head_offset: 0,
             capacity,
+            next_block_id: 1,
+            decoded_cache: Mutex::new(None),
         }
     }
 
     pub fn push(&mut self, line: ScrollbackLine) {
-        self.buffer[self.head] = Some(line);
-        self.head = (self.head + 1) % self.capacity;
+        self.hot.push_back(line);
 
-        if self.len < self.capacity {
-            self.len += 1;
-        } else {
-            self.tail = (self.tail + 1) % self.capacity;
+        // Spill oldest COLD_BLOCK_SIZE lines from hot tier to zstd-compressed cold tier.
+        if self.capacity > HOT_TIER_LINES && self.hot.len() >= HOT_TIER_LINES + COLD_BLOCK_SIZE {
+            let chunk: Vec<ScrollbackLine> = self.hot.drain(..COLD_BLOCK_SIZE).collect();
+            let raw = encode_lines(&chunk);
+            if let Ok(compressed) = zstd::bulk::compress(&raw, ZSTD_COMPRESSION_LEVEL) {
+                let id = self.next_block_id;
+                self.next_block_id = self.next_block_id.wrapping_add(1);
+                self.cold_blocks.push_back(CompressedBlock {
+                    id,
+                    data: compressed,
+                    line_count: chunk.len(),
+                    uncompressed_bytes: raw.len(),
+                });
+                self.cold_line_count += chunk.len();
+            } else {
+                // Compression failed (should not happen); restore lines to front of hot tier.
+                for l in chunk.into_iter().rev() {
+                    self.hot.push_front(l);
+                }
+            }
+        }
+
+        // Enforce capacity in amortized O(1) via cold_head_offset.
+        while self.len() > self.capacity {
+            if !self.cold_blocks.is_empty() {
+                self.evict_oldest_cold_line();
+            } else {
+                self.hot.pop_front();
+            }
+        }
+    }
+
+    fn evict_oldest_cold_line(&mut self) {
+        self.cold_head_offset += 1;
+        self.cold_line_count -= 1;
+        if let Some(front) = self.cold_blocks.front() {
+            if self.cold_head_offset >= front.line_count {
+                let dropped = self.cold_blocks.pop_front().unwrap();
+                self.cold_head_offset = 0;
+                let mut cache = self.decoded_cache.lock();
+                if cache.as_ref().is_some_and(|(id, _)| *id == dropped.id) {
+                    *cache = None;
+                }
+            }
         }
     }
 
     pub fn pop(&mut self) -> Option<ScrollbackLine> {
-        if self.len == 0 {
-            return None;
+        if let Some(line) = self.hot.pop_back() {
+            return Some(line);
         }
 
-        self.head = (self.head + self.capacity - 1) % self.capacity;
-        self.len -= 1;
-        self.buffer[self.head].take()
+        // Hot tier is empty: promote the newest cold block back into hot tier.
+        let block = self.cold_blocks.pop_back()?;
+        let is_only_block = self.cold_blocks.is_empty();
+        let skip = if is_only_block {
+            let s = self.cold_head_offset;
+            self.cold_head_offset = 0;
+            s
+        } else {
+            0
+        };
+        let effective_count = block.line_count.saturating_sub(skip);
+        self.cold_line_count = self.cold_line_count.saturating_sub(effective_count);
+
+        {
+            let mut cache = self.decoded_cache.lock();
+            if cache.as_ref().is_some_and(|(id, _)| *id == block.id) {
+                *cache = None;
+            }
+        }
+
+        let raw = zstd::bulk::decompress(&block.data, block.uncompressed_bytes).ok()?;
+        let mut lines = decode_lines(&raw)?;
+        if skip > 0 && skip <= lines.len() {
+            lines.drain(..skip);
+        }
+        let newest = lines.pop();
+        self.hot.extend(lines);
+        newest
     }
 
+    /// Borrow a line in the hot tier (`index = 0` is newest).
+    /// Returns `None` if `index` is out of bounds or resides in the compressed cold tier;
+    /// use [`Self::get_line`] for transparent access across both hot and cold tiers.
     pub fn get(&self, index: usize) -> Option<&ScrollbackLine> {
-        if index >= self.len {
+        if index < self.hot.len() {
+            let hot_idx = self.hot.len() - 1 - index;
+            self.hot.get(hot_idx)
+        } else {
+            None
+        }
+    }
+
+    /// Transparently fetch a line from either the hot tier or the zstd-compressed cold tier.
+    /// `index = 0` is the newest line; `index = self.len() - 1` is the oldest line.
+    pub fn get_line(&self, index: usize) -> Option<ScrollbackLine> {
+        let total = self.len();
+        if index >= total {
             return None;
         }
+        if index < self.hot.len() {
+            let hot_idx = self.hot.len() - 1 - index;
+            return self.hot.get(hot_idx).cloned();
+        }
 
-        let actual_index = (self.head + self.capacity - 1 - index) % self.capacity;
-        self.buffer[actual_index].as_ref()
+        // Convert newest-relative index into oldest-relative index inside the cold tier.
+        let oldest_idx = total - 1 - index;
+        self.get_cold_by_oldest_index(oldest_idx)
+    }
+
+    fn get_cold_by_oldest_index(&self, oldest_idx: usize) -> Option<ScrollbackLine> {
+        let mut remaining = oldest_idx;
+        for (block_i, block) in self.cold_blocks.iter().enumerate() {
+            let skip = if block_i == 0 { self.cold_head_offset } else { 0 };
+            let effective_len = block.line_count.saturating_sub(skip);
+            if remaining < effective_len {
+                let in_block_idx = skip + remaining;
+                return self
+                    .with_decoded_block(block, |lines| lines.get(in_block_idx).cloned())
+                    .flatten();
+            }
+            remaining -= effective_len;
+        }
+        None
+    }
+
+    fn with_decoded_block<R>(
+        &self,
+        block: &CompressedBlock,
+        f: impl FnOnce(&[ScrollbackLine]) -> R,
+    ) -> Option<R> {
+        let mut cache = self.decoded_cache.lock();
+        let needs_decode = !cache.as_ref().is_some_and(|(id, _)| *id == block.id);
+        if needs_decode {
+            let raw = zstd::bulk::decompress(&block.data, block.uncompressed_bytes).ok()?;
+            let lines = decode_lines(&raw)?;
+            *cache = Some((block.id, lines));
+        }
+        let (_, ref lines) = cache.as_ref()?;
+        Some(f(lines))
     }
 
     pub fn len(&self) -> usize {
-        self.len
+        self.cold_line_count + self.hot.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.len() == 0
     }
 
+    /// Return `[start .. start + count)` ordered oldest-first (`0` = oldest line).
     pub fn get_oldest_range(&self, start: usize, count: usize) -> Vec<ScrollbackLine> {
-        if start >= self.len {
+        let total = self.len();
+        if start >= total || count == 0 {
             return Vec::new();
         }
-        let end = (start + count).min(self.len);
+        let end = (start + count).min(total);
         let mut result = Vec::with_capacity(end - start);
-        for idx in start..end {
-            let internal_idx = (self.tail + idx) % self.capacity;
-            if let Some(line) = self.buffer[internal_idx].as_ref() {
-                result.push(line.clone());
+
+        // 1. Read any portion residing in cold_blocks (each touched block decompressed once).
+        if start < self.cold_line_count {
+            let cold_end = end.min(self.cold_line_count);
+            let mut block_start = 0usize;
+            for (block_i, block) in self.cold_blocks.iter().enumerate() {
+                let skip = if block_i == 0 { self.cold_head_offset } else { 0 };
+                let effective_len = block.line_count.saturating_sub(skip);
+                let block_end = block_start + effective_len;
+
+                if block_end > start && block_start < cold_end {
+                    let lo = start.max(block_start) - block_start;
+                    let hi = cold_end.min(block_end) - block_start;
+                    let _ = self.with_decoded_block(block, |lines| {
+                        for idx in (skip + lo)..(skip + hi) {
+                            if let Some(line) = lines.get(idx) {
+                                result.push(line.clone());
+                            }
+                        }
+                    });
+                }
+                block_start = block_end;
+                if block_start >= cold_end {
+                    break;
+                }
             }
         }
+
+        // 2. Read any remaining portion from hot tier.
+        if end > self.cold_line_count {
+            let hot_start = start.saturating_sub(self.cold_line_count);
+            let hot_end = (end - self.cold_line_count).min(self.hot.len());
+            for idx in hot_start..hot_end {
+                if let Some(line) = self.hot.get(idx) {
+                    result.push(line.clone());
+                }
+            }
+        }
+
         result
     }
 
     pub fn clear(&mut self) {
-        for item in &mut self.buffer {
-            *item = None;
-        }
-        self.head = 0;
-        self.tail = 0;
-        self.len = 0;
+        self.hot.clear();
+        self.cold_blocks.clear();
+        self.cold_line_count = 0;
+        self.cold_head_offset = 0;
+        *self.decoded_cache.lock() = None;
     }
 
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    /// Number of zstd-compressed cold blocks currently stored.
+    pub fn cold_block_count(&self) -> usize {
+        self.cold_blocks.len()
+    }
+
+    /// Total compressed byte size of the cold tier.
+    pub fn compressed_bytes(&self) -> usize {
+        self.cold_blocks.iter().map(|b| b.data.len()).sum()
+    }
+
+    /// Total uncompressed serialized byte size of the cold tier.
+    pub fn uncompressed_cold_bytes(&self) -> usize {
+        self.cold_blocks.iter().map(|b| b.uncompressed_bytes).sum()
     }
 }
 
@@ -374,5 +694,182 @@ mod tests {
         let slice = rb.get_oldest_range(1, 3);
         let chars: Vec<char> = slice.iter().map(|l| l.cells[0].chars[0]).collect();
         assert_eq!(chars, vec!['1', '2', '3']);
+    }
+
+    fn make_tagged_line(tag: usize, cols: usize) -> ScrollbackLine {
+        use crate::backend::{Color, UnderlineStyle};
+
+        let mut cells = Vec::with_capacity(cols);
+        let text = format!(
+            "[line {:05}] cargo build --release --features backend-libvtermrs,backend-ghostty",
+            tag
+        );
+        let chars: Vec<char> = text.chars().collect();
+        for col in 0..cols {
+            let ch = chars.get(col).copied().unwrap_or(' ');
+            let mut cell = Cell::new(ch);
+            if col == 0 {
+                cell.fg = Color::Rgb((tag % 256) as u8, ((tag / 3) % 256) as u8, 200);
+                cell.bg = Color::Indexed((tag % 256) as u8);
+                cell.attrs = CellAttrs::BOLD | CellAttrs::UNDERLINE;
+                cell.underline_style = UnderlineStyle::Curly;
+                cell.underline_color = Some(Color::Rgb(255, 128, 0));
+            } else if col == 1 && tag % 2 == 0 {
+                // Wide CJK / Korean cell + continuation cell
+                cell.chars[0] = '한';
+                cell.char_count = 1;
+                cell.width = 2;
+            } else if col == 2 && tag % 2 == 0 {
+                cell.chars[0] = '\0';
+                cell.char_count = 0;
+                cell.width = 0;
+            } else if col == 3 {
+                // Combining character sequence
+                cell.chars[0] = 'e';
+                cell.chars[1] = '\u{0301}';
+                cell.char_count = 2;
+                cell.width = 1;
+                cell.attrs = CellAttrs::ITALIC | CellAttrs::STRIKE;
+            }
+            cells.push(cell);
+        }
+        ScrollbackLine {
+            cells,
+            wrapped: tag % 3 == 0,
+        }
+    }
+
+    fn extract_tag(line: &ScrollbackLine) -> usize {
+        // "[line XXXXX]" -> indices 6..11 (note: col 1..2 may be wide char when tag is even,
+        // so check col 6..11 which is always ASCII digits).
+        let digits: String = line.cells[6..11].iter().map(|c| c.chars[0]).collect();
+        digits.parse::<usize>().expect("valid 5-digit tag")
+    }
+
+    #[test]
+    fn test_zstd_cold_tier_roundtrip_fidelity() {
+        let mut rb = RingScrollback::new(5_000);
+        let total = 2_000;
+        let expected: Vec<ScrollbackLine> = (0..total).map(|i| make_tagged_line(i, 80)).collect();
+        for line in &expected {
+            rb.push(line.clone());
+        }
+
+        assert_eq!(rb.len(), total);
+        assert!(
+            rb.cold_block_count() > 0,
+            "expected lines beyond hot tier to spill into zstd cold blocks"
+        );
+
+        // Check every single line from newest (0) to oldest (total - 1)
+        for rev_idx in 0..total {
+            let orig_idx = total - 1 - rev_idx;
+            let got = rb.get_line(rev_idx).expect("line must exist");
+            let want = &expected[orig_idx];
+            assert_eq!(got.wrapped, want.wrapped, "wrapped mismatch at {}", orig_idx);
+            assert_eq!(got.cells.len(), want.cells.len());
+            for (c_idx, (g, w)) in got.cells.iter().zip(want.cells.iter()).enumerate() {
+                assert_eq!(g.chars, w.chars, "chars mismatch at line {} col {}", orig_idx, c_idx);
+                assert_eq!(g.char_count, w.char_count);
+                assert_eq!(g.width, w.width);
+                assert_eq!(g.fg, w.fg);
+                assert_eq!(g.bg, w.bg);
+                assert_eq!(g.attrs, w.attrs);
+                assert_eq!(g.underline_style, w.underline_style);
+                assert_eq!(g.underline_color, w.underline_color);
+            }
+        }
+    }
+
+    #[test]
+    fn test_zstd_compression_ratio() {
+        let mut rb = RingScrollback::new(10_000);
+        for i in 0..3_000 {
+            rb.push(make_tagged_line(i, 80));
+        }
+
+        assert_eq!(rb.len(), 3_000);
+        assert!(rb.cold_block_count() >= 4);
+        let raw = rb.uncompressed_cold_bytes();
+        let comp = rb.compressed_bytes();
+        let ratio = raw as f64 / comp as f64;
+        println!(
+            "zstd cold tier (3000 lines, {} blocks): raw={} bytes -> compressed={} bytes ({:.2}x, -{:.1}%)",
+            rb.cold_block_count(),
+            raw,
+            comp,
+            ratio,
+            (1.0 - comp as f64 / raw as f64) * 100.0
+        );
+        assert!(raw > 0 && comp > 0);
+        assert!(
+            comp * 5 < raw,
+            "expected >=5x zstd compression ratio, got raw={} comp={} ({:.2}x)",
+            raw,
+            comp,
+            raw as f64 / comp as f64
+        );
+    }
+
+    #[test]
+    fn test_zstd_get_oldest_range_across_cold_and_hot() {
+        let mut rb = RingScrollback::new(5_000);
+        for i in 0..2_000 {
+            rb.push(make_tagged_line(i, 20));
+        }
+
+        // Pure cold, multi-block cold, cold->hot boundary, pure hot
+        for &(start, count) in &[(0, 10), (250, 20), (700, 600), (1500, 100), (1990, 50)] {
+            let slice = rb.get_oldest_range(start, count);
+            let expected_len = count.min(2_000 - start);
+            assert_eq!(slice.len(), expected_len);
+            for (offset, line) in slice.iter().enumerate() {
+                assert_eq!(extract_tag(line), start + offset);
+            }
+        }
+    }
+
+    #[test]
+    fn test_zstd_pop_promotes_cold_blocks() {
+        let mut rb = RingScrollback::new(5_000);
+        let total = 1_500;
+        for i in 0..total {
+            rb.push(make_tagged_line(i, 20));
+        }
+        assert!(rb.cold_block_count() > 0);
+
+        for expected_tag in (0..total).rev() {
+            let line = rb.pop().expect("must pop line");
+            assert_eq!(extract_tag(&line), expected_tag);
+        }
+        assert!(rb.is_empty());
+        assert_eq!(rb.cold_block_count(), 0);
+        assert!(rb.pop().is_none());
+    }
+
+    #[test]
+    fn test_zstd_capacity_eviction_across_cold_blocks() {
+        let mut rb = RingScrollback::new(2_000);
+        for i in 0..3_500 {
+            rb.push(make_tagged_line(i, 20));
+        }
+
+        assert_eq!(rb.len(), 2_000);
+        // Oldest surviving line is 1500, newest is 3499
+        let oldest = rb.get_oldest_range(0, 1);
+        assert_eq!(oldest.len(), 1);
+        assert_eq!(extract_tag(&oldest[0]), 1_500);
+
+        let newest = rb.get_line(0).expect("newest line");
+        assert_eq!(extract_tag(&newest), 3_499);
+
+        let oldest_via_get_line = rb.get_line(1_999).expect("oldest via get_line");
+        assert_eq!(extract_tag(&oldest_via_get_line), 1_500);
+        assert!(rb.get_line(2_000).is_none());
+
+        rb.clear();
+        assert_eq!(rb.len(), 0);
+        assert_eq!(rb.cold_block_count(), 0);
+        assert_eq!(rb.compressed_bytes(), 0);
     }
 }

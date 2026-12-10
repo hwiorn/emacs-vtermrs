@@ -452,7 +452,7 @@ impl VtBackend for LibvtermBackend {
                 let guard = self.ctx().state.read();
                 let index = (-row - 1) as usize;
 
-                if let Some(line) = guard.scrollback.get(index) {
+                if let Some(line) = guard.scrollback.get_line(index) {
                     if (col as usize) < line.cells.len() {
                         return line.cells[col as usize].clone();
                     }
@@ -505,7 +505,7 @@ impl VtBackend for LibvtermBackend {
                 // We can implement it for scrollback line
                 let guard = self.ctx().state.read();
                 let index = (-row - 1) as usize;
-                if let Some(line) = guard.scrollback.get(index) {
+                if let Some(line) = guard.scrollback.get_line(index) {
                     // Check if all cells from col to end are empty
                     if (col as usize) >= line.cells.len() {
                         return true;

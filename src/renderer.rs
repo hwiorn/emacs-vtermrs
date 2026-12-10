@@ -349,8 +349,8 @@ impl BatchRenderer {
             let lines_to_render = (new_lines as usize).min(sb_len);
             let mut sb_rows: Vec<Vec<Cell>> = Vec::with_capacity(lines_to_render);
             for i in (0..lines_to_render).rev() {
-                if let Some(line) = scrollback.get(i) {
-                    sb_rows.push(line.cells.clone());
+                if let Some(line) = scrollback.get_line(i) {
+                    sb_rows.push(line.cells);
                 }
             }
             let rendered = sb_rows.len() as i64;
@@ -426,7 +426,7 @@ impl BatchRenderer {
 
             for i in 0..sb_len {
                 let sb_index = sb_len - 1 - i;
-                if let Some(line) = scrollback.get(sb_index) {
+                if let Some(line) = scrollback.get_line(sb_index) {
                     self.render_line_from_cells(env, &line.cells, cols)?;
                     env.call("insert", ["\n".into_lisp(env)?])?;
                 }

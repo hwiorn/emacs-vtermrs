@@ -39,7 +39,7 @@
   - 100% `put-text-property` (no `make-overlay` overhead) with batched single `delete-region` + `insert`
   - `xxh3_64` SIMD row hashing, 144fps PTY frame coalescing, and 0ms terminal query (`CPR`/`DA1`) flush
   - **2,600 – 6,000+ FPS** full 24×80 UTF-8/color rendering and **57,000 – 73,000+ FPS** incremental typing in Emacs 31
-- **O(1) Ring-Buffer & Virtual Scrollback**: No O(n) `memmove` shifts; full wide-char (CJK/Hangul/emoji) and color preservation
+- **O(1) Tiered Ring-Buffer & `zstd` Scrollback Compression**: Hot tier (1,024 recent lines uncompressed for O(1) access) + Cold tier (256-line `zstd` level-3 compressed blocks with O(1) head-offset eviction & 1-block decode cache — up to **94× / -98.9%** cold-tier memory reduction); full wide-char (CJK/Hangul/emoji) and color preservation
 - **Modern Terminal Protocols**: OSC 0/1/2/4/7/8/10–12/52/133/1337, Kitty Graphics & Keyboard, Sixel, DEC Mouse 1000/1002/1003/1006
 - **Persistent Session Server & TRAMP**: Sessions survive Emacs restarts/crashes via Unix socket IPC and SSH tunneling
 - **Prebuilt Multi-Platform Releases**: Automated GitHub Actions builds for macOS (Apple Silicon / Intel), Linux (x86_64 / ARM64), and Windows (x86_64 / ARM64)
@@ -111,17 +111,29 @@ Measured on Apple Silicon with `--release` (`./target/release/backend_bench` and
 | **ghostty** | **4,154 FPS** (0.24 ms/frame) | **61,433 FPS** (0.02 ms/frame) |
 | **libvtermrs** | **2,617 FPS** (0.38 ms/frame) | **57,876 FPS** (0.02 ms/frame) |
 
-### Pure VT Backend Throughput (`--release`)
+### Pure VT Backend Throughput (`--release`, `./target/release/backend_bench`)
 
 | Metric | libvtermrs | ghostty | wezterm | alacritty |
 |---|---:|---:|---:|---:|
-| `process_input` (ops/s) | **1.44M** | 754K | 836K | 1.24M |
-| `large_output` (MB/s) | 63.8 | **702.6** | 40.3 | 127.1 |
-| `korean_output` (MB/s) | **73.0** | 59.7 | 45.3 | 64.3 |
-| `ls_style_output` (MB/s) | 76.0 | **226.6** | 42.6 | 125.9 |
-| `get_cell` (M cells/s) | **202.0M** | 50.4M | 119.4M | 117.2M |
-| `prerender_frame 24×80` (ops/s) | 23.4K | **41.9K** | 35.0K | 34.8K |
-| `render_cells_to_hash` (ops/s) | 934K | 1.34M | 1.31M | **1.38M** |
+| `process_input` (ops/s) | 638K | 826K | 829K | **1.37M** |
+| `large_output` (MB/s) | 48.9 | **727.2** | 41.9 | 123.9 |
+| `korean_output` (MB/s) | **72.4** | 64.3 | 43.2 | 63.0 |
+| `ls_style_output` (MB/s) | 78.4 | **245.1** | 42.9 | 130.0 |
+| `get_cell` (M cells/s) | **141.3M** | 48.6M | 121.8M | 116.6M |
+| `get_rows_batch` (ops/s) | 51.6K | 23.0K | **129.2K** | 122.2K |
+| `resize` (ops/s) | 104.9K | 52.6K | **561.6K** | 3.5K |
+| `prerender_frame 24×80` (ops/s) | 24.0K | **43.3K** | 39.0K | 33.7K |
+| `render_cells_to_hash` (ops/s) | 962K | 1.37M | **1.39M** | 1.35M |
+
+### OSC Interceptor, SIMD & Scrollback Compression (`--release`)
+
+| Component | Measured Result |
+|---|---|
+| Plain text passthrough | **309.9 MB/s** (`large_passthrough`: **592.4 MB/s**) |
+| OSC sequence parsing | **2.20M – 2.94M ops/s** (Kitty Keyboard: **17.23M ops/s**) |
+| Image protocols (64 KB) | iTerm2: **891.0 MB/s** / Kitty chunked: **886.5 MB/s** |
+| Base64 SIMD decode (`base64-simd`, 1 MB) | **9.51 GB/s** (`9,507 MB/s`) |
+| `zstd` Cold-Tier Scrollback (3,000 colored 80-col lines, 7 cold blocks) | `1,603,868 B` → `17,034 B` (**94.2×**, **-98.9%** memory) |
 
 ---
 
@@ -206,15 +218,16 @@ Explicit commands: `M-x vtermrs-direct`, `M-x vtermrs-session-server`, `M-x vter
 ## Testing
 
 ```bash
-# Rust unit tests (1,173 tests including 4-backend conformance & scrollback edge cases)
+# Rust unit tests (1,178 passed, 0 failed — 4-backend conformance, scrollback edge cases, zstd compression)
 cargo test --lib -- --test-threads=4
 
-# Emacs ERT tests (195 tests including live PTY ls/find/htop across all 4 backends)
+# Emacs ERT tests (195 passed — live PTY ls/find/htop, colored typing, release URLs, virtual scrollback)
 ./run_test.sh
 
 # Release benchmarks
 cargo build --release --bin backend_bench
 ./target/release/backend_bench
+./target/release/backend_bench --interceptor
 ```
 
 ---

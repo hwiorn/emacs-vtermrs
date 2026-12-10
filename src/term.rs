@@ -150,12 +150,12 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
     }
 
     pub fn get_scrollback_line(&self, index: usize) -> Option<ScrollbackLine> {
-        self.scrollback.read().get(index).cloned()
+        self.scrollback.read().get_line(index)
     }
 
     pub fn get_scrollback_lines_batch(&self, start: usize, end: usize) -> Vec<ScrollbackLine> {
         let guard = self.scrollback.read();
-        (start..end).filter_map(|i| guard.get(i).cloned()).collect()
+        (start..end).filter_map(|i| guard.get_line(i)).collect()
     }
 
     pub fn clear_scrollback(&self) {

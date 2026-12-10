@@ -57,6 +57,9 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # Zero-copy serialization
 rkyv = { version = "0.8", features = ["bytecheck"] }
 
+# Scrollback cold-tier compression
+zstd = "0.13"
+
 # Backend Options (Optional features)
 vtparse = { version = "0.7", optional = true }
 alacritty_terminal = { version = "0.26", optional = true }
