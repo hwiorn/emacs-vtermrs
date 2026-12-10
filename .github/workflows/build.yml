@@ -146,11 +146,19 @@ jobs:
       - name: Build Emacs module and vtermrs server binary
         shell: bash
         run: |
-          cargo build --release \
-            --target ${{ matrix.target }} \
-            --no-default-features \
-            --features "${{ matrix.features }}" \
-            --lib --bin vtermrs
+          if [ "${{ matrix.platform }}" = "windows" ]; then
+            cargo build --release \
+              --target ${{ matrix.target }} \
+              --no-default-features \
+              --features "${{ matrix.features }}" \
+              --lib
+          else
+            cargo build --release \
+              --target ${{ matrix.target }} \
+              --no-default-features \
+              --features "${{ matrix.features }}" \
+              --lib --bin vtermrs
+          fi
 
       - name: Stage direct-download binaries and release archive
         shell: bash
@@ -158,16 +166,18 @@ jobs:
           mkdir -p dist/assets dist/bundle
 
           MOD_SRC="target/${{ matrix.target }}/release/${{ matrix.lib_prefix }}emacs_vtermrs.${{ matrix.lib_ext }}"
-          BIN_SRC="target/${{ matrix.target }}/release/vtermrs${{ matrix.bin_ext }}"
-
           MOD_ASSET="vtermrs-module-${{ matrix.platform }}-${{ matrix.arch }}.${{ matrix.lib_ext }}"
-          BIN_ASSET="vtermrs-${{ matrix.platform }}-${{ matrix.arch }}${{ matrix.bin_ext }}"
 
           cp "$MOD_SRC" "dist/assets/$MOD_ASSET"
-          cp "$BIN_SRC" "dist/assets/$BIN_ASSET"
-
           cp "$MOD_SRC" "dist/bundle/vtermrs-module.${{ matrix.lib_ext }}"
-          cp "$BIN_SRC" "dist/bundle/vtermrs${{ matrix.bin_ext }}"
+
+          if [ "${{ matrix.platform }}" != "windows" ]; then
+            BIN_SRC="target/${{ matrix.target }}/release/vtermrs${{ matrix.bin_ext }}"
+            BIN_ASSET="vtermrs-${{ matrix.platform }}-${{ matrix.arch }}${{ matrix.bin_ext }}"
+            cp "$BIN_SRC" "dist/assets/$BIN_ASSET"
+            cp "$BIN_SRC" "dist/bundle/vtermrs${{ matrix.bin_ext }}"
+          fi
+
           cp vtermrs.el vtermrs-compat.el README.md LICENSE "dist/bundle/" 2>/dev/null || true
 
           if [ "${{ matrix.archive }}" = "tar.gz" ]; then

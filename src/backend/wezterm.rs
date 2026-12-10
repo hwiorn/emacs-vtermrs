@@ -638,10 +638,16 @@ mod imp {
                     let mut terminal = self.terminal.lock();
                     let _ = terminal.key_down(kc, Self::map_mods(modifiers));
                 }
-                // Wait briefly for wezterm's ThreadedWriter to flush the encoded key.
+                // Wait for wezterm's ThreadedWriter to flush the encoded key.
                 let mut state = self.output.0.lock();
-                if state.flush_gen == prev_gen && state.buf.is_empty() {
-                    let _ = self.output.1.wait_for(&mut state, Duration::from_millis(5));
+                let deadline = std::time::Instant::now() + Duration::from_millis(50);
+                while state.flush_gen == prev_gen && state.buf.is_empty() {
+                    if self.output.1.wait_until(&mut state, deadline).timed_out() {
+                        break;
+                    }
+                }
+                if state.buf.is_empty() {
+                    self.pending_async_write = true;
                 }
             }
         }
@@ -665,7 +671,12 @@ mod imp {
         fn output_read(&mut self, buf: &mut [u8]) -> usize {
             let mut state = self.output.0.lock();
             if state.buf.is_empty() && self.pending_async_write {
-                let _ = self.output.1.wait_for(&mut state, Duration::from_millis(2));
+                let deadline = std::time::Instant::now() + Duration::from_millis(50);
+                while state.buf.is_empty() {
+                    if self.output.1.wait_until(&mut state, deadline).timed_out() {
+                        break;
+                    }
+                }
                 self.pending_async_write = false;
             }
             let len = state.buf.len().min(buf.len());
