@@ -260,22 +260,23 @@ mod imp {
             let history_size = term.grid().history_size();
             if history_size > self.prev_scrollback_len {
                 let delta = history_size - self.prev_scrollback_len;
-                let cols = self.cols as usize;
-                let mut lines_to_send = Vec::with_capacity(delta);
+                let tx_guard = self.event_tx.read();
+                if let Some(ref tx) = *tx_guard {
+                    let cols = self.cols as usize;
+                    let mut lines_to_send = Vec::with_capacity(delta);
 
-                // Push oldest-first: Line(-delta) ..= Line(-1)
-                for i in (0..delta).rev() {
-                    let line_idx = Line(-(i as i32 + 1));
-                    let row = &term.grid()[line_idx];
-                    let mut cells = Vec::with_capacity(cols);
-                    for col in 0..cols {
-                        cells.push(Self::cell_from_alacritty(&row[Column(col)]));
+                    // Push oldest-first: Line(-delta) ..= Line(-1)
+                    for i in (0..delta).rev() {
+                        let line_idx = Line(-(i as i32 + 1));
+                        let row = &term.grid()[line_idx];
+                        let mut cells = Vec::with_capacity(cols);
+                        for col in 0..cols {
+                            cells.push(Self::cell_from_alacritty(&row[Column(col)]));
+                        }
+                        let wrapped = cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+                        lines_to_send.push(ScrollbackLine { cells, wrapped });
                     }
-                    let wrapped = cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
-                    lines_to_send.push(ScrollbackLine { cells, wrapped });
-                }
 
-                if let Some(ref tx) = *self.event_tx.read() {
                     if lines_to_send.len() == 1 {
                         let _ = tx.send(TermEvent::ScrollbackPush(
                             lines_to_send.into_iter().next().unwrap(),
@@ -284,6 +285,7 @@ mod imp {
                         let _ = tx.send(TermEvent::ScrollbackPushBatch(lines_to_send));
                     }
                 }
+                drop(tx_guard);
 
                 self.prev_scrollback_len = history_size;
 

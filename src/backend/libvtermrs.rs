@@ -319,12 +319,15 @@ unsafe extern "C" fn sb_pushline_callback(
         return 0;
     }
     let ctx = &*(user as *const CallbackContext);
+    let tx_guard = ctx.event_tx.read();
+    let Some(ref tx) = *tx_guard else {
+        // No scrollback consumer attached (e.g. headless/benchmark): skip 80-cell conversion.
+        return 1;
+    };
     let cells_slice = std::slice::from_raw_parts(cells, cols as usize);
     let line = scrollback_line_from_libvtermrs_cells(cells_slice);
-
-    if let Some(ref tx) = *ctx.event_tx.read() {
-        let _ = tx.send(TermEvent::ScrollbackPush(line.clone()));
-    }
+    let _ = tx.send(TermEvent::ScrollbackPush(line.clone()));
+    drop(tx_guard);
 
     let mut guard = ctx.state.write();
     if guard.scrollback.len() >= INTERNAL_SCROLLBACK_CAP {

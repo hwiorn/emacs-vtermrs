@@ -254,23 +254,23 @@ mod imp {
             let actual_scrollback = current_scrollback.saturating_sub(visible_rows);
 
             if actual_scrollback > self.prev_scrollback_len {
-                let delta = actual_scrollback - self.prev_scrollback_len;
-                let cols = self.cols as usize;
-                let mut lines_to_send = Vec::with_capacity(delta);
-
-                {
-                    let screen = terminal.screen_mut();
-                    for i in (0..delta).rev() {
-                        let row_index = -(i as i32 + 1);
-                        let phys_row = screen.scrollback_or_visible_row(row_index);
-                        let line = screen.line_mut(phys_row);
-                        let wrapped = line.last_cell_was_wrapped();
-                        let cells = Self::convert_wez_line_cells(line, cols);
-                        lines_to_send.push(ScrollbackLine { cells, wrapped });
-                    }
-                }
-
                 if let Some(ref tx) = self.event_tx {
+                    let delta = actual_scrollback - self.prev_scrollback_len;
+                    let cols = self.cols as usize;
+                    let mut lines_to_send = Vec::with_capacity(delta);
+
+                    {
+                        let screen = terminal.screen_mut();
+                        for i in (0..delta).rev() {
+                            let row_index = -(i as i32 + 1);
+                            let phys_row = screen.scrollback_or_visible_row(row_index);
+                            let line = screen.line_mut(phys_row);
+                            let wrapped = line.last_cell_was_wrapped();
+                            let cells = Self::convert_wez_line_cells(line, cols);
+                            lines_to_send.push(ScrollbackLine { cells, wrapped });
+                        }
+                    }
+
                     if lines_to_send.len() == 1 {
                         let _ = tx.send(TermEvent::ScrollbackPush(
                             lines_to_send.into_iter().next().unwrap(),
