@@ -47,9 +47,6 @@ uuid = { version = "1.11", features = ["v4"] }
 chrono = "0.4"
 ctrlc = "3.4"
 clap = { version = "4.6", features = ["derive"] }
-termion = "4.0"
-daemonize = "0.5"
-nix = { version = "0.32", features = ["signal", "term"] }
 
 # SIMD-accelerated hashing
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
@@ -68,6 +65,11 @@ libvterm-rs = { git = "https://github.com/hwiorn/libvterm-rs.git", branch = "mai
 
 # Wezterm backend dependencies (tattoy forks)
 wezterm-term = { package = "tattoy-wezterm-term", version = "0.1.0-fork.5", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+termion = "4.0"
+daemonize = "0.5"
+nix = { version = "0.32", features = ["signal", "term"] }
 
 [features]
 default = ["backend-libvtermrs", "backend-ghostty", "backend-wezterm", "backend-alacritty"]

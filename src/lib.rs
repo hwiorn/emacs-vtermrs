@@ -4,7 +4,7 @@ use emacs::{defun, Env, IntoLisp, Result, Value};
 use parking_lot::RwLock;
 use std::ffi::c_void;
 #[cfg(unix)]
-use std::os::unix::io::RawFd;
+use crate::event::RawFd;
 use std::sync::Arc;
 
 pub mod backend;

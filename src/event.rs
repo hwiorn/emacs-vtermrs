@@ -1,9 +1,14 @@
 #![allow(dead_code)]
 
 use crossbeam_channel::{unbounded, Receiver, Sender};
+#[cfg(unix)]
 use std::fs::File;
+#[cfg(unix)]
 use std::io::Write;
-use std::os::unix::io::{FromRawFd, RawFd};
+#[cfg(unix)]
+pub use std::os::unix::io::{FromRawFd, RawFd};
+#[cfg(not(unix))]
+pub type RawFd = i32;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
 
