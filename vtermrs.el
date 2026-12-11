@@ -985,8 +985,10 @@ Returns non-nil if successful."
         (forward-line n)
         (let ((del-start (point-min))
               (del-end (point)))
-          (delete-region del-start del-end)
+          ;; Remove overlays BEFORE delete-region; calling remove-overlays after
+          ;; delete-region shifts del-end into surviving lines and wipes their colors!
           (remove-overlays del-start del-end)
+          (delete-region del-start del-end)
           (setq vtermrs--sb-window-start (+ vtermrs--sb-window-start n))
           (setq vtermrs--sb-window-limit (max vtermrs--sb-window-start (- vtermrs--sb-window-limit n))))))))
 

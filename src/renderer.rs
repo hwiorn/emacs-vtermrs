@@ -1645,7 +1645,7 @@ impl BatchRenderer {
             env.call("overlay-put", [overlay, env.intern("face")?, face])?;
             env.call(
                 "overlay-put",
-                [overlay, "vtermrs".into_lisp(env)?, true.into_lisp(env)?],
+                [overlay, env.intern("vtermrs")?, true.into_lisp(env)?],
             )?;
         }
         Ok(())
@@ -2314,6 +2314,10 @@ impl BatchRenderer {
                             [span_start.into_lisp(env)?, span_end.into_lisp(env)?],
                         )?;
                         env.call("overlay-put", [overlay, env.intern("face")?, face])?;
+                        env.call(
+                            "overlay-put",
+                            [overlay, env.intern("vtermrs")?, true.into_lisp(env)?],
+                        )?;
                     }
                 }
             }
@@ -2790,6 +2794,10 @@ impl BatchRenderer {
                                     [span_start.into_lisp(env)?, span_end.into_lisp(env)?],
                                 )?;
                                 env.call("overlay-put", [overlay, env.intern("face")?, face_val])?;
+                                env.call(
+                                    "overlay-put",
+                                    [overlay, env.intern("vtermrs")?, true.into_lisp(env)?],
+                                )?;
                             }
                         }
                     }

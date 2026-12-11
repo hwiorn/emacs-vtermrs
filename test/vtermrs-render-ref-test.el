@@ -5271,5 +5271,73 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
     (should (equal (nth 0 results) (nth 1 results)))
     (should (equal (nth 0 results) (nth 2 results)))))
 
+;;; ============================================================
+;;; Wave 37 (Loop Iter 2): Overlay Leak, Ghost Color & Scrollback Trim Hygiene (#262-#264)
+;;; ============================================================
+
+;;; 262. Overlay Hygiene: No Ghost Overlays Left When Overwriting Colored Diff Rows with Plain Text
+(ert-deftest vtermrs-ref-no-ghost-overlays-across-render-modes ()
+  "Ref test: Overlays created by row-diff/char-diff carry 'vtermrs t and are cleaned by normal redraws."
+  (dolist (diff-fn '(vtermrs--redraw-diff vtermrs--redraw-char-diff))
+    (let ((vtermrs-backend 'libvtermrs))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 30 20 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input term "\033[38;2;255;0;0mRED_TEXT\033[0m")
+          (funcall diff-fn term)
+          ;; Verify every created overlay is tagged with symbol 'vtermrs = t
+          (let ((ovs (overlays-in (point-min) (point-max))))
+            (should (> (length ovs) 0))
+            (dolist (ov ovs)
+              (should (eq (overlay-get ov 'vtermrs) t))))
+          ;; Overwrite with plain text and trigger normal partial redraw -> zero ghost overlays!
+          (vtermrs--write-input term "\033[1;1HPLAIN_OK")
+          (vtermrs--redraw term)
+          (should (= (length (overlays-in (point-min) (point-max))) 0))
+          (should-not (vtermrs-ref--face-at (point-min))))))))
+
+;;; 263. Virtual Scrollback Trim: Preserves Surviving Colors & Leaves Zero Zombie Overlays
+(ert-deftest vtermrs-ref-trim-old-lines-preserves-surviving-overlays-and-no-zombies ()
+  "Ref test: vtermrs--trim-old-lines removes overlays BEFORE delete-region so surviving lines keep colors."
+  (with-temp-buffer
+    (let ((vtermrs--sb-window-start 0)
+          (vtermrs--sb-window-limit 30)
+          (inhibit-read-only t))
+      ;; Insert 20 colored lines with tagged overlays
+      (dotimes (i 20)
+        (let ((beg (point)))
+          (insert (format "LINE_%02d\n" i))
+          (let ((ov (make-overlay beg (1- (point)))))
+            (overlay-put ov 'face '(:foreground "#00ff00"))
+            (overlay-put ov 'vtermrs t))))
+      ;; Trim first 5 lines
+      (vtermrs--trim-old-lines 5)
+      ;; Surviving first line must be LINE_05 and MUST still have its green overlay!
+      (goto-char (point-min))
+      (should (looking-at "LINE_05"))
+      (let* ((ovs (overlays-at (point-min)))
+             (zombies (cl-remove-if-not (lambda (o) (= (overlay-start o) (overlay-end o)))
+                                        (overlays-in (point-min) (point-max)))))
+        (should (= (length zombies) 0))
+        (should (cl-some (lambda (o) (equal (overlay-get o 'face) '(:foreground "#00ff00")))
+                         ovs))))))
+
+;;; 264. Performance/Freeze Defense: Overlay Count Stays Bounded After 50 Colored Rewrites
+(ert-deftest vtermrs-ref-overlay-count-bounded-under-50-rewrites ()
+  "Ref test: Repeatedly rewriting colored rows in row-diff/char-diff never leaks overlays."
+  (dolist (diff-fn '(vtermrs--redraw-diff vtermrs--redraw-char-diff))
+    (let ((vtermrs-backend 'libvtermrs))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 6 40 20 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (dotimes (iter 50)
+            (vtermrs--write-input
+             term
+             (format "\033[1;1H\033[38;2;%d;100;50mROW1_%02d\033[0m\r\n\033[38;2;50;%d;200mROW2_%02d\033[0m"
+                     (* iter 4) iter (* iter 4) iter))
+            (funcall diff-fn term))
+          ;; Only 2 active colored spans exist; overlay count must be <= 4 (never ~100!)
+          (should (<= (length (overlays-in (point-min) (point-max))) 4)))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here
