@@ -205,17 +205,19 @@ enum ClientMessage {
 /// Serializable cell attributes for Frame protocol
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 struct SerializableCellAttrs {
-    #[serde(rename = "B", skip_serializing_if = "is_false")]
+    #[serde(rename = "B", default, skip_serializing_if = "is_false")]
     bold: bool,
-    #[serde(rename = "I", skip_serializing_if = "is_false")]
+    #[serde(rename = "D", default, skip_serializing_if = "is_false")]
+    dim: bool,
+    #[serde(rename = "I", default, skip_serializing_if = "is_false")]
     italic: bool,
-    #[serde(rename = "U", skip_serializing_if = "is_false")]
+    #[serde(rename = "U", default, skip_serializing_if = "is_false")]
     underline: bool,
-    #[serde(rename = "K", skip_serializing_if = "is_false")]
+    #[serde(rename = "K", default, skip_serializing_if = "is_false")]
     blink: bool,
-    #[serde(rename = "R", skip_serializing_if = "is_false")]
+    #[serde(rename = "R", default, skip_serializing_if = "is_false")]
     reverse: bool,
-    #[serde(rename = "S", skip_serializing_if = "is_false")]
+    #[serde(rename = "S", default, skip_serializing_if = "is_false")]
     strikethrough: bool,
 }
 
@@ -227,6 +229,7 @@ impl From<CellAttrs> for SerializableCellAttrs {
     fn from(attrs: CellAttrs) -> Self {
         Self {
             bold: attrs.contains(CellAttrs::BOLD),
+            dim: attrs.contains(CellAttrs::DIM),
             italic: attrs.contains(CellAttrs::ITALIC),
             underline: attrs.contains(CellAttrs::UNDERLINE),
             blink: attrs.contains(CellAttrs::BLINK),
@@ -323,7 +326,8 @@ fn hash_row(cells: &[SerializableCell]) -> u64 {
             | ((cell.attrs.underline as u8) << 2)
             | ((cell.attrs.blink as u8) << 3)
             | ((cell.attrs.reverse as u8) << 4)
-            | ((cell.attrs.strikethrough as u8) << 5);
+            | ((cell.attrs.strikethrough as u8) << 5)
+            | ((cell.attrs.dim as u8) << 6);
         buf.push(attrs_byte);
     }
     xxh3_64(&buf)
@@ -363,7 +367,8 @@ fn hash_binary_row(cells: &[BinaryCell]) -> u64 {
             | ((cell.attrs.underline as u8) << 2)
             | ((cell.attrs.blink as u8) << 3)
             | ((cell.attrs.reverse as u8) << 4)
-            | ((cell.attrs.strikethrough as u8) << 5);
+            | ((cell.attrs.strikethrough as u8) << 5)
+            | ((cell.attrs.dim as u8) << 6);
         buf.push(attrs_byte);
     }
     xxh3_64(&buf)

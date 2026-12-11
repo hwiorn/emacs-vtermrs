@@ -2382,8 +2382,11 @@ Handles both old format (fg/bg/attrs) and new compact format (f/b/a)."
       (push fg-spec face-props))
     (when-let* ((bg-spec (vtermrs--server-color-to-face-spec bg :background)))
       (push bg-spec face-props))
-    (when (eq (or (cdr (assoc 'B attrs)) (cdr (assoc 'bold attrs))) t)
+    (cond
+     ((eq (or (cdr (assoc 'B attrs)) (cdr (assoc 'bold attrs))) t)
       (push '(:weight bold) face-props))
+     ((eq (or (cdr (assoc 'D attrs)) (cdr (assoc 'dim attrs))) t)
+      (push '(:weight light) face-props)))
     (when (eq (or (cdr (assoc 'I attrs)) (cdr (assoc 'italic attrs))) t)
       (push '(:slant italic) face-props))
     (when (eq (or (cdr (assoc 'U attrs)) (cdr (assoc 'underline attrs))) t)
@@ -2929,6 +2932,8 @@ The function receives the URL as its argument.")
            (vtermrs--handle-color-changed (nth 1 event) (nth 2 event) (nth 3 event)))
           ('color-query
            (vtermrs--handle-color-query (nth 1 event) (nth 2 event)))
+          ('kitty-keyboard-query
+           (vtermrs--handle-kitty-keyboard-query))
           ('cursor-shape-changed
            (vtermrs--handle-cursor-shape-changed (nth 1 event)))
           ('shell-integration
@@ -3134,6 +3139,14 @@ Reads colors from `vterm-color-*' / `ansi-color-*' faces when available."
            (palette (append (mapcar resolve normal-faces)
                             (mapcar resolve bright-faces))))
       (vtermrs--set-ansi-palette palette))))
+
+(defun vtermrs--handle-kitty-keyboard-query ()
+  "Reply to CSI ? u (Kitty keyboard protocol query) with current flags."
+  (when vtermrs--term
+    (let ((flags (if (fboundp 'vtermrs--get-kitty-keyboard-flags)
+                     (or (ignore-errors (vtermrs--get-kitty-keyboard-flags vtermrs--term)) 0)
+                   0)))
+      (vtermrs-send-string (format "\e[?%du" flags)))))
 
 (defun vtermrs--handle-color-query (target index)
   "Handle color query for TARGET (palette INDEX if applicable).

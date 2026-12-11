@@ -1995,5 +1995,96 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
               (delete-process proc)))
           (kill-buffer buf))))))
 
+;;; 103. Kitty Keyboard Flags Query (vtermrs--get-kitty-keyboard-flags) & Shift+Return
+(ert-deftest vtermrs-ref-kitty-keyboard-flags-and-shift-return ()
+  "Ref test: CSI > 1 u activates Kitty keyboard flags so Shift+Return emits CSI 13;2u; CSI < u pops it."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b)
+          (sent nil))
+      (cl-letf (((symbol-function 'vtermrs-send-string)
+                 (lambda (s) (push s sent))))
+        (with-temp-buffer
+          (let ((vtermrs--term (vtermrs--new 4 40 50 nil nil nil nil nil)))
+            ;; Initially inactive -> flags = 0, Shift+Return sends ESC RET
+            (should (= (vtermrs--get-kitty-keyboard-flags vtermrs--term) 0))
+            (vtermrs-send-shift-return)
+            (should (equal (car sent) "\e\r"))
+            ;; Push flag 1 (disambiguate) -> flags = 1, Shift+Return sends CSI 13;2u
+            (vtermrs--write-input vtermrs--term "\033[>1u")
+            (should (= (vtermrs--get-kitty-keyboard-flags vtermrs--term) 1))
+            (vtermrs-send-shift-return)
+            (should (equal (car sent) "\e[13;2u"))
+            ;; Pop -> back to 0
+            (vtermrs--write-input vtermrs--term "\033[<u")
+            (should (= (vtermrs--get-kitty-keyboard-flags vtermrs--term) 0))))))))
+
+;;; 104. Kitty Keyboard Query (CSI ? u) Emits Event and Replies With Active Flags
+(ert-deftest vtermrs-ref-kitty-keyboard-query-reply ()
+  "Ref test: CSI ? u triggers kitty-keyboard-query event and replies \\e[?<flags>u."
+  (let ((vtermrs-backend 'libvtermrs)
+        (sent nil))
+    (cl-letf (((symbol-function 'vtermrs-send-string)
+               (lambda (s) (push s sent))))
+      (with-temp-buffer
+        (let ((vtermrs--term (vtermrs--new 4 40 50 nil nil nil nil nil)))
+          (vtermrs--write-input vtermrs--term "\033[>1u\033[?u")
+          (vtermrs--handle-events (vtermrs--poll-events vtermrs--term))
+          (should (member "\e[?1u" sent)))))))
+
+;;; 105. vtermrs-clear-scrollback (<clear_scrollback>) Actually Clears RingScrollback
+(ert-deftest vtermrs-ref-clear-scrollback-key-actually-clears ()
+  "Ref test: Sending <clear_scrollback> clears RingScrollback and removes old lines on redraw."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 5 30 100 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input
+           term
+           (mapconcat (lambda (i) (format "CLRSB-%02d" i)) (number-sequence 1 15) "\r\n"))
+          (vtermrs--redraw term)
+          (should (string-match-p "CLRSB-01" (buffer-string)))
+          (vtermrs--update term "<clear_scrollback>" nil nil nil)
+          (vtermrs--redraw term)
+          (should-not (string-match-p "CLRSB-01" (buffer-string)))
+          (should (string-match-p "CLRSB-15" (buffer-string))))))))
+
+;;; 106. 4-Backend Keyboard Input Encoding Conformance (DECCKM, BackTab, Alt+BS, Ctrl+Arrow, Paste)
+(ert-deftest vtermrs-ref-4backend-keyboard-encoding-conformance ()
+  "Ref test: All 4 backends encode standard xterm keys, DECCKM, and bracketed paste identically."
+  (let ((cases
+         '((""           "<up>"        nil nil nil "\e[A")
+           ("\033[?1h"   "<up>"        nil nil nil "\eOA")
+           (""           "<backtab>"   nil nil nil "\e[Z")
+           (""           "<backspace>" nil t   nil "\e\177")
+           (""           "<left>"      nil nil t   "\e[1;5D")
+           (""           " "           nil nil t   "\0")
+           (""           "f"           nil t   nil "\ef")
+           (""           "<f1>"        nil nil nil "\eOP")
+           ("\033[?2004h" "<start_paste>" nil nil nil "\e[200~")
+           ("\033[?2004h" "<end_paste>"   nil nil nil "\e[201~"))))
+    (dolist (b vtermrs-ref--backends)
+      (dolist (tc cases)
+        (let ((vtermrs-backend b)
+              (captured nil))
+          (cl-letf (((symbol-function 'vtermrs--flush-output)
+                     (lambda (s) (setq captured (concat captured s)))))
+            (with-temp-buffer
+              (let ((term (vtermrs--new 6 40 50 nil nil nil nil nil)))
+                (when (> (length (nth 0 tc)) 0)
+                  (vtermrs--write-input term (nth 0 tc)))
+                (vtermrs--update term (nth 1 tc) (nth 2 tc) (nth 3 tc) (nth 4 tc))
+                (should (equal captured (nth 5 tc)))))))))))
+
+;;; 107. Server-Mode Cell Renderer Handles Dim (D / dim) Attribute
+(ert-deftest vtermrs-ref-server-mode-dim-attribute ()
+  "Ref test: vtermrs--server-render-row renders dim (D) as :weight light and bold (B) as :weight bold."
+  (let* ((cells (list
+                 '((c . "D") (w . 1) (a . ((D . t))))
+                 '((c . "B") (w . 1) (a . ((B . t) (D . t))))))
+         (rendered (vtermrs--server-render-row cells)))
+    (should (eq (plist-get (get-text-property 0 'face rendered) :weight) 'light))
+    (should (eq (plist-get (get-text-property 1 'face rendered) :weight) 'bold))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

@@ -6,6 +6,7 @@ use crate::backend::{Cell, CellAttrs, Color};
 #[rkyv(compare(PartialEq))]
 pub struct BinaryCellAttrs {
     pub bold: bool,
+    pub dim: bool,
     pub italic: bool,
     pub underline: bool,
     pub blink: bool,
@@ -17,6 +18,7 @@ impl From<CellAttrs> for BinaryCellAttrs {
     fn from(attrs: CellAttrs) -> Self {
         Self {
             bold: attrs.contains(CellAttrs::BOLD),
+            dim: attrs.contains(CellAttrs::DIM),
             italic: attrs.contains(CellAttrs::ITALIC),
             underline: attrs.contains(CellAttrs::UNDERLINE),
             blink: attrs.contains(CellAttrs::BLINK),

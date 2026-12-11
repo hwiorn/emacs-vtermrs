@@ -123,32 +123,72 @@ fn init(env: &Env) -> Result<()> {
                 match handle_enum {
                     TermHandleEnum::Libvterm(handle) => {
                         let term = handle.read();
-                        let mut backend = term.backend.write();
-                        process_key(&mut *backend, &key_str, modifiers);
+                        if key_str == "<clear_scrollback>" {
+                            term.scrollback.write().clear();
+                            term.renderer.lock().clear_row_cache();
+                            term.event_channel
+                                .sender()
+                                .send(crate::event::TermEvent::ScrollbackClear);
+                        } else {
+                            let mut backend = term.backend.write();
+                            process_key(&mut *backend, &key_str, modifiers);
+                        }
                     }
                     #[cfg(feature = "backend-ghostty")]
                     TermHandleEnum::Ghostty(handle) => {
                         let term = handle.read();
-                        let mut backend = term.backend.write();
-                        process_key_generic(&mut *backend, &key_str, modifiers);
+                        if key_str == "<clear_scrollback>" {
+                            term.scrollback.write().clear();
+                            term.renderer.lock().clear_row_cache();
+                            term.event_channel
+                                .sender()
+                                .send(crate::event::TermEvent::ScrollbackClear);
+                        } else {
+                            let mut backend = term.backend.write();
+                            process_key_generic(&mut *backend, &key_str, modifiers);
+                        }
                     }
                     #[cfg(feature = "backend-wezterm")]
                     TermHandleEnum::Wezterm(handle) => {
                         let term = handle.read();
-                        let mut backend = term.backend.write();
-                        process_key_generic(&mut *backend, &key_str, modifiers);
+                        if key_str == "<clear_scrollback>" {
+                            term.scrollback.write().clear();
+                            term.renderer.lock().clear_row_cache();
+                            term.event_channel
+                                .sender()
+                                .send(crate::event::TermEvent::ScrollbackClear);
+                        } else {
+                            let mut backend = term.backend.write();
+                            process_key_generic(&mut *backend, &key_str, modifiers);
+                        }
                     }
                     #[cfg(feature = "backend-libvtermrs")]
                     TermHandleEnum::Libvtermrs(handle) => {
                         let term = handle.read();
-                        let mut backend = term.backend.write();
-                        process_key_generic(&mut *backend, &key_str, modifiers);
+                        if key_str == "<clear_scrollback>" {
+                            term.scrollback.write().clear();
+                            term.renderer.lock().clear_row_cache();
+                            term.event_channel
+                                .sender()
+                                .send(crate::event::TermEvent::ScrollbackClear);
+                        } else {
+                            let mut backend = term.backend.write();
+                            process_key_generic(&mut *backend, &key_str, modifiers);
+                        }
                     }
                     #[cfg(feature = "backend-alacritty")]
                     TermHandleEnum::Alacritty(handle) => {
                         let term = handle.read();
-                        let mut backend = term.backend.write();
-                        process_key_generic(&mut *backend, &key_str, modifiers);
+                        if key_str == "<clear_scrollback>" {
+                            term.scrollback.write().clear();
+                            term.renderer.lock().clear_row_cache();
+                            term.event_channel
+                                .sender()
+                                .send(crate::event::TermEvent::ScrollbackClear);
+                        } else {
+                            let mut backend = term.backend.write();
+                            process_key_generic(&mut *backend, &key_str, modifiers);
+                        }
                     }
                 }
             }
@@ -662,8 +702,7 @@ fn parse_binary_frame<'a>(env: &'a Env, data: Value<'a>) -> Result<Value<'a>> {
 
     let bytes: Vec<u8> = if data.is_not_nil() {
         let unibyte = env.call("string-as-unibyte", [data])?;
-        let s = unibyte.into_rust::<String>()?;
-        s.into_bytes()
+        unibyte.clone_string_contents()?
     } else {
         return Ok(env.intern("nil")?);
     };
@@ -687,6 +726,8 @@ fn parse_binary_frame<'a>(env: &'a Env, data: Value<'a>) -> Result<Value<'a>> {
                 [
                     env.intern(":bold")?,
                     (cell.attrs.bold).into_lisp(env)?,
+                    env.intern(":dim")?,
+                    (cell.attrs.dim).into_lisp(env)?,
                     env.intern(":italic")?,
                     (cell.attrs.italic).into_lisp(env)?,
                     env.intern(":underline")?,
@@ -1659,6 +1700,9 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                     ],
                 )?);
             }
+            TermEvent::KittyKeyboardQuery => {
+                result_events.push(env.call("list", [env.intern("kitty-keyboard-query")?])?);
+            }
             TermEvent::CursorShapeChanged(shape) => {
                 let shape_sym = match shape {
                     crate::event::CursorShape::Default => "default",
@@ -2585,6 +2629,24 @@ fn encode_mouse_event<'a>(
     String::from_utf8_lossy(&encoded)
         .into_owned()
         .into_lisp(env)
+}
+
+#[defun]
+fn get_kitty_keyboard_flags<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
+    let ptr = term_handle.get_user_ptr()?;
+    let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
+    let flags = match handle_enum {
+        TermHandleEnum::Libvterm(handle) => handle.read().kitty_keyboard_flags().to_bits(),
+        #[cfg(feature = "backend-ghostty")]
+        TermHandleEnum::Ghostty(handle) => handle.read().kitty_keyboard_flags().to_bits(),
+        #[cfg(feature = "backend-wezterm")]
+        TermHandleEnum::Wezterm(handle) => handle.read().kitty_keyboard_flags().to_bits(),
+        #[cfg(feature = "backend-libvtermrs")]
+        TermHandleEnum::Libvtermrs(handle) => handle.read().kitty_keyboard_flags().to_bits(),
+        #[cfg(feature = "backend-alacritty")]
+        TermHandleEnum::Alacritty(handle) => handle.read().kitty_keyboard_flags().to_bits(),
+    };
+    (flags as i64).into_lisp(env)
 }
 
 #[defun]
