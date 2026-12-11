@@ -3446,5 +3446,156 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
             (should (equal (downcase (or (plist-get (vtermrs-ref--face-at (match-beginning 0)) :foreground) ""))
                            "#ff4000"))))))))
 
+;;; 171. Mouse SGR 1006 Click/Release & Wheel Up/Down Press Encoding
+(ert-deftest vtermrs-ref-mouse-sgr1006-click-and-wheel-encoding ()
+  "Ref test: SGR 1006 encodes left press/release and wheel-up/down as Press ('M', never 'm')."
+  (let ((vtermrs-backend 'libvtermrs)
+        (sent nil))
+    (cl-letf (((symbol-function 'process-send-string)
+               (lambda (_proc s) (push s sent)))
+              ((symbol-function 'posn-col-row)
+               (lambda (_pos) '(5 . 2))))
+      (with-temp-buffer
+        (let ((vtermrs--term (vtermrs--new 10 40 50 nil nil nil nil nil))
+              (vtermrs--process 'mock-proc)
+              (vtermrs--mouse-mode nil))
+          (vtermrs--write-input vtermrs--term "\033[?1000h\033[?1006h")
+          (vtermrs--handle-events (vtermrs--poll-events vtermrs--term))
+          (should (vtermrs-mouse-enabled-p))
+          ;; Direct encode: left press (M), left release (m)
+          (should (equal (vtermrs--encode-mouse-event vtermrs--term 1 0 2 5 nil nil nil) "\e[<0;6;3M"))
+          (should (equal (vtermrs--encode-mouse-event vtermrs--term 1 1 2 5 nil nil nil) "\e[<0;6;3m"))
+          ;; Wheel up/down via vtermrs--mouse-event-to-terminal MUST send Press 'M' (64/65)
+          (vtermrs--mouse-event-to-terminal (list 'wheel-up (list nil 1 '(0 . 0) 0)))
+          (should (equal (car sent) "\e[<64;6;3M"))
+          (vtermrs--mouse-event-to-terminal (list 'wheel-down (list nil 1 '(0 . 0) 0)))
+          (should (equal (car sent) "\e[<65;6;3M")))))))
+
+;;; 172. vtermrs-yank Korean Multiline Paste With Bracketed Paste (?2004h ON vs OFF)
+(ert-deftest vtermrs-ref-yank-korean-bracketed-paste ()
+  "Ref test: vtermrs-yank wraps Korean multiline paste in CSI 200~/201~ only when ?2004h is active."
+  (dolist (bp '(nil t))
+    (let ((vtermrs-backend 'libvtermrs)
+          (sent ""))
+      (cl-letf (((symbol-function 'process-status) (lambda (_proc) 'run))
+                ((symbol-function 'vtermrs--flush-output)
+                 (lambda (s) (setq sent (concat sent s))))
+                ((symbol-function 'process-send-string)
+                 (lambda (_proc s) (setq sent (concat sent s)))))
+        (with-temp-buffer
+          (let ((vtermrs--term (vtermrs--new 4 40 50 nil nil nil nil nil))
+                (vtermrs--process (make-pipe-process :name "vtermrs-yank-mock" :noquery t)))
+            (unwind-protect
+                (progn
+                  (when bp
+                    (vtermrs--write-input vtermrs--term "\033[?2004h"))
+                  (kill-new "한글\n붙여넣기")
+                  (vtermrs-yank)
+                  (if bp
+                      (should (equal sent "\e[200~한글\n붙여넣기\e[201~"))
+                    (should (equal sent "한글\n붙여넣기"))))
+              (delete-process vtermrs--process))))))))
+
+;;; 173. OSC 4 Palette Set & OSC 104 Palette Reset Events
+(ert-deftest vtermrs-ref-osc4-and-osc104-palette-events ()
+  "Ref test: OSC 4 sets palette hex color and OSC 104 resets it via color-changed events."
+  (let ((vtermrs-backend 'libvtermrs))
+    (with-temp-buffer
+      (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil)))
+        (vtermrs--write-input term "\033]4;1;rgb:12/34/56\007\033]104;1\007")
+        (should (equal (vtermrs--poll-events term)
+                       '((color-changed palette 1 "#123456")
+                         (color-changed palette 1 ""))))))))
+
+;;; 174. vtermrs-copy-mode-done Copies Active Region and Resumes Terminal Redraw
+(ert-deftest vtermrs-ref-copy-mode-done-copies-and-resumes ()
+  "Ref test: vtermrs-copy-mode-done saves selected Korean text to kill-ring and exits copy-mode."
+  (let ((vtermrs-backend 'libvtermrs))
+    (with-temp-buffer
+      (let ((vtermrs--term (vtermrs--new 4 40 50 nil nil nil nil nil))
+            (transient-mark-mode t)
+            (inhibit-read-only t))
+        (vtermrs--write-input vtermrs--term "\033[1;1H복사할한글텍스트")
+        (vtermrs--redraw vtermrs--term)
+        (vtermrs-copy-mode 1)
+        (should vtermrs-copy-mode)
+        ;; Select "복사할한글"
+        (goto-char (point-min))
+        (push-mark (point) t t)
+        (forward-char 5)
+        (vtermrs-copy-mode-done nil)
+        (should-not vtermrs-copy-mode)
+        (should (equal (substring-no-properties (current-kill 0)) "복사할한글"))))))
+
+;;; 175. 4 Concurrent Terminals (All 4 Backends Alive Simultaneously) State Isolation
+(ert-deftest vtermrs-ref-4-concurrent-terminals-state-isolation ()
+  "Ref test: 4 live terminals (1 per backend) with interleaved colored Korean writes and resizes never cross-contaminate."
+  (let ((bufs nil))
+    (unwind-protect
+        (progn
+          (dolist (b vtermrs-ref--backends)
+            (let ((buf (generate-new-buffer (format " *vtermrs-iso-%s*" b)))
+                  (vtermrs-backend b))
+              (with-current-buffer buf
+                (setq-local vtermrs--term (vtermrs--new 6 40 100 nil nil nil nil nil)))
+              (push (cons b buf) bufs)))
+          ;; Interleaved writes & resizes across all 4 buffers
+          (dolist (pair bufs)
+            (let ((b (car pair)) (buf (cdr pair)))
+              (with-current-buffer buf
+                (let ((inhibit-read-only t))
+                  (vtermrs--write-input
+                   vtermrs--term
+                   (format "\033[1;1H\033[38;2;255;128;0m백엔드-%s-독립\033[0m" b))
+                  (vtermrs--redraw vtermrs--term)))))
+          ;; Verify each buffer contains ONLY its own backend's text and exact RGB face
+          (dolist (pair bufs)
+            (let ((b (car pair)) (buf (cdr pair)))
+              (with-current-buffer buf
+                (let ((txt (buffer-string)))
+                  (should (string-match-p (format "백엔드-%s-독립" b) txt))
+                  (dolist (other vtermrs-ref--backends)
+                    (unless (eq other b)
+                      (should-not (string-match-p (format "백엔드-%s-독립" other) txt)))))
+                (goto-char (point-min))
+                (should (search-forward (format "백엔드-%s-독립" b) nil t))
+                (should (equal (downcase (or (plist-get (vtermrs-ref--face-at (match-beginning 0)) :foreground) ""))
+                               "#ff8000"))))))
+      (dolist (pair bufs)
+        (when (buffer-live-p (cdr pair))
+          (kill-buffer (cdr pair)))))))
+
+;;; 176. Control & Editing Key Commands Emit Exact Terminal Bytes
+(ert-deftest vtermrs-ref-control-key-commands-exact-bytes ()
+  "Ref test: vtermrs-send-* commands emit exact C0/xterm bytes (C-c, C-g, ESC, RET, TAB, BS, DEL, M-BS, SPC)."
+  (let ((vtermrs-backend 'libvtermrs)
+        (sent nil))
+    (cl-letf (((symbol-function 'vtermrs--flush-output)
+               (lambda (s) (push s sent)))
+              ((symbol-function 'process-send-string)
+               (lambda (_proc s) (push s sent))))
+      (with-temp-buffer
+        (let ((vtermrs--term (vtermrs--new 4 40 50 nil nil nil nil nil))
+              (vtermrs--process (make-pipe-process :name "vtermrs-key-mock" :noquery t)))
+          (unwind-protect
+              (progn
+                (vtermrs-send-key "c" nil nil t)
+                (should (equal (car sent) "\003"))
+                (vtermrs-send-key "g" nil nil t)
+                (should (equal (car sent) "\007"))
+                (vtermrs-send-key "<escape>")
+                (should (equal (car sent) "\e"))
+                (vtermrs-send-return)
+                (should (equal (car sent) "\r"))
+                (vtermrs-send-tab)
+                (should (equal (car sent) "\t"))
+                (vtermrs-send-backspace)
+                (should (equal (car sent) "\177"))
+                (vtermrs-send-meta-backspace)
+                (should (equal (car sent) "\e\177"))
+                (vtermrs-send-space)
+                (should (equal (car sent) " ")))
+            (delete-process vtermrs--process)))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

@@ -3504,6 +3504,7 @@ If STORE-P is non-nil, store the image data in the hash table."
                          ('wheel-right 7)
                          (_ 1)))
            (event-type (cond
+                        ((memq button '(wheel-up wheel-down wheel-left wheel-right)) 0)
                         ((memq 'down modifiers) 0)   ; button press
                         ((memq 'drag modifiers) 2)   ; motion while pressed
                         ((memq 'click modifiers) 1)  ; button release
