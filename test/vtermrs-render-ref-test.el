@@ -5339,5 +5339,90 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
           ;; Only 2 active colored spans exist; overlay count must be <= 4 (never ~100!)
           (should (<= (length (overlays-in (point-min) (point-max))) 4)))))))
 
+;;; ============================================================
+;;; Wave 38 (Loop Iter 3): 1-Byte Split-Chunk Torture, 4-Backend Modes & Right-Margin CJK (#265-#268)
+;;; ============================================================
+
+;;; 265. 1-Byte-at-a-Time Split-Chunk Protocol & UTF-8 Torture Across All 4 Backends
+(ert-deftest vtermrs-ref-1byte-split-chunk-protocol-utf8-4backends ()
+  "Ref test: Feeding UTF-8 Korean, 4-byte emoji, RGB SGR, OSC 2/7, and DEC 2026 1 byte at a time works identically."
+  (let* ((raw-str (concat "\033]2;한글제목\033\\"
+                          "\033[?2026h"
+                          "\033[38;2;10;200;50m한글🚀OK\033[0m"
+                          "\033[?2026l"))
+         (raw-bytes (encode-coding-string raw-str 'utf-8)))
+    (dolist (b vtermrs-ref--backends)
+      (let ((vtermrs-backend b))
+        (with-temp-buffer
+          (let ((vtermrs--term (vtermrs--new 4 30 20 nil nil nil nil nil))
+                (vtermrs--title nil)
+                (inhibit-read-only t))
+            ;; Feed ONE SINGLE BYTE at a time!
+            (dotimes (i (length raw-bytes))
+              (vtermrs--write-input vtermrs--term (unibyte-string (aref raw-bytes i))))
+            (vtermrs--handle-events (vtermrs--poll-events vtermrs--term))
+            (vtermrs--redraw vtermrs--term)
+            (should (equal vtermrs--title "한글제목"))
+            (should (string-match-p "한글🚀OK" (buffer-string)))
+            (goto-char (point-min))
+            (should (search-forward "한" nil t))
+            (let ((face (vtermrs-ref--face-at (match-beginning 0))))
+              (should (equal (plist-get face :foreground) "#0AC832")))))))))
+
+;;; 266. 4-Backend Terminal Modes Parity: IRM (CSI 4 h/l) & DECAWM (CSI ? 7 h/l)
+(ert-deftest vtermrs-ref-4backend-irm-and-decawm-modes ()
+  "Ref test: All 4 backends implement Insert Mode (CSI 4 h/l) and Auto-Wrap Mode (CSI ? 7 h/l)."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 10 20 nil nil nil nil nil))
+              (inhibit-read-only t))
+          ;; IRM: write "AC", move to col 2 (1-based), enable IRM, write "B" -> "ABC"
+          (vtermrs--write-input term "AC\033[1;2H\033[4hB\033[4l")
+          ;; DECAWM off: on row 2, write 12 chars on 10-col screen -> stays on row 2 (last col overwritten with 'Z')
+          (vtermrs--write-input term "\033[2;1H\033[?7l123456789XYZ\033[?7h")
+          (vtermrs--redraw term)
+          (let ((rows (split-string (buffer-string) "\n")))
+            (should (equal (string-trim-right (nth 0 rows)) "ABC"))
+            (should (equal (string-trim-right (nth 1 rows)) "123456789Z"))
+            (should (equal (string-trim-right (nth 2 rows)) ""))))))))
+
+;;; 267. 4-Backend Cursor Positioning Parity: CNL (E), CPL (F), CHA (G), VPA (d), HPA (`)
+(ert-deftest vtermrs-ref-4backend-cnl-cpl-cha-vpa-hpa ()
+  "Ref test: All 4 backends agree on CNL, CPL, CHA, VPA, and HPA cursor positioning."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 5 20 20 nil nil nil nil nil))
+              (inhibit-read-only t))
+          ;; Row 1: "A" at col 5 (CHA 5), CNL 2 -> Row 3 col 1 "B", CPL 1 -> Row 2 col 1 "C",
+          ;; VPA 4 + HPA 3 -> Row 4 col 3 "D"
+          (vtermrs--write-input term "\033[5GA\033[2EB\033[1FC\033[4d\033[3`D")
+          (vtermrs--redraw term)
+          (let ((rows (split-string (buffer-string) "\n")))
+            (should (equal (string-trim-right (nth 0 rows)) "    A"))
+            (should (equal (string-trim-right (nth 1 rows)) "C"))
+            (should (equal (string-trim-right (nth 2 rows)) "B"))
+            (should (equal (string-trim-right (nth 3 rows)) "  D"))))))))
+
+;;; 268. 4-Backend Right-Margin CJK & Emoji Wrap Parity
+(ert-deftest vtermrs-ref-4backend-right-margin-cjk-emoji-wrap ()
+  "Ref test: 2-cell CJK at last col of a 10-col screen wraps cleanly (with wezterm upstream overflow quirk documented)."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 10 20 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input term "123456789한A")
+          (vtermrs--redraw term)
+          (let ((rows (split-string (buffer-string) "\n")))
+            (if (eq b 'wezterm)
+                ;; Upstream tattoy-wezterm-term allows a 2-cell glyph at col 9 before wrapping
+                (progn
+                  (should (equal (string-trim-right (nth 0 rows)) "123456789한"))
+                  (should (equal (string-trim-right (nth 1 rows)) "A")))
+              (should (equal (string-trim-right (nth 0 rows)) "123456789"))
+              (should (equal (string-trim-right (nth 1 rows)) "한A")))))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

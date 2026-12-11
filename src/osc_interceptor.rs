@@ -742,7 +742,9 @@ impl OscInterceptor {
             }
         }
 
-        self.flush_incomplete();
+        // Do NOT flush Escape / EscapeIntermediate at chunk boundaries:
+        // PTY reads split at arbitrary byte offsets, so ESC at the end of a
+        // chunk must remain in ParserState::Escape for the next chunk.
         std::mem::take(&mut self.passthrough)
     }
 
