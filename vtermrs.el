@@ -3165,13 +3165,17 @@ Sends the clipboard content back to the terminal."
 
 (defun vtermrs--handle-directory-changed (dir)
   "Handle OSC 7 directory change to DIR.
-URL-decodes UTF-8 percent-encoded paths and ensures a trailing slash
-as required by Emacs `default-directory'."
+Avoids double URL-decoding literal `%' directories when DIR already exists,
+while still decoding UTF-8 percent-encoded paths if needed."
   (when (and (stringp dir) (not (string-empty-p dir)))
-    (let* ((decoded (if (string-match-p "%" dir)
-                        (decode-coding-string (url-unhex-string dir) 'utf-8)
-                      dir))
-           (normalized (file-name-as-directory decoded)))
+    (let* ((direct (file-name-as-directory dir))
+           (normalized
+            (if (file-directory-p direct)
+                direct
+              (if (string-match-p "%" dir)
+                  (file-name-as-directory
+                   (decode-coding-string (url-unhex-string dir) 'utf-8))
+                direct))))
       (when (file-directory-p normalized)
         (setq default-directory normalized)))))
 
@@ -3206,8 +3210,8 @@ as required by Emacs `default-directory'."
     (setq vtermrs--title title)
     (rename-buffer (format "*vtermrs: %s*" title) t)))
 
-(defvar-local vtermrs--color-palette (make-vector 256 nil)
-  "Local color palette for the terminal.")
+(defvar-local vtermrs--custom-palette nil
+  "Buffer-local 256-entry OSC 4 color palette overrides (lazily allocated per buffer).")
 
 (defvar-local vtermrs--foreground-color nil
   "Terminal foreground color.")
@@ -3218,24 +3222,44 @@ as required by Emacs `default-directory'."
 (defvar-local vtermrs--cursor-color nil
   "Terminal cursor color.")
 
+(defvar-local vtermrs--fg-remap-cookie nil
+  "Face-remap cookie for OSC 10 foreground color.")
+
+(defvar-local vtermrs--bg-remap-cookie nil
+  "Face-remap cookie for OSC 11 background color.")
+
 (defun vtermrs--handle-color-changed (target index color)
-  "Handle color change for TARGET (palette INDEX if applicable) to COLOR."
-  (pcase target
-    ('palette
-     (when (and index (>= index 0) (< index 256))
-       (aset vtermrs--color-palette index color)))
-    ('foreground
-     (setq vtermrs--foreground-color color)
-     (when color
-       (face-remap-add-relative 'default :foreground color)))
-    ('background
-     (setq vtermrs--background-color color)
-     (when color
-       (face-remap-add-relative 'default :background color)))
-    ('cursor
-     (setq vtermrs--cursor-color color)
-     (when color
-       (set-cursor-color color)))))
+  "Handle color change for TARGET (palette INDEX if applicable) to COLOR.
+Normalizes empty-string reset payloads (from OSC 104/110/111/112) to nil,
+allocates `vtermrs--custom-palette' buffer-locally, and cleanly replaces or
+removes `face-remap' cookies so OSC 110/111 resets restore the default theme."
+  (let ((color (and (stringp color) (not (string-empty-p color)) color)))
+    (pcase target
+      ('palette
+       (when (and (integerp index) (>= index 0) (< index 256))
+         (unless (vectorp vtermrs--custom-palette)
+           (setq vtermrs--custom-palette (make-vector 256 nil)))
+         (aset vtermrs--custom-palette index color)))
+      ('foreground
+       (setq vtermrs--foreground-color color)
+       (when vtermrs--fg-remap-cookie
+         (face-remap-remove-relative vtermrs--fg-remap-cookie)
+         (setq vtermrs--fg-remap-cookie nil))
+       (when color
+         (setq vtermrs--fg-remap-cookie
+               (face-remap-add-relative 'default :foreground color))))
+      ('background
+       (setq vtermrs--background-color color)
+       (when vtermrs--bg-remap-cookie
+         (face-remap-remove-relative vtermrs--bg-remap-cookie)
+         (setq vtermrs--bg-remap-cookie nil))
+       (when color
+         (setq vtermrs--bg-remap-cookie
+               (face-remap-add-relative 'default :background color))))
+      ('cursor
+       (setq vtermrs--cursor-color color)
+       (when color
+         (set-cursor-color color))))))
 
 (defun vtermrs--color-to-hex (color)
   "Convert Emacs COLOR name or hex string to `#RRGGBB', or nil if invalid."
@@ -3300,9 +3324,9 @@ active default theme colors so applications like Vim detect dark/light mode."
     (let ((color (pcase target
                    ('palette
                     (when (and (integerp index) (>= index 0) (< index 256))
-                      (or (and (vectorp vtermrs--color-palette)
-                               (< index (length vtermrs--color-palette))
-                               (aref vtermrs--color-palette index))
+                      (or (and (vectorp vtermrs--custom-palette)
+                               (< index (length vtermrs--custom-palette))
+                               (aref vtermrs--custom-palette index))
                           (vtermrs--indexed-color-to-hex index))))
                    ('foreground (or (vtermrs--color-to-hex vtermrs--foreground-color)
                                     (vtermrs--color-to-hex (face-foreground 'default nil t))

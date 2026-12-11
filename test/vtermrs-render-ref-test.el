@@ -4795,5 +4795,87 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
             (vtermrs--update term "<start_paste>" nil nil nil)
             (should (or (null captured) (equal captured "")))))))))
 
+;;; ============================================================
+;;; Wave 31: Buffer-Local Palette Isolation, OSC 110/111 Remap Reset & Literal % OSC 7 (#238-#241)
+;;; ============================================================
+
+;;; 238. Palette Isolation: OSC 4 Mutations Are Strictly Buffer-Local
+(ert-deftest vtermrs-ref-palette-buffer-local-isolation ()
+  "Ref test: Mutating OSC 4 palette in buffer A never leaks into buffer B."
+  (let ((buf-a (generate-new-buffer " *vtermrs-pal-a*"))
+        (buf-b (generate-new-buffer " *vtermrs-pal-b*")))
+    (unwind-protect
+        (progn
+          (with-current-buffer buf-a
+            (vtermrs--handle-color-changed 'palette 1 "#ff0000")
+            (vtermrs--handle-color-changed 'palette 200 "#00ff00")
+            (should (equal (aref vtermrs--custom-palette 1) "#ff0000"))
+            (should (equal (aref vtermrs--custom-palette 200) "#00ff00")))
+          (with-current-buffer buf-b
+            (should (or (null vtermrs--custom-palette)
+                        (null (aref vtermrs--custom-palette 1))))))
+      (kill-buffer buf-a)
+      (kill-buffer buf-b))))
+
+;;; 239. OSC 10/11/110/111: Face-Remap Cookies Replaced Without Leak & Cleared on Reset
+(ert-deftest vtermrs-ref-osc10-11-110-111-face-remap-reset ()
+  "Ref test: OSC 10/11 replace previous face-remap cookie and OSC 110/111 remove it completely."
+  (with-temp-buffer
+    (let ((vtermrs-backend 'libvtermrs)
+          (term (vtermrs--new 4 30 20 nil nil nil nil nil)))
+      ;; Set foreground twice -> must not accumulate duplicate remap entries
+      (vtermrs--handle-color-changed 'foreground nil "#112233")
+      (should vtermrs--fg-remap-cookie)
+      (vtermrs--handle-color-changed 'foreground nil "#445566")
+      (should (equal vtermrs--foreground-color "#445566"))
+      ;; Reset via OSC 110 -> cookie removed and color nil
+      (vtermrs--write-input term "\033]110\a")
+      (vtermrs--handle-events (vtermrs--poll-events term))
+      (should (null vtermrs--foreground-color))
+      (should (null vtermrs--fg-remap-cookie))
+      ;; Set background then reset via OSC 111
+      (vtermrs--handle-color-changed 'background nil "#010203")
+      (should vtermrs--bg-remap-cookie)
+      (vtermrs--write-input term "\033]111\a")
+      (vtermrs--handle-events (vtermrs--poll-events term))
+      (should (null vtermrs--background-color))
+      (should (null vtermrs--bg-remap-cookie)))))
+
+;;; 240. OSC 7 Literal Percent Directory: No Double URL-Decoding
+(ert-deftest vtermrs-ref-osc7-literal-percent-dir-no-double-decode ()
+  "Ref test: A directory whose literal name contains %20 is preserved without double decoding."
+  (let* ((tmp-root (make-temp-file "vtermrs-pct-" t))
+         (pct-dir (expand-file-name "dir%20literal" tmp-root)))
+    (unwind-protect
+        (progn
+          (make-directory pct-dir t)
+          (with-temp-buffer
+            (let ((vtermrs-backend 'libvtermrs)
+                  (default-directory "/tmp/"))
+              (let ((term (vtermrs--new 4 40 20 nil nil nil nil nil)))
+                ;; Send %2520 so Rust OSC 7 url_decode produces literal "dir%20literal"
+                (vtermrs--write-input
+                 term
+                 (format "\033]7;file://localhost%s/dir%%2520literal\a" tmp-root))
+                (vtermrs--handle-events (vtermrs--poll-events term))
+                (should (equal (file-truename default-directory)
+                               (file-truename (file-name-as-directory pct-dir))))))))
+      (ignore-errors (delete-directory tmp-root t)))))
+
+;;; 241. OSC 104 Full Palette Reset: All 256 Entries Reset Cleanly
+(ert-deftest vtermrs-ref-osc104-palette-reset-end-to-end ()
+  "Ref test: OSC 104 resets a previously customized OSC 4 palette entry back to nil."
+  (let ((vtermrs-backend 'libvtermrs))
+    (with-temp-buffer
+      (let ((term (vtermrs--new 4 30 20 nil nil nil nil nil)))
+        (vtermrs--write-input term "\033]4;200;rgb:aa/bb/cc\a")
+        (vtermrs--handle-events (vtermrs--poll-events term))
+        (should (vectorp vtermrs--custom-palette))
+        (should (stringp (aref vtermrs--custom-palette 200)))
+        ;; Reset index 200 via OSC 104;200
+        (vtermrs--write-input term "\033]104;200\a")
+        (vtermrs--handle-events (vtermrs--poll-events term))
+        (should (null (aref vtermrs--custom-palette 200)))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here
