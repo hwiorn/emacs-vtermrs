@@ -606,6 +606,15 @@ enum ParserState {
 // Interceptor
 // =============================================================================
 
+/// Hard upper caps on in-flight escape sequence buffers to prevent unbounded
+/// memory growth / OOM on malformed or unterminated sequences.
+const MAX_CSI_RAW_LEN: usize = 4096;
+const MAX_OSC_PAYLOAD_LEN: usize = 16 * 1024 * 1024;
+const MAX_APC_PAYLOAD_LEN: usize = 32 * 1024 * 1024;
+const MAX_DCS_PAYLOAD_LEN: usize = 32 * 1024 * 1024;
+const SHRINK_THRESHOLD_BYTES: usize = 64 * 1024;
+const SHRINK_TARGET_BYTES: usize = 4096;
+
 pub struct OscInterceptor {
     state: ParserState,
     osc_param: u32,
@@ -621,6 +630,7 @@ pub struct OscInterceptor {
     kitty_keyboard_flags: KittyKeyboardFlags,
     kitty_keyboard_stack: Vec<KittyKeyboardFlags>,
     kitty_image_chunks: HashMap<u32, ChunkedImageBuilder>,
+    kitty_image_meta: HashMap<u32, KittyImage>,
     image_limits: ImageLimits,
     /// DEC Mode 2026 (Synchronized Output): true between `?2026h` and `?2026l`.
     sync_output: bool,
@@ -656,6 +666,7 @@ impl OscInterceptor {
             kitty_keyboard_flags: KittyKeyboardFlags::default(),
             kitty_keyboard_stack: Vec::new(),
             kitty_image_chunks: HashMap::new(),
+            kitty_image_meta: HashMap::new(),
             image_limits: limits,
             sync_output: false,
             sync_output_since: None,
@@ -842,6 +853,14 @@ impl OscInterceptor {
     }
 
     fn handle_csi_param(&mut self, byte: u8) {
+        if self.csi_raw.len() >= MAX_CSI_RAW_LEN {
+            self.csi_raw.clear();
+            self.csi_raw.shrink_to(256);
+            self.csi_params.clear();
+            self.csi_intermediate.clear();
+            self.state = ParserState::Ground;
+            return;
+        }
         match byte {
             b'0'..=b'9' => {
                 self.csi_raw.push(byte);
@@ -1174,7 +1193,13 @@ impl OscInterceptor {
                 self.state = ParserState::Ground;
             }
             _ => {
-                self.osc_payload.push(byte);
+                if self.osc_payload.len() >= MAX_OSC_PAYLOAD_LEN {
+                    self.osc_payload.clear();
+                    self.osc_payload.shrink_to(SHRINK_TARGET_BYTES);
+                    self.state = ParserState::Ground;
+                } else {
+                    self.osc_payload.push(byte);
+                }
             }
         }
     }
@@ -1182,6 +1207,14 @@ impl OscInterceptor {
     fn handle_osc_escape(&mut self, byte: u8) {
         if byte == b'\\' {
             self.handle_osc_complete();
+            if self.osc_payload.capacity() > SHRINK_THRESHOLD_BYTES {
+                self.osc_payload.clear();
+                self.osc_payload.shrink_to(SHRINK_TARGET_BYTES);
+            }
+            self.state = ParserState::Ground;
+        } else if self.osc_payload.len() + 2 > MAX_OSC_PAYLOAD_LEN {
+            self.osc_payload.clear();
+            self.osc_payload.shrink_to(SHRINK_TARGET_BYTES);
             self.state = ParserState::Ground;
         } else {
             self.osc_payload.push(0x1B);
@@ -2344,13 +2377,29 @@ impl OscInterceptor {
                 self.handle_apc_complete();
                 self.state = ParserState::Ground;
             }
-            _ => self.apc_payload.push(byte),
+            _ => {
+                if self.apc_payload.len() >= MAX_APC_PAYLOAD_LEN {
+                    self.apc_payload.clear();
+                    self.apc_payload.shrink_to(SHRINK_TARGET_BYTES);
+                    self.state = ParserState::Ground;
+                } else {
+                    self.apc_payload.push(byte);
+                }
+            }
         }
     }
 
     fn handle_apc_escape(&mut self, byte: u8) {
         if byte == b'\\' {
             self.handle_apc_complete();
+            if self.apc_payload.capacity() > SHRINK_THRESHOLD_BYTES {
+                self.apc_payload.clear();
+                self.apc_payload.shrink_to(SHRINK_TARGET_BYTES);
+            }
+            self.state = ParserState::Ground;
+        } else if self.apc_payload.len() + 2 > MAX_APC_PAYLOAD_LEN {
+            self.apc_payload.clear();
+            self.apc_payload.shrink_to(SHRINK_TARGET_BYTES);
             self.state = ParserState::Ground;
         } else {
             self.apc_payload.push(0x1B);
@@ -2535,6 +2584,11 @@ impl OscInterceptor {
         let id = image.image_id.unwrap_or(0);
 
         if image.more_data {
+            // Preserve first-chunk metadata (action, format, width, height, placement)
+            // because Kitty continuation chunks (m=1/m=0) omit header keys.
+            self.kitty_image_meta
+                .entry(id)
+                .or_insert_with(|| image.clone());
             let builder = self
                 .kitty_image_chunks
                 .entry(id)
@@ -2543,6 +2597,12 @@ impl OscInterceptor {
                 let _ = builder.add_chunk(&data);
             }
             return true;
+        }
+
+        // Restore saved first-chunk metadata when completing a chunked transfer (m=0).
+        if let Some(mut saved_meta) = self.kitty_image_meta.remove(&id) {
+            saved_meta.more_data = false;
+            image = saved_meta;
         }
 
         let source = match image.transmission {
@@ -2685,13 +2745,29 @@ impl OscInterceptor {
                 self.handle_dcs_complete();
                 self.state = ParserState::Ground;
             }
-            _ => self.dcs_payload.push(byte),
+            _ => {
+                if self.dcs_payload.len() >= MAX_DCS_PAYLOAD_LEN {
+                    self.dcs_payload.clear();
+                    self.dcs_payload.shrink_to(SHRINK_TARGET_BYTES);
+                    self.state = ParserState::Ground;
+                } else {
+                    self.dcs_payload.push(byte);
+                }
+            }
         }
     }
 
     fn handle_dcs_escape(&mut self, byte: u8) {
         if byte == b'\\' {
             self.handle_dcs_complete();
+            if self.dcs_payload.capacity() > SHRINK_THRESHOLD_BYTES {
+                self.dcs_payload.clear();
+                self.dcs_payload.shrink_to(SHRINK_TARGET_BYTES);
+            }
+            self.state = ParserState::Ground;
+        } else if self.dcs_payload.len() + 2 > MAX_DCS_PAYLOAD_LEN {
+            self.dcs_payload.clear();
+            self.dcs_payload.shrink_to(SHRINK_TARGET_BYTES);
             self.state = ParserState::Ground;
         } else {
             self.dcs_payload.push(0x1B);
@@ -2954,6 +3030,7 @@ impl OscInterceptor {
         self.dcs_payload.clear();
         self.passthrough.clear();
         self.kitty_image_chunks.clear();
+        self.kitty_image_meta.clear();
     }
 
     pub fn set_mouse_mode(&mut self, mode: u16, enable: bool) {

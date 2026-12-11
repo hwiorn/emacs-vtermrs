@@ -3210,5 +3210,241 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
             (should (equal (downcase (or (plist-get (vtermrs-ref--face-at (match-beginning 0)) :foreground) ""))
                            "#ff8000"))))))))
 
+;;; 156. OSC 0 (Icon+Title), OSC 1 (Icon), OSC 9 (Notification), and OSC 52 Query
+(ert-deftest vtermrs-ref-osc-0-1-9-and-52-query-events ()
+  "Ref test: OSC 0/1/9 with Korean 0x9C and OSC 52 clipboard query emit exact events."
+  (let ((vtermrs-backend 'libvtermrs))
+    (with-temp-buffer
+      (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil)))
+        (vtermrs--write-input term "\033]0;아이콘한글\007\033]1;탭한글\007\033]9;알림한글\007\033]52;c;?\007")
+        (let ((events (vtermrs--poll-events term)))
+          (should (equal events
+                         '((icon-name-changed "아이콘한글")
+                           (window-title-changed "아이콘한글")
+                           (icon-name-changed "탭한글")
+                           (notification "" "알림한글")
+                           (clipboard-query clipboard)))))))))
+
+;;; 157. OSC 1337 iTerm2 SetUserVar & Inline Image File Events
+(ert-deftest vtermrs-ref-osc1337-user-var-and-inline-image ()
+  "Ref test: OSC 1337 SetUserVar decodes base64 and File=inline=1 emits inline-image event."
+  (let ((vtermrs-backend 'libvtermrs))
+    (with-temp-buffer
+      (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil)))
+        (vtermrs--write-input
+         term
+         "\033]1337;SetUserVar=foo=YmFy\007\033]1337;File=inline=1;name=dGVzdC5wbmc=:iVBORw==\007")
+        (let ((events (vtermrs--poll-events term)))
+          (should (equal (nth 0 events) '(user-var-changed "foo" "bar")))
+          (should (eq (car (nth 1 events)) 'inline-image))
+          (should (equal (nth 1 (nth 1 events)) "test.png")))))))
+
+;;; 158. Kitty Graphics Chunked Transfer (m=1 -> m=0) Preserves First-Chunk Metadata + Delete
+(ert-deftest vtermrs-ref-kitty-graphics-chunked-metadata-and-delete ()
+  "Ref test: Chunked Kitty APC G preserves TransmitAndDisplay/Rgb/dimensions from chunk 1; a=d emits Delete."
+  (let ((vtermrs-backend 'libvtermrs))
+    (with-temp-buffer
+      (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil)))
+        ;; Chunk 1 (m=1) carries metadata + 4-char base64; Chunk 2 (m=0) omits metadata
+        (vtermrs--write-input
+         term
+         "\033_Ga=T,f=24,s=1,v=1,i=7,m=1;AAAA\033\\\033_Gi=7,m=0;BBBB\033\\\033_Ga=d,d=a\033\\")
+        (let ((events (vtermrs--poll-events term)))
+          (should (= (length events) 2))
+          (let ((img (nth 0 events))
+                (del (nth 1 events)))
+            (should (eq (nth 0 img) 'kitty-image))
+            (should (equal (nth 1 img) "TransmitAndDisplay"))
+            (should (equal (nth 2 img) "Rgb"))
+            (should (= (nth 5 img) 1))
+            (should (= (nth 6 img) 1))
+            (should (> (length (nth 4 img)) 0))
+            (should (eq (nth 0 del) 'kitty-image))
+            (should (equal (nth 1 del) "Delete"))))))))
+
+;;; 159. Mouse Modes (DEC 1000/1002/1003/1006) Enable & Disable Events
+(ert-deftest vtermrs-ref-mouse-modes-enable-disable-events ()
+  "Ref test: DEC 1000/1002/1003/1006 enable and disable emit exact mouse-mode-changed events."
+  (let ((vtermrs-backend 'libvtermrs))
+    (with-temp-buffer
+      (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil)))
+        (vtermrs--write-input term "\033[?1000h\033[?1002h\033[?1003h\033[?1006h\033[?1006l\033[?1000l")
+        (let ((events (vtermrs--poll-events term)))
+          (should (equal events
+                         '((mouse-mode-changed 1000 t)
+                           (mouse-mode-changed 1002 t)
+                           (mouse-mode-changed 1003 t)
+                           (mouse-mode-changed 1006 t)
+                           (mouse-mode-changed 1006 nil)
+                           (mouse-mode-changed 1000 nil)))))))))
+
+;;; 160. DSR 5 n (Device Status OK) & DA2 (CSI > c Secondary Device Attributes)
+(ert-deftest vtermrs-ref-dsr-5n-and-da2-all-4-backends ()
+  "Ref test: CSI 5 n replies \\e[0n and CSI > c replies valid DA2 on all 4 backends."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b)
+          (dsr "")
+          (da2 ""))
+      (cl-letf (((symbol-function 'vtermrs--flush-output)
+                 (lambda (s) (setq dsr (concat dsr s)))))
+        (with-temp-buffer
+          (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil)))
+            (vtermrs--write-input term "\033[5n")
+            (vtermrs--update term nil nil nil nil)
+            (should (equal dsr "\e[0n")))))
+      (cl-letf (((symbol-function 'vtermrs--flush-output)
+                 (lambda (s) (setq da2 (concat da2 s)))))
+        (with-temp-buffer
+          (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil)))
+            (vtermrs--write-input term "\033[>c")
+            (vtermrs--update term nil nil nil nil)
+            (should (string-match-p "\\`\e\\[>[0-9;]+c\\'" da2))))))))
+
+;;; 161. vttest Menu 1: DECALN (ESC # 8 Screen Alignment Pattern)
+(ert-deftest vtermrs-ref-vttest-decaln-alignment-pattern ()
+  "Ref test (vttest): ESC # 8 fills every cell on the screen with 'E' on all 4 backends."
+  (dolist (b vtermrs-ref--backends)
+    (let* ((res (vtermrs-ref--render-stream b 4 10 (list "\033#8")))
+           (rows (plist-get res :rows)))
+      (should (equal rows '("EEEEEEEEEE" "EEEEEEEEEE" "EEEEEEEEEE" "EEEEEEEEEE"))))))
+
+;;; 162. esctest2 / Ghostty: IL/DL Ignored When Cursor Is Outside DECSTBM Scroll Region
+(ert-deftest vtermrs-ref-esctest2-il-dl-ignored-outside-margins ()
+  "Ref test (esctest2/Ghostty): CSI L and CSI M outside DECSTBM margins leave screen untouched."
+  (dolist (b vtermrs-ref--backends)
+    (let* ((res (vtermrs-ref--render-stream
+                 b 4 12
+                 (list "\033[1;1HT\r\nA\r\nB\r\nC\033[2;3r\033[1;1H\033[1L\033[4;1H\033[1M")))
+           (rows (plist-get res :rows)))
+      (should (equal rows '("T" "A" "B" "C"))))))
+
+;;; 163. esctest2 / Ghostty: CUU & CUD Stop at DECSTBM Top/Bottom Margins
+(ert-deftest vtermrs-ref-esctest2-cuu-cud-stop-at-decstbm-margins ()
+  "Ref test (esctest2/Ghostty): CUU/CUD starting inside DECSTBM clamp at top/bottom margins."
+  ;; Note: alacritty_terminal 0.25 allows CUU/CUD to cross DECSTBM margins.
+  (dolist (b '(libvtermrs ghostty wezterm))
+    (let* ((res (vtermrs-ref--render-stream
+                 b 5 12
+                 (list "\033[2;4r\033[3;1H\033[99ATOP\033[99BBOT")))
+           (rows (plist-get res :rows)))
+      (should (equal (nth 0 rows) ""))
+      (should (equal (nth 1 rows) "TOP"))
+      (should (equal (nth 3 rows) "   BOT"))
+      (should (equal (nth 4 rows) "")))))
+
+;;; 164. vttest / Ghostty: TBC (CSI 3 g Clear All Tabs) + HTS (ESC H Custom Tab Stop)
+(ert-deftest vtermrs-ref-vttest-tbc-hts-custom-tab-stops ()
+  "Ref test (vttest/Ghostty): CSI 3 g clears default tabs and ESC H sets custom tab stop at col 5."
+  (dolist (b vtermrs-ref--backends)
+    (let* ((res (vtermrs-ref--render-stream
+                 b 4 20
+                 (list "\033[3g\033[1;5H\033H\033[1;1H\tX")))
+           (row0 (nth 0 (plist-get res :rows))))
+      (should (equal row0 "    X")))))
+
+;;; 165. Ghostty / CJK: DCH (CSI 2 P) & ICH (CSI 2 @) Shifting Wide CJK Characters
+(ert-deftest vtermrs-ref-ghostty-cjk-dch-ich-shift ()
+  "Ref test (Ghostty/CJK): Deleting and inserting 2 cols inside '가나다' produces '가XY다' on all 4 backends."
+  (dolist (b vtermrs-ref--backends)
+    (let* ((res (vtermrs-ref--render-stream
+                 b 4 12
+                 (list "\033[1;1H가나다\033[1;3H\033[2P\033[1;3H\033[2@XY")))
+           (row0 (nth 0 (plist-get res :rows))))
+      (should (equal row0 "가XY다")))))
+
+;;; 166. Runaway Unterminated CSI (>4KB) Aborts Cleanly Without OOM or Hang
+(ert-deftest vtermrs-ref-runaway-unterminated-csi-cap ()
+  "Ref test: Unterminated CSI exceeding 4KB cap aborts cleanly and recovers for subsequent text."
+  (let ((runaway (concat "\033[" (make-string 8192 ?1) "\033[2J\033[1;1HCSI_CAP_OK")))
+    (dolist (b vtermrs-ref--backends)
+      (let ((vtermrs-backend b))
+        (with-temp-buffer
+          (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil))
+                (inhibit-read-only t))
+            (vtermrs--write-input term runaway)
+            (vtermrs--redraw term)
+            (should (string-match-p "CSI_CAP_OK" (buffer-string)))))))))
+
+;;; 167. 100KB Single-Line Minified Burst Bounded by Scrollback Capacity (No OOM/Drop)
+(ert-deftest vtermrs-ref-100kb-single-line-bounded-scrollback ()
+  "Ref test: 100KB single line without newlines wraps cleanly, caps at max_scrollback+rows, keeps tail."
+  (let ((huge (concat "HEAD_" (make-string 100000 ?X) "_TAIL")))
+    (dolist (b vtermrs-ref--backends)
+      (let ((vtermrs-backend b))
+        (with-temp-buffer
+          (let ((term (vtermrs--new 10 80 500 nil nil nil nil nil))
+                (inhibit-read-only t))
+            (vtermrs--write-input term huge)
+            (vtermrs--redraw term)
+            (let ((txt (buffer-string)))
+              (should (<= (count-lines (point-min) (point-max)) 510))
+              (should (string-match-p "_TAIL" txt)))))))))
+
+;;; 168. Ultra-Wide 500-Col Terminal With Exact EOL Korean + 100 Alternating RGB Spans
+(ert-deftest vtermrs-ref-ultrawide-500col-eol-korean-and-rgb-spans ()
+  "Ref test: 500-col row with exact EOL Korean and 100 RGB spans renders cleanly and shrinks to 80 cols."
+  (let ((wide-kr (concat (make-string 496 ?A) "한글"))
+        (rainbow (mapconcat (lambda (i)
+                              (format "\033[38;2;%d;%d;200mX\033[0m" (mod (* i 7) 256) (mod (* i 13) 256)))
+                            (number-sequence 1 100) "")))
+    (dolist (b vtermrs-ref--backends)
+      (let ((vtermrs-backend b))
+        (with-temp-buffer
+          (let ((term (vtermrs--new 4 500 50 nil nil nil nil nil))
+                (inhibit-read-only t))
+            (vtermrs--write-input term (concat "\033[1;1H" wide-kr "\033[2;1H" rainbow "END"))
+            (vtermrs--redraw term)
+            (goto-char (point-min))
+            (should (equal (string-trim-right (buffer-substring-no-properties
+                                               (line-beginning-position) (line-end-position)))
+                           wide-kr))
+            (forward-line 1)
+            (should (string-match-p "END" (buffer-substring-no-properties
+                                           (line-beginning-position) (line-end-position))))
+            ;; Shrink from 500 -> 80 cols and write fresh line
+            (vtermrs--set-size term 4 80)
+            (vtermrs--write-input term "\033[2J\033[1;1HSHRUNK-OK")
+            (vtermrs--redraw term)
+            (should (string-match-p "SHRUNK-OK" (buffer-string)))))))))
+
+;;; 169. Exact EOL Fill With BCE Overwritten by Short Line Clears Stale Tail & Face
+(ert-deftest vtermrs-ref-eol-bce-overwrite-clears-tail-and-face ()
+  "Ref test: Filling a row to exact EOL with RGB bg then overwriting with SHORT leaves zero stale tail/face."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 10 50 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input term "\033[1;1H\033[48;2;20;30;40m0123456789\033[0m")
+          (vtermrs--redraw term)
+          (vtermrs--write-input term "\033[1;1HSHORT\033[K")
+          (vtermrs--redraw term)
+          (goto-char (point-min))
+          (let ((line (buffer-substring-no-properties (line-beginning-position) (line-end-position))))
+            (should (equal (string-trim-right line) "SHORT"))
+            ;; No stale BCE background on or after SHORT
+            (should (null (vtermrs-ref--face-at (point-min))))))))))
+
+;;; 170. 200KB Colored Korean Log Burst Bounded by Scrollback With Exact Final RGB
+(ert-deftest vtermrs-ref-200kb-korean-log-burst-memory-bounded ()
+  "Ref test: 200KB colored Korean burst stays bounded at max_scrollback+rows with intact final RGB line."
+  (let ((burst (concat
+                (mapconcat (lambda (i)
+                             (format "\033[38;2;100;200;255m로그라인-%04d-가나다라마바사아자차카타파하0123456789\033[0m" i))
+                           (number-sequence 1 2500) "\r\n")
+                "\r\n\033[38;2;255;64;0mFINAL-200KB-한글\033[0m")))
+    (dolist (b vtermrs-ref--backends)
+      (let ((vtermrs-backend b))
+        (with-temp-buffer
+          (let ((term (vtermrs--new 8 80 200 nil nil nil nil nil))
+                (inhibit-read-only t))
+            (vtermrs--write-input term burst)
+            (vtermrs--redraw term)
+            (should (<= (count-lines (point-min) (point-max)) 208))
+            (goto-char (point-min))
+            (should (search-forward "FINAL-200KB-한글" nil t))
+            (should (equal (downcase (or (plist-get (vtermrs-ref--face-at (match-beginning 0)) :foreground) ""))
+                           "#ff4000"))))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here
