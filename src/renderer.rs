@@ -432,6 +432,56 @@ impl BatchRenderer {
         height: i64,
         cols: u16,
     ) -> Result<()> {
+        if self.alt_screen {
+            if self.needs_full_rebuild {
+                self.apply_prerendered_frame(env, backend)?;
+                self.needs_full_rebuild = false;
+                self.prev_rows.clear();
+            }
+            return Ok(());
+        }
+
+        if self.needs_full_rebuild
+            || (self.sb_pending == 0 && self.sb_current != scrollback.len() as i64)
+        {
+            let sb_len = scrollback.len();
+            env.call("erase-buffer", [])?;
+            env.call("remove-overlays", [])?;
+
+            for i in 0..sb_len {
+                let sb_index = sb_len - 1 - i;
+                if let Some(line) = scrollback.get_line(sb_index) {
+                    self.render_line_from_cells(env, &line.cells, cols)?;
+                    env.call("insert", ["\n".into_lisp(env)?])?;
+                }
+            }
+
+            let all_rows = backend.get_screen_rows_batch(0, height as u16);
+            for (row_idx, row_cells) in all_rows.iter().enumerate() {
+                self.render_line_from_cells(env, row_cells, cols)?;
+                if row_idx < all_rows.len() - 1 {
+                    env.call("insert", ["\n".into_lisp(env)?])?;
+                }
+            }
+
+            self.sb_current = sb_len as i64;
+            self.linenum = self.sb_current + height;
+            self.sb_pending = 0;
+            self.sb_window_start = 0;
+            self.sb_window_limit = sb_len;
+            self.needs_full_rebuild = false;
+            self.prev_rows.clear();
+
+            let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
+            if win.is_not_nil() {
+                let screen_start_line = self.sb_current + 1;
+                self.goto_line(env, screen_start_line)?;
+                let screen_start_pos = env.call("point", [])?;
+                env.call("set-window-start", [win, screen_start_pos])?;
+            }
+            return Ok(());
+        }
+
         if self.sb_pending > 0 {
             let new_lines = self.sb_pending;
             let sb_len = scrollback.len();

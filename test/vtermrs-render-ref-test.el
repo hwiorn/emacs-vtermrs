@@ -5526,5 +5526,91 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
           (unless (eq b 'wezterm)
             (should (equal (plist-get (get-text-property 3 'face) :background) "#B4141E"))))))))
 
+;;; ============================================================
+;;; Wave 40 (Loop Round 3): Alt-Screen Resize Scrollback Recovery in Diff Renderers
+;;; & 4-Backend DEC Line-Drawing / SGR 7 Reverse Parity (#273-#275)
+;;; ============================================================
+
+;;; 273. Alt-Screen Resize + Exit: Scrollback Never Corrupted by ALT_SCREEN Across All 3 Renderers
+(ert-deftest vtermrs-ref-alt-screen-resize-exit-preserves-scrollback-3renderers ()
+  "Ref test: Resizing inside alt-screen and exiting restores exact scrollback in normal, row-diff, and char-diff."
+  (dolist (m '(normal row-diff char-diff))
+    (let ((vtermrs-backend 'libvtermrs))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 20 50 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input term "SB1\r\nSB2\r\nMAIN1\r\nMAIN2\r\nMAIN3")
+          (pcase m
+            ('normal (vtermrs--redraw term))
+            ('row-diff (vtermrs--redraw-diff term))
+            ('char-diff (vtermrs--redraw-char-diff term)))
+          (vtermrs--write-input term "\033[?1049h\033[2J\033[HALT_SCREEN")
+          (pcase m
+            ('normal (vtermrs--redraw term))
+            ('row-diff (vtermrs--redraw-diff term))
+            ('char-diff (vtermrs--redraw-char-diff term)))
+          (vtermrs--set-size term 6 25)
+          (vtermrs--write-input term "\033[2;1HALT_RESIZED")
+          (pcase m
+            ('normal (vtermrs--redraw term))
+            ('row-diff (vtermrs--redraw-diff term))
+            ('char-diff (vtermrs--redraw-char-diff term)))
+          (vtermrs--write-input term "\033[?1049l")
+          (pcase m
+            ('normal (vtermrs--redraw term))
+            ('row-diff (vtermrs--redraw-diff term))
+            ('char-diff (vtermrs--redraw-char-diff term)))
+          (let ((rows (mapcar #'string-trim-right (split-string (buffer-string) "\n"))))
+            (should (equal (nth 0 rows) "SB1"))
+            (should (equal (nth 1 rows) "SB2"))
+            (should (equal (nth 2 rows) "MAIN1"))
+            (should-not (string-match-p "ALT_SCREEN" (buffer-string)))))))))
+
+;;; 274. 4-Backend DEC Special Graphics Box-Drawing & SGR 7 Reverse Video Parity
+(ert-deftest vtermrs-ref-4backend-dec-box-drawing-and-sgr7-reverse ()
+  "Ref test: All 4 backends render ESC ( 0 box-drawing chars and SGR 7 reverse video identically."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 30 20 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input
+           term
+           "\033(0lqkxmj\033(B\r\n\033[7mA\033[31;7mB\033[31;44;7mC\033[0m")
+          (vtermrs--redraw term)
+          (let ((rows (split-string (buffer-string) "\n")))
+            (should (equal (string-trim-right (nth 0 rows)) "┌─┐│└┘")))
+          (goto-char (point-min))
+          (forward-line 1)
+          (let ((bol (point)))
+            (should (eq (plist-get (get-text-property bol 'face) :inverse-video) t))
+            (should (eq (plist-get (get-text-property (+ bol 1) 'face) :inverse-video) t))
+            (should (eq (plist-get (get-text-property (+ bol 2) 'face) :inverse-video) t))))))))
+
+;;; 275. Multi-Line Scrollback Restoration After Alt-Screen Exit in row-diff & char-diff
+(ert-deftest vtermrs-ref-multiline-scrollback-restored-after-alt-screen-diff ()
+  "Ref test: 30 scrollback lines are fully restored after exiting alt-screen in row-diff and char-diff."
+  (dolist (diff-fn '(vtermrs--redraw-diff vtermrs--redraw-char-diff))
+    (let ((vtermrs-backend 'libvtermrs))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 30 100 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input
+           term
+           (concat (mapconcat (lambda (i) (format "HIST_%02d\r\n" i))
+                              (number-sequence 1 30) "")
+                   "LIVE_MAIN"))
+          (funcall diff-fn term)
+          (vtermrs--write-input term "\033[?1049h\033[2J\033[HALT_TUI_ONLY")
+          (funcall diff-fn term)
+          (should (string-match-p "ALT_TUI_ONLY" (buffer-string)))
+          (vtermrs--write-input term "\033[?1049l")
+          (funcall diff-fn term)
+          (let ((txt (buffer-string)))
+            (should (string-match-p "HIST_01" txt))
+            (should (string-match-p "HIST_30" txt))
+            (should (string-match-p "LIVE_MAIN" txt))
+            (should-not (string-match-p "ALT_TUI_ONLY" txt))))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here
