@@ -6140,5 +6140,120 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
       (kill-buffer b1)
       (kill-buffer b2))))
 
+;;; ============================================================
+;;; Wave 47: TRAMP SSH Shell-Quoting, Scrollback FFI Bounds & Huge SU/SD (#301-#303)
+;;; ============================================================
+
+;;; 301. Security/Quoting: TRAMP Remote SSH Commands Properly Shell-Quote Host, User & Paths
+(ert-deftest vtermrs-ref-tramp-ssh-commands-shell-quoted ()
+  "Ref test: TRAMP SSH helpers quote user@host, remote paths, and URLs to prevent injection/word-splitting."
+  (let ((captured-cmds nil)
+        (evil-user "alice")
+        (evil-host "box;touch /tmp/pwn")
+        (evil-dir "/home/my dir's/bin/")
+        (evil-path "/home/my dir's/bin/vtermrs")
+        (evil-url "https://example.com/vtermrs?a=1&b=2"))
+    ;; 1. vtermrs--remote-system-info includes user@host and quotes ssh target
+    (cl-letf (((symbol-function 'vtermrs--tramp-remote-p) (lambda () t))
+              ((symbol-function 'vtermrs--tramp-get-host) (lambda () evil-host))
+              ((symbol-function 'vtermrs--tramp-get-user) (lambda () evil-user))
+              ((symbol-function 'shell-command-to-string)
+               (lambda (cmd)
+                 (push cmd captured-cmds)
+                 (if (string-match-p "uname -s" cmd) "Linux\n" "x86_64\n"))))
+      (let ((info (vtermrs--remote-system-info)))
+        (should (equal info '("linux" . "x86_64")))
+        (should (= (length captured-cmds) 2))
+        (let ((expected-target (shell-quote-argument (format "%s@%s" evil-user evil-host))))
+          (dolist (c captured-cmds)
+            (should (string-match-p (regexp-quote expected-target) c))))))
+    ;; 2. vtermrs--install-server-remote quotes ssh-target and double-quotes inner remote args (curl + wget)
+    (setq captured-cmds nil)
+    (cl-letf (((symbol-function 'file-remote-p)
+               (lambda (_file &optional id)
+                 (if (eq id 'localname) evil-path "/ssh:alice@box:")))
+              ((symbol-function 'vtermrs--tramp-get-host) (lambda () evil-host))
+              ((symbol-function 'vtermrs--tramp-get-user) (lambda () evil-user))
+              ((symbol-function 'make-directory) (lambda (&rest _) nil))
+              ((symbol-function 'file-exists-p) (lambda (_) nil))
+              ((symbol-function 'shell-command-to-string)
+               (lambda (cmd) (push cmd captured-cmds) "")))
+      (should-error (vtermrs--install-server-remote evil-url "/ssh:alice@box:/home/my dir's/bin/vtermrs"))
+      (should (= (length captured-cmds) 2))
+      (let* ((wget-cmd (nth 0 captured-cmds))
+             (curl-cmd (nth 1 captured-cmds))
+             (expected-target (shell-quote-argument (format "%s@%s" evil-user evil-host)))
+             (expected-curl-inner
+              (format "mkdir -p %s && curl -fsSL -o %s %s && chmod +x %s"
+                      (shell-quote-argument evil-dir)
+                      (shell-quote-argument evil-path)
+                      (shell-quote-argument evil-url)
+                      (shell-quote-argument evil-path)))
+             (expected-wget-inner
+              (format "wget -q -O %s %s && chmod +x %s"
+                      (shell-quote-argument evil-path)
+                      (shell-quote-argument evil-url)
+                      (shell-quote-argument evil-path))))
+        (should (equal curl-cmd (format "ssh %s %s" expected-target (shell-quote-argument expected-curl-inner))))
+        (should (equal wget-cmd (format "ssh %s %s" expected-target (shell-quote-argument expected-wget-inner))))))
+    ;; 3. vtermrs-start-remote-server quotes ssh-target and binary path
+    (setq captured-cmds nil)
+    (cl-letf (((symbol-function 'vtermrs--tramp-remote-p) (lambda () t))
+              ((symbol-function 'vtermrs--find-server-binary) (lambda (&optional _) evil-path))
+              ((symbol-function 'vtermrs--tramp-get-host) (lambda () evil-host))
+              ((symbol-function 'vtermrs--tramp-get-user) (lambda () evil-user))
+              ((symbol-function 'shell-command) (lambda (cmd) (push cmd captured-cmds) 0))
+              ((symbol-function 'sleep-for) (lambda (&rest _) nil))
+              ((symbol-function 'vtermrs--tramp-check-remote-server) (lambda () t)))
+      (vtermrs-start-remote-server)
+      (should (= (length captured-cmds) 1))
+      (let* ((expected-target (shell-quote-argument (format "%s@%s" evil-user evil-host)))
+             (expected-inner (format "nohup %s -d >/dev/null 2>&1 &" (shell-quote-argument evil-path))))
+        (should (equal (car captured-cmds)
+                       (format "ssh %s %s" expected-target (shell-quote-argument expected-inner))))))))
+
+;;; 302. FFI Bounds Safety: vtermrs--get-scrollback-slice Handles Negative & Out-of-Range Args
+(ert-deftest vtermrs-ref-scrollback-slice-negative-and-oob-bounds ()
+  "Ref test: vtermrs--get-scrollback-slice clamps negative start/count and handles out-of-range offsets."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 24 50 nil nil nil nil nil)))
+          (dotimes (i 10)
+            (vtermrs--write-input term (format "SB_%02d\r\n" i)))
+          (vtermrs--update term)
+          (should (>= (vtermrs--get-scrollback-len term) 5))
+          ;; Negative start clamps to 0 without panic/wraparound
+          (let ((clamped (vtermrs--get-scrollback-slice term -5 3)))
+            (should (vectorp clamped))
+            (should (= (length clamped) 3)))
+          ;; Negative/zero count and out-of-range start return empty vector []
+          (should (equal (vtermrs--get-scrollback-slice term 0 -3) []))
+          (should (equal (vtermrs--get-scrollback-slice term -1 -1) []))
+          (should (equal (vtermrs--get-scrollback-slice term 0 0) []))
+          (should (equal (vtermrs--get-scrollback-slice term 9999 5) []))
+          ;; Valid slice still returns expected rows
+          (let ((slice (vtermrs--get-scrollback-slice term 0 2)))
+            (should (vectorp slice))
+            (should (= (length slice) 2))))))))
+
+;;; 303. 4-Backend Huge SU (CSI 100 S) & SD (CSI 100 T) Boundary Stability
+(ert-deftest vtermrs-ref-4backend-huge-su-sd-boundary-stability ()
+  "Ref test: All 4 backends survive huge SU/SD scroll counts (> screen height) without panic or corruption."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 6 24 50 nil nil nil nil nil)))
+          (vtermrs--write-input term "L1\r\nL2\r\nL3\r\nL4\r\nL5\r\nL6")
+          (vtermrs--update term)
+          ;; Huge SU (scroll up 100 lines) then huge SD (scroll down 100 lines)
+          (vtermrs--write-input term "\033[100S\033[100T\033[1;1HAFTER_OK")
+          (vtermrs--update term)
+          (vtermrs--redraw term)
+          (let* ((lines (split-string (buffer-string) "\n"))
+                 (active-screen (mapconcat #'identity (last lines 6) "\n")))
+            (should (string-match-p "AFTER_OK" active-screen))
+            (should-not (string-match-p "L1" active-screen))))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

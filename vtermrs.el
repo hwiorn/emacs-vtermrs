@@ -339,15 +339,19 @@ If REMOTE is non-nil, search on the remote host via TRAMP."
   "Get system info from remote host via TRAMP.
 Returns (OS . ARCH) or nil if detection fails."
   (when (vtermrs--tramp-remote-p)
-    (let* ((tramp-prefix (file-remote-p default-directory))
+    (let* ((host (vtermrs--tramp-get-host))
+           (user (vtermrs--tramp-get-user))
+           (ssh-target (when host
+                         (if user (format "%s@%s" user host) host)))
+           (ssh-prefix (if ssh-target
+                           (concat "ssh " (shell-quote-argument ssh-target) " ")
+                         ""))
            (uname-s (string-trim
                      (shell-command-to-string
-                      (format "TERM=dumb %s uname -s 2>/dev/null" 
-                              (if tramp-prefix (concat "ssh " (vtermrs--tramp-get-host)) "")))))
+                      (format "TERM=dumb %suname -s 2>/dev/null" ssh-prefix))))
            (uname-m (string-trim
                      (shell-command-to-string
-                      (format "TERM=dumb %s uname -m 2>/dev/null"
-                              (if tramp-prefix (concat "ssh " (vtermrs--tramp-get-host)) "")))))
+                      (format "TERM=dumb %suname -m 2>/dev/null" ssh-prefix))))
            (os (pcase uname-s
                  ("Darwin" "macos")
                  ("Linux" "linux")
@@ -419,14 +423,25 @@ Downloads URL to DEST using curl or wget on the remote host."
     ;; Create directory
     (make-directory (file-name-directory dest) t)
     ;; Download using curl or wget
-    (let* ((cmd (format "ssh %s 'mkdir -p %s && curl -fsSL -o %s %s && chmod +x %s'"
-                        ssh-target dir local-path url local-path))
+    (let* ((remote-cmd (format "mkdir -p %s && curl -fsSL -o %s %s && chmod +x %s"
+                               (shell-quote-argument dir)
+                               (shell-quote-argument local-path)
+                               (shell-quote-argument url)
+                               (shell-quote-argument local-path)))
+           (cmd (format "ssh %s %s"
+                        (shell-quote-argument ssh-target)
+                        (shell-quote-argument remote-cmd)))
            (result (shell-command-to-string cmd)))
       (if (file-exists-p dest)
           (message "vtermrs: Server installed to %s" dest)
         ;; Try wget if curl failed
-        (let ((cmd2 (format "ssh %s 'wget -q -O %s %s && chmod +x %s'"
-                            ssh-target local-path url local-path)))
+        (let* ((remote-cmd2 (format "wget -q -O %s %s && chmod +x %s"
+                                    (shell-quote-argument local-path)
+                                    (shell-quote-argument url)
+                                    (shell-quote-argument local-path)))
+               (cmd2 (format "ssh %s %s"
+                             (shell-quote-argument ssh-target)
+                             (shell-quote-argument remote-cmd2))))
           (shell-command-to-string cmd2)
           (if (file-exists-p dest)
               (message "vtermrs: Server installed to %s" dest)
@@ -471,7 +486,11 @@ Downloads and installs the server if not found."
         (error "vtermrs server not available on %s" host)))
     (when binary
       ;; Start server on remote host
-      (let ((cmd (format "ssh %s 'nohup %s -d >/dev/null 2>&1 &'" ssh-target binary)))
+      (let* ((remote-cmd (format "nohup %s -d >/dev/null 2>&1 &"
+                                 (shell-quote-argument binary)))
+             (cmd (format "ssh %s %s"
+                          (shell-quote-argument ssh-target)
+                          (shell-quote-argument remote-cmd))))
         (shell-command cmd)
         (sleep-for 1)
         (if (vtermrs--tramp-check-remote-server)
