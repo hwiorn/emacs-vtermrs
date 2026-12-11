@@ -1194,6 +1194,17 @@ Returns a string suitable for sending to the terminal."
   (interactive)
   (vtermrs-send-key "RET"))
 
+(defun vtermrs-send-shift-return ()
+  "Send Shift+Return (newline in Claude Code, Codex, Agy, Neovim).
+Sends CSI u `\\e[13;2u' when Kitty keyboard protocol is active, else `\\e\\r'."
+  (interactive)
+  (let ((kitty-flags (and vtermrs--term
+                          (fboundp 'vtermrs--get-kitty-keyboard-flags)
+                          (ignore-errors (vtermrs--get-kitty-keyboard-flags vtermrs--term)))))
+    (if (and (integerp kitty-flags) (> kitty-flags 0))
+        (vtermrs-send-string "\e[13;2u")
+      (vtermrs-send-string "\e\r"))))
+
 (defun vtermrs-self-insert ()
   "Send the last input character."
   (interactive)
@@ -1275,6 +1286,8 @@ These keys will not be sent to the terminal."
     (define-key map [C-backspace]               #'vtermrs-send-meta-backspace)
     (define-key map [return]                    #'vtermrs-send-return)
     (define-key map (kbd "RET")                 #'vtermrs-send-return)
+    (define-key map [S-return]                  #'vtermrs-send-shift-return)
+    (define-key map (kbd "S-RET")               #'vtermrs-send-shift-return)
     ;; Arrow keys with modifiers
     (define-key map [C-left]                    #'vtermrs--self-insert)
     (define-key map [M-left]                    #'vtermrs--self-insert)

@@ -415,8 +415,10 @@ impl BatchRenderer {
                 let start_pos: i64 = env.call("point", [])?.into_rust()?;
                 env.call("insert", [block_text.as_str().into_lisp(env)?])?;
                 let face_sym = env.intern("face")?;
-                for (s, e, fg, bg, attrs) in block_spans {
-                    let face = self.build_face(env, &fg, &bg, &attrs)?;
+                for (s, e, fg, bg, attrs, ul_style, ul_color) in block_spans {
+                    let face = self.build_face_with_underline(
+                        env, &fg, &bg, &attrs, &ul_style, &ul_color,
+                    )?;
                     if face.is_not_nil() {
                         env.call(
                             "put-text-property",
@@ -594,8 +596,10 @@ impl BatchRenderer {
             env.call("insert", [block_text.as_str().into_lisp(env)?])?;
 
             let face_sym = env.intern("face")?;
-            for (s, e, fg, bg, attrs) in block_spans {
-                let face = self.build_face(env, &fg, &bg, &attrs)?;
+            for (s, e, fg, bg, attrs, ul_style, ul_color) in block_spans {
+                let face = self.build_face_with_underline(
+                    env, &fg, &bg, &attrs, &ul_style, &ul_color,
+                )?;
                 if face.is_not_nil() {
                     env.call(
                         "put-text-property",
@@ -641,19 +645,40 @@ impl BatchRenderer {
         rows: &[Vec<Cell>],
         cols: u16,
         trailing_newline: bool,
-    ) -> (String, Vec<(usize, usize, Color, Color, CellAttrs)>) {
+    ) -> (
+        String,
+        Vec<(
+            usize,
+            usize,
+            Color,
+            Color,
+            CellAttrs,
+            UnderlineStyle,
+            Option<Color>,
+        )>,
+    ) {
         let mut block = String::with_capacity(rows.len() * (cols as usize + 1));
         let mut all_spans = Vec::new();
         let mut block_char_offset = 0usize;
 
         for (r_idx, cells) in rows.iter().enumerate() {
             let mut line_text = String::with_capacity(cols as usize);
-            let mut line_spans: Vec<(usize, usize, Color, Color, CellAttrs)> = Vec::new();
+            let mut line_spans: Vec<(
+                usize,
+                usize,
+                Color,
+                Color,
+                CellAttrs,
+                UnderlineStyle,
+                Option<Color>,
+            )> = Vec::new();
             let mut span_start = 0usize;
             let mut char_pos = 0usize;
             let mut last_fg = Color::Default;
             let mut last_bg = Color::Default;
             let mut last_attrs = CellAttrs::empty();
+            let mut last_ul_style = UnderlineStyle::None;
+            let mut last_ul_color: Option<Color> = None;
             let mut first_cell = true;
 
             let max_col = cells.len().min(cols as usize);
@@ -665,20 +690,35 @@ impl BatchRenderer {
                     continue;
                 }
                 if !first_cell
-                    && (cell.fg != last_fg || cell.bg != last_bg || cell.attrs != last_attrs)
+                    && (cell.fg != last_fg
+                        || cell.bg != last_bg
+                        || cell.attrs != last_attrs
+                        || cell.underline_style != last_ul_style
+                        || cell.underline_color != last_ul_color)
                 {
                     if char_pos > span_start
                         && (last_fg != Color::Default
                             || last_bg != Color::Default
-                            || !last_attrs.is_empty())
+                            || !last_attrs.is_empty()
+                            || last_ul_style.is_underlined())
                     {
-                        line_spans.push((span_start, char_pos, last_fg, last_bg, last_attrs));
+                        line_spans.push((
+                            span_start,
+                            char_pos,
+                            last_fg,
+                            last_bg,
+                            last_attrs,
+                            last_ul_style,
+                            last_ul_color,
+                        ));
                     }
                     span_start = char_pos;
                 }
                 last_fg = cell.fg.clone();
                 last_bg = cell.bg.clone();
                 last_attrs = cell.attrs;
+                last_ul_style = cell.underline_style;
+                last_ul_color = cell.underline_color.clone();
                 first_cell = false;
 
                 if cell.char_count == 0 {
@@ -698,9 +738,18 @@ impl BatchRenderer {
             if char_pos > span_start
                 && (last_fg != Color::Default
                     || last_bg != Color::Default
-                    || !last_attrs.is_empty())
+                    || !last_attrs.is_empty()
+                    || last_ul_style.is_underlined())
             {
-                line_spans.push((span_start, char_pos, last_fg, last_bg, last_attrs));
+                line_spans.push((
+                    span_start,
+                    char_pos,
+                    last_fg,
+                    last_bg,
+                    last_attrs,
+                    last_ul_style,
+                    last_ul_color,
+                ));
             }
 
             let normalized = if line_text.is_ascii() {
@@ -709,7 +758,7 @@ impl BatchRenderer {
                 line_text.nfc().collect()
             };
             let max_chars = normalized.chars().count();
-            for (s, e, fg, bg, attrs) in line_spans {
+            for (s, e, fg, bg, attrs, ul_style, ul_color) in line_spans {
                 let cs = s.min(max_chars);
                 let ce = e.min(max_chars);
                 if ce > cs {
@@ -719,6 +768,8 @@ impl BatchRenderer {
                         fg,
                         bg,
                         attrs,
+                        ul_style,
+                        ul_color,
                     ));
                 }
             }
@@ -1012,14 +1063,16 @@ impl BatchRenderer {
                 )?;
             }
 
-            let (text, spans) = self.render_row_text_property(backend, row, cols);
+            let rows = backend.get_screen_rows_batch(row as u16, (row + 1) as u16);
+            let (text, spans) = Self::build_rows_block_text_and_spans(&rows, cols, false);
             env.call("insert", [text.as_str().into_lisp(env)?])?;
 
             // Fetch point-max AFTER insert so newly typed text on the last line is never clipped.
             let new_point_max: i64 = env.call("point-max", [])?.into_rust()?;
             let row_start = line_start as usize;
-            for (start, end, fg, bg, attrs) in spans {
-                let face = self.build_face(env, &fg, &bg, &attrs)?;
+            for (start, end, fg, bg, attrs, ul_style, ul_color) in spans {
+                let face =
+                    self.build_face_with_underline(env, &fg, &bg, &attrs, &ul_style, &ul_color)?;
                 if face.is_not_nil() {
                     let start_pos = ((row_start + start) as i64).min(new_point_max);
                     let end_pos = ((row_start + end) as i64).min(new_point_max);
@@ -1404,11 +1457,26 @@ impl BatchRenderer {
         bg: &Color,
         attrs: &CellAttrs,
     ) -> Result<Value<'a>> {
+        self.build_face_with_underline(env, fg, bg, attrs, &UnderlineStyle::None, &None)
+    }
+
+    fn build_face_with_underline<'a>(
+        &self,
+        env: &'a Env,
+        fg: &Color,
+        bg: &Color,
+        attrs: &CellAttrs,
+        underline_style: &UnderlineStyle,
+        underline_color: &Option<Color>,
+    ) -> Result<Value<'a>> {
         let mut props: Vec<Value> = Vec::with_capacity(16);
 
         if let Some(fg_val) = self.color_to_value(env, fg)? {
             props.push(env.intern(":foreground")?);
             props.push(fg_val);
+        } else if attrs.contains(CellAttrs::DIM) {
+            props.push(env.intern(":foreground")?);
+            props.push("#808080".into_lisp(env)?);
         }
 
         if let Some(bg_val) = self.color_to_value(env, bg)? {
@@ -1419,6 +1487,9 @@ impl BatchRenderer {
         if attrs.contains(CellAttrs::BOLD) {
             props.push(env.intern(":weight")?);
             props.push(env.intern("bold")?);
+        } else if attrs.contains(CellAttrs::DIM) {
+            props.push(env.intern(":weight")?);
+            props.push(env.intern("light")?);
         }
 
         if attrs.contains(CellAttrs::ITALIC) {
@@ -1426,9 +1497,41 @@ impl BatchRenderer {
             props.push(env.intern("italic")?);
         }
 
-        if attrs.contains(CellAttrs::UNDERLINE) {
+        if underline_style.is_underlined() || attrs.contains(CellAttrs::UNDERLINE) {
+            let style = if underline_style.is_underlined() {
+                *underline_style
+            } else {
+                UnderlineStyle::Single
+            };
             props.push(env.intern(":underline")?);
-            props.push(env.intern("t")?);
+            if style == UnderlineStyle::Single && underline_color.is_none() {
+                props.push(env.intern("t")?);
+            } else {
+                let mut ul_props: Vec<Value> = Vec::with_capacity(4);
+                if let Some(ref uc) = underline_color {
+                    if let Some(uc_val) = self.color_to_value(env, uc)? {
+                        ul_props.push(env.intern(":color")?);
+                        ul_props.push(uc_val);
+                    }
+                }
+                let style_sym = match style {
+                    UnderlineStyle::Single => Some("line"),
+                    UnderlineStyle::Double => Some("double-line"),
+                    UnderlineStyle::Curly => Some("wave"),
+                    UnderlineStyle::Dotted => Some("dots"),
+                    UnderlineStyle::Dashed => Some("dashes"),
+                    UnderlineStyle::None => None,
+                };
+                if let Some(style_sym) = style_sym {
+                    ul_props.push(env.intern(":style")?);
+                    ul_props.push(env.intern(style_sym)?);
+                }
+                if ul_props.is_empty() {
+                    props.push(env.intern("t")?);
+                } else {
+                    props.push(env.call("list", &ul_props)?);
+                }
+            }
         }
 
         if attrs.contains(CellAttrs::STRIKE) {
@@ -1481,12 +1584,16 @@ impl BatchRenderer {
 
         if let Some(fg_str) = Self::color_to_string_static(fg) {
             parts.push(format!(":foreground \"{}\"", fg_str));
+        } else if attrs.contains(CellAttrs::DIM) {
+            parts.push(":foreground \"#808080\"".to_string());
         }
         if let Some(bg_str) = Self::color_to_string_static(bg) {
             parts.push(format!(":background \"{}\"", bg_str));
         }
         if attrs.contains(CellAttrs::BOLD) {
             parts.push(":weight bold".to_string());
+        } else if attrs.contains(CellAttrs::DIM) {
+            parts.push(":weight light".to_string());
         }
         if attrs.contains(CellAttrs::ITALIC) {
             parts.push(":slant italic".to_string());

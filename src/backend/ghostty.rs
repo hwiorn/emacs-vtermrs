@@ -163,6 +163,9 @@ mod imp {
         if style.bold {
             attrs.insert(CellAttrs::BOLD);
         }
+        if style.faint {
+            attrs.insert(CellAttrs::DIM);
+        }
         if style.italic {
             attrs.insert(CellAttrs::ITALIC);
         }

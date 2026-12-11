@@ -130,6 +130,8 @@ mod imp {
             let mut flags = CellAttrs::empty();
             if attrs.intensity() == wezterm_term::Intensity::Bold {
                 flags.insert(CellAttrs::BOLD);
+            } else if attrs.intensity() == wezterm_term::Intensity::Half {
+                flags.insert(CellAttrs::DIM);
             }
             if attrs.italic() {
                 flags.insert(CellAttrs::ITALIC);

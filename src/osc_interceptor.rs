@@ -612,6 +612,7 @@ pub struct OscInterceptor {
     osc_payload: Vec<u8>,
     csi_params: Vec<u32>,
     csi_intermediate: Vec<u8>,
+    csi_raw: Vec<u8>,
     apc_payload: Vec<u8>,
     dcs_payload: Vec<u8>,
     passthrough: Vec<u8>,
@@ -646,6 +647,7 @@ impl OscInterceptor {
             osc_payload: Vec::with_capacity(65536),
             csi_params: Vec::with_capacity(16),
             csi_intermediate: Vec::with_capacity(4),
+            csi_raw: Vec::with_capacity(32),
             apc_payload: Vec::with_capacity(65536),
             dcs_payload: Vec::with_capacity(65536),
             passthrough: Vec::with_capacity(8192),
@@ -749,6 +751,7 @@ impl OscInterceptor {
                 self.state = ParserState::CsiEntry;
                 self.csi_params.clear();
                 self.csi_intermediate.clear();
+                self.csi_raw.clear();
             }
             b'_' => {
                 self.state = ParserState::ApcStart;
@@ -783,18 +786,22 @@ impl OscInterceptor {
     fn handle_csi_entry(&mut self, byte: u8) {
         match byte {
             b'0'..=b'9' => {
+                self.csi_raw.push(byte);
                 self.csi_params.push((byte - b'0') as u32);
                 self.state = ParserState::CsiParam;
             }
-            b';' => {
+            b';' | b':' => {
+                self.csi_raw.push(byte);
                 self.csi_params.push(0);
                 self.state = ParserState::CsiParam;
             }
             b'<' | b'=' | b'>' | b'?' => {
+                self.csi_raw.push(byte);
                 self.csi_intermediate.push(byte);
                 self.state = ParserState::CsiParam;
             }
             0x20..=0x2F => {
+                self.csi_raw.push(byte);
                 self.csi_intermediate.push(byte);
                 self.state = ParserState::CsiIntermediate;
             }
@@ -812,6 +819,7 @@ impl OscInterceptor {
     fn handle_csi_param(&mut self, byte: u8) {
         match byte {
             b'0'..=b'9' => {
+                self.csi_raw.push(byte);
                 if let Some(last) = self.csi_params.last_mut() {
                     *last = last.saturating_mul(10).saturating_add((byte - b'0') as u32);
                 } else {
@@ -819,9 +827,11 @@ impl OscInterceptor {
                 }
             }
             b';' | b':' => {
+                self.csi_raw.push(byte);
                 self.csi_params.push(0);
             }
             0x20..=0x2F => {
+                self.csi_raw.push(byte);
                 self.csi_intermediate.push(byte);
                 self.state = ParserState::CsiIntermediate;
             }
@@ -837,18 +847,15 @@ impl OscInterceptor {
     }
 
     fn handle_csi_intermediate(&mut self, byte: u8) {
-        match byte {
-            0x20..=0x2F => {
-                self.csi_intermediate.push(byte);
-            }
-            0x40..=0x7E => {
-                self.handle_csi_complete(byte);
-                self.state = ParserState::Ground;
-            }
-            _ => {
-                self.pass_through_csi(byte);
-                self.state = ParserState::Ground;
-            }
+        if (0x20..=0x2F).contains(&byte) {
+            self.csi_raw.push(byte);
+            self.csi_intermediate.push(byte);
+        } else if (0x40..=0x7E).contains(&byte) {
+            self.handle_csi_complete(byte);
+            self.state = ParserState::Ground;
+        } else {
+            self.pass_through_csi(byte);
+            self.state = ParserState::Ground;
         }
     }
 
@@ -1033,15 +1040,7 @@ impl OscInterceptor {
     fn pass_through_csi(&mut self, final_byte: u8) {
         self.passthrough.push(0x1B);
         self.passthrough.push(b'[');
-        self.passthrough.extend_from_slice(&self.csi_intermediate);
-        for (i, &param) in self.csi_params.iter().enumerate() {
-            if i > 0 {
-                self.passthrough.push(b';');
-            }
-            for c in param.to_string().bytes() {
-                self.passthrough.push(c);
-            }
-        }
+        self.passthrough.extend_from_slice(&self.csi_raw);
         self.passthrough.push(final_byte);
     }
 
@@ -4157,6 +4156,15 @@ mod tests {
                 .any(|e| matches!(e, TermEvent::CursorVisibilityChanged(false))),
             "DECTCEM ?25l must emit CursorVisibilityChanged(false)"
         );
+    }
+
+    #[test]
+    fn test_csi_verbatim_passthrough_preserves_colons_and_intermediates() {
+        let (mut interceptor, _rx) = make_interceptor_with_sender();
+        // Colon subparams (curly underline, ITU T.416 RGB fg & underline color) + DECSCUSR intermediate
+        let input = b"\x1b[4:3m\x1b[38:2::255:128:64m\x1b[58:2::255:85:85m\x1b[2 q\x1b[;5H";
+        let output = interceptor.process(input);
+        assert_eq!(output, input);
     }
 
     #[test]

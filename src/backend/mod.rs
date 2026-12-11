@@ -230,6 +230,7 @@ bitflags! {
         const BLINK     = 0b00001000;
         const REVERSE   = 0b00010000;
         const STRIKE    = 0b00100000;
+        const DIM       = 0b01000000;
     }
 }
 

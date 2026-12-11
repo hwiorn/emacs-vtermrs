@@ -378,5 +378,62 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
             (let ((f (vtermrs-ref--face-at (match-beginning 0))))
               (should (plist-get f :inverse-video)))))))))
 
+;;; 16. SGR 2 Dim/Faint Rendering (Claude Code / Codex / Agy / zsh-autosuggestions)
+(ert-deftest vtermrs-ref-sgr-dim-faint ()
+  "Ref test: SGR 2 (dim/faint) renders :weight light and dimmed foreground on ghostty/wezterm/alacritty."
+  (dolist (b '(ghostty wezterm alacritty))
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input term "\033[H\033[2mDIM-HINT\033[0m NORMAL")
+          (vtermrs--redraw term)
+          (goto-char (point-min))
+          (should (search-forward "DIM-HINT" nil t))
+          (let ((f (vtermrs-ref--face-at (match-beginning 0))))
+            (should (eq (plist-get f :weight) 'light))
+            (should (equal (upcase (plist-get f :foreground)) "#808080"))))))))
+
+;;; 17. Normal-Screen Curly Underline & Underline Color (Neovim/Vim/Claude LSP diagnostics)
+(ert-deftest vtermrs-ref-normal-screen-curly-underline-color ()
+  "Ref test: Curly underline (SGR 4:3) + underline color (SGR 58;2) render on normal screen."
+  (dolist (b '(ghostty wezterm alacritty))
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil))
+              (inhibit-read-only t))
+          ;; Initial render so subsequent update takes normal-screen text-property path
+          (vtermrs--write-input term "\033[Hinit\r\n")
+          (vtermrs--redraw term)
+          (vtermrs--write-input term "\033[2;1H\033[4:3m\033[58;2;255;85;85mDIAG\033[0m")
+          (vtermrs--redraw term)
+          (goto-char (point-min))
+          (should (search-forward "DIAG" nil t))
+          (let* ((f (vtermrs-ref--face-at (match-beginning 0)))
+                 (ul (plist-get f :underline)))
+            (should (listp ul))
+            (should (eq (plist-get ul :style) 'wave))
+            (should (equal (upcase (plist-get ul :color)) "#FF5555"))))))))
+
+;;; 18. Shift+Return Multi-Line Input for Claude Code / Codex / Agy
+(ert-deftest vtermrs-ref-shift-return-binding ()
+  "Ref test: Shift+Return sends CSI u \\e[13;2u under Kitty keyboard and \\e\\r otherwise."
+  (should (eq (lookup-key vtermrs-mode-map [S-return]) #'vtermrs-send-shift-return))
+  (let ((sent nil)
+        (vtermrs--term 'dummy-term))
+    (cl-letf (((symbol-function 'vtermrs-send-string)
+               (lambda (s) (push s sent)))
+              ((symbol-function 'vtermrs--get-kitty-keyboard-flags)
+               (lambda (_term) 1)))
+      (vtermrs-send-shift-return)
+      (should (equal (car sent) "\e[13;2u")))
+    (setq sent nil)
+    (cl-letf (((symbol-function 'vtermrs-send-string)
+               (lambda (s) (push s sent)))
+              ((symbol-function 'vtermrs--get-kitty-keyboard-flags)
+               (lambda (_term) 0)))
+      (vtermrs-send-shift-return)
+      (should (equal (car sent) "\e\r")))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

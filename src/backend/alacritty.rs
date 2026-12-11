@@ -147,6 +147,9 @@ mod imp {
             if flags.contains(Flags::BOLD) {
                 attrs.insert(CellAttrs::BOLD);
             }
+            if flags.contains(Flags::DIM) {
+                attrs.insert(CellAttrs::DIM);
+            }
             if flags.contains(Flags::ITALIC) {
                 attrs.insert(CellAttrs::ITALIC);
             }
