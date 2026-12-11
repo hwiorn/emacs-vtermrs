@@ -31,6 +31,8 @@ With prefix ARG, prompt for shell command."
 (defalias 'vterm-send-key 'vtermrs-send-key)
 (defalias 'vterm-send-string 'vtermrs-send-string)
 (defalias 'vterm-send-return 'vtermrs-send-return)
+(defalias 'vterm-copy-mode 'vtermrs-copy-mode)
+(defalias 'vterm-copy-mode-done 'vtermrs-copy-mode-done)
 
 ;; Compatibility bindings for vterm--* helpers (used in benchmarks/tests)
 (unless (fboundp 'vterm--new)

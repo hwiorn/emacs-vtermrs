@@ -1014,6 +1014,7 @@ Returns non-nil if successful."
   (setq vtermrs--render-timer nil)
   (when (and vtermrs--render-pending
              vtermrs--term
+             (not (bound-and-true-p vtermrs-copy-mode))
              (buffer-live-p (current-buffer)))
     (setq vtermrs--render-pending nil
           vtermrs--last-render-time (float-time))
@@ -1331,6 +1332,7 @@ These keys will not be sent to the terminal."
     (define-key map (kbd "C-c C-y")             #'vtermrs--self-insert)
     (define-key map (kbd "C-c C-g")             #'vtermrs--self-insert)
     (define-key map (kbd "C-c C-u")             #'vtermrs--self-insert)
+    (define-key map (kbd "C-c C-t")             #'vtermrs-copy-mode)
     (define-key map (kbd "C-c C-l")             #'vtermrs-clear-scrollback)
     (define-key map (kbd "C-l")                 #'vtermrs-clear)
     ;; Mouse events
@@ -1399,6 +1401,38 @@ These keys will not be sent to the terminal."
           (when (and output (stringp output) vtermrs--process)
             (process-send-string vtermrs--process output)))
         (vtermrs-send-key "<end_paste>"))))))
+
+(defvar vtermrs-copy-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "C-c C-t") #'vtermrs-copy-mode)
+    (define-key map (kbd "RET") #'vtermrs-copy-mode-done)
+    (define-key map [return] #'vtermrs-copy-mode-done)
+    (define-key map (kbd "q") #'vtermrs-copy-mode)
+    map)
+  "Keymap for `vtermrs-copy-mode'.")
+
+;;;###autoload
+(define-minor-mode vtermrs-copy-mode
+  "Toggle `vtermrs-copy-mode' to freeze terminal output for navigation and copying."
+  :lighter " VTermRS-Copy"
+  :keymap vtermrs-copy-mode-map
+  (if vtermrs-copy-mode
+      (progn
+        (setq-local cursor-type (or vtermrs--cursor-shape 'box))
+        (use-local-map vtermrs-copy-mode-map))
+    (use-local-map vtermrs-mode-map)
+    (when (and vtermrs--term (buffer-live-p (current-buffer)))
+      (setq vtermrs--render-pending t)
+      (vtermrs--do-render))))
+
+(defun vtermrs-copy-mode-done (arg)
+  "Copy active region (if any) and exit `vtermrs-copy-mode'.
+With prefix ARG, keep the region without copying."
+  (interactive "P")
+  (when (and (use-region-p) (not arg))
+    (kill-ring-save (region-beginning) (region-end)))
+  (deactivate-mark)
+  (vtermrs-copy-mode -1))
 
 (define-derived-mode vtermrs-mode fundamental-mode "VTermRS"
   "Major mode for vtermrs terminal emulator."

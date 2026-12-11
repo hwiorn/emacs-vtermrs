@@ -338,6 +338,22 @@ impl BatchRenderer {
         let cols = backend.get_cols();
         let cursor = backend.get_cursor();
 
+        // Detect if the user is scrolled up reading scrollback so we preserve point
+        // and don't yank their viewport back to the bottom on streaming output.
+        let mut user_scrolled_up = false;
+        let mut saved_point: i64 = 1;
+        if self.initialized && !self.alt_screen && self.sb_current > 0 {
+            let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
+            if win.is_not_nil() {
+                saved_point = env.call("point", [])?.into_rust()?;
+                let win_start: i64 = env.call("window-start", [win])?.into_rust()?;
+                self.goto_line(env, self.sb_current + 1)?;
+                let screen_start_before: i64 = env.call("point", [])?.into_rust()?;
+                user_scrolled_up = win_start < screen_start_before;
+                env.call("goto-char", [saved_point.into_lisp(env)?])?;
+            }
+        }
+
         let just_initialized = if !self.initialized {
             self.initialized = true;
             if !self.alt_screen && !scrollback.is_empty() {
@@ -379,7 +395,12 @@ impl BatchRenderer {
                 )?;
             }
         }
-        self.adjust_cursor(env, cursor)?;
+        if user_scrolled_up {
+            let pmax: i64 = env.call("point-max", [])?.into_rust()?;
+            env.call("goto-char", [saved_point.clamp(1, pmax).into_lisp(env)?])?;
+        } else {
+            self.adjust_cursor(env, cursor)?;
+        }
         self.last_cursor = cursor;
 
         Ok(())

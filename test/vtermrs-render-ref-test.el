@@ -499,5 +499,31 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
       (vtermrs--handle-clipboard-set 'clipboard "한글 클립보드 OK")
       (should (equal (car kill-ring) "한글 클립보드 OK")))))
 
+;;; 25. Copy Mode Freezes Redraws & Flushes Pending Output on Exit
+(ert-deftest vtermrs-ref-copy-mode-freezes-and-resumes ()
+  "Ref test: `vtermrs-copy-mode' pauses redraws while active and flushes on exit."
+  (let ((vtermrs-backend 'ghostty))
+    (with-temp-buffer
+      (let ((term (vtermrs--new 6 40 50 nil nil nil nil nil))
+            (vtermrs--term nil)
+            (vtermrs--render-pending nil)
+            (inhibit-read-only t))
+        (setq vtermrs--term term)
+        (vtermrs--write-input term "\033[HBEFORE-COPY")
+        (vtermrs--redraw term)
+        (should (string-match-p "BEFORE-COPY" (buffer-string)))
+        ;; Enter copy mode -> new output must NOT overwrite frozen buffer
+        (vtermrs-copy-mode 1)
+        (should vtermrs-copy-mode)
+        (vtermrs--write-input term "\033[HAFTER-COPY")
+        (setq vtermrs--render-pending t)
+        (vtermrs--do-render)
+        (should (string-match-p "BEFORE-COPY" (buffer-string)))
+        (should-not (string-match-p "AFTER-COPY" (buffer-string)))
+        ;; Exit copy mode -> pending output flushes immediately
+        (vtermrs-copy-mode -1)
+        (should-not vtermrs-copy-mode)
+        (should (string-match-p "AFTER-COPY" (buffer-string)))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here
