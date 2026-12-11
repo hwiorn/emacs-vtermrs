@@ -1549,6 +1549,7 @@ With prefix ARG, keep the region without copying."
   ;; Keep terminal grid strictly left-aligned for Arabic/Hebrew RTL lines and
   ;; prevent BiDi Paired Brackets Algorithm from mirroring TUI box brackets.
   (setq-local bidi-paragraph-direction 'left-to-right)
+  (setq-local vtermrs--kitty-images (make-hash-table :test 'equal))
   (setq-local bidi-inhibit-bpa t)
   ;; Disable automatic fontification
   (setq-local font-lock-defaults '(nil t))
@@ -2773,13 +2774,19 @@ DATA can be a string or a list of bytes."
 
 (defun vtermrs--cleanup-temp-images ()
   "Clean up temporary image files stored in vtermrs--kitty-images."
-  (when (hash-table-p vtermrs--kitty-images)
+  (when (and (hash-table-p vtermrs--kitty-images)
+             (not (eq vtermrs--kitty-images (default-value 'vtermrs--kitty-images))))
     (maphash
      (lambda (_id stored)
-       (when (and (stringp stored)
-                  (file-exists-p stored)
-                  (string-prefix-p (temporary-file-directory) stored))
-         (ignore-errors (delete-file stored))))
+       (let ((path (cond
+                    ((and (consp stored) (eq (car stored) 'file)) (cdr stored))
+                    ((stringp stored) stored)
+                    (t nil))))
+         (when (and (stringp path)
+                    (not (string-match-p "\0" path))
+                    (file-exists-p path)
+                    (string-prefix-p (temporary-file-directory) path))
+           (ignore-errors (delete-file path)))))
      vtermrs--kitty-images)
     (clrhash vtermrs--kitty-images)))
 
@@ -3205,10 +3212,15 @@ while still decoding UTF-8 percent-encoded paths if needed."
     (setq-local frame-title-format name)))
 
 (defun vtermrs--handle-window-title-changed (title)
-  "Handle window title change to TITLE (OSC 2)."
-  (when title
-    (setq vtermrs--title title)
-    (rename-buffer (format "*vtermrs: %s*" title) t)))
+  "Handle window title change to TITLE (OSC 2).
+Strips control characters and avoids ugly empty-title buffer names."
+  (when (stringp title)
+    (let ((clean (replace-regexp-in-string "[\x00-\x1f\x7f]+" "" title)))
+      (setq vtermrs--title clean)
+      (rename-buffer (if (string-empty-p clean)
+                         "*vtermrs*"
+                       (format "*vtermrs: %s*" clean))
+                     t))))
 
 (defvar-local vtermrs--custom-palette nil
   "Buffer-local 256-entry OSC 4 color palette overrides (lazily allocated per buffer).")
@@ -3520,7 +3532,11 @@ SOURCE-TYPE is one of: \"inline\" (base64 data), \"file\" (file path),
     (condition-case err
         (let* ((data (base64-decode-string data-b64))
                (dir vtermrs-image-directory)
-               (file-path (expand-file-name (or name "download") dir)))
+               (safe-name (let ((base (file-name-nondirectory (or name "download"))))
+                            (if (or (string-empty-p base) (member base '("." "..")))
+                                "download"
+                              base)))
+               (file-path (expand-file-name safe-name dir)))
           (vtermrs--ensure-directory dir)
           (with-temp-file file-path
             (set-buffer-multibyte nil)
@@ -3541,8 +3557,12 @@ SOURCE-TYPE is one of: \"inline\" (base64 data), \"file\" (file path),
                       ("audio/ogg" ".ogg")
                       (_ ".audio")))
                (dir vtermrs-audio-directory)
+               (safe-name (let ((base (file-name-nondirectory (or name "audio"))))
+                            (if (or (string-empty-p base) (member base '("." "..")))
+                                "audio"
+                              base)))
                (file-path (expand-file-name
-                           (concat (or name "audio") ext) dir)))
+                           (concat safe-name ext) dir)))
           (vtermrs--ensure-directory dir)
           (with-temp-file file-path
             (set-buffer-multibyte nil)
@@ -3564,7 +3584,15 @@ SOURCE-TYPE is one of: \"inline\" (base64 data), \"file\" (file path),
     (message "vtermrs: No audio player found")))
 
 (defvar-local vtermrs--kitty-images (make-hash-table :test 'equal)
-  "Hash table of Kitty images by ID.")
+  "Buffer-local hash table of Kitty images by ID (copy-on-write per buffer).
+Each value is a tagged cons cell: `(data . BYTES)' or `(file . PATH)'.")
+
+(defun vtermrs--ensure-kitty-images ()
+  "Ensure buffer-local `vtermrs--kitty-images' hash table is isolated per buffer."
+  (when (or (not (hash-table-p vtermrs--kitty-images))
+            (eq vtermrs--kitty-images (default-value 'vtermrs--kitty-images)))
+    (setq vtermrs--kitty-images (make-hash-table :test 'equal)))
+  vtermrs--kitty-images)
 
 (defun vtermrs--handle-kitty-image (action format source-type source-data width height id)
   "Handle Kitty graphics protocol image.
@@ -3584,25 +3612,32 @@ WIDTH and HEIGHT are dimensions, ID is image id."
                      (_ nil)))
              (file-path (when (string= source-type "file") source-data))
              (max-w (or width (window-body-width nil t)))
-             (max-h (or height (/ (window-body-height nil t) 2))))
+             (max-h (or height (/ (window-body-height nil t) 2)))
+             (table (vtermrs--ensure-kitty-images)))
         (pcase action
           ("Transmit"
-           (when (or data file-path)
-             (puthash (or id 0) (or data file-path) vtermrs--kitty-images)))
+           (cond
+            (data (puthash (or id 0) (cons 'data data) table))
+            (file-path (puthash (or id 0) (cons 'file file-path) table))))
           ("TransmitAndDisplay"
            (vtermrs--kitty-display-image data file-path max-w max-h id t))
           ("Display"
-           (let ((stored (gethash (or id 0) vtermrs--kitty-images)))
+           (let ((stored (gethash (or id 0) table)))
              (when stored
-               (if (stringp stored)
-                   (vtermrs--kitty-display-image nil stored max-w max-h id nil)
-                 (vtermrs--kitty-display-image stored nil max-w max-h id nil)))))
+               (pcase stored
+                 (`(file . ,p) (vtermrs--kitty-display-image nil p max-w max-h id nil))
+                 (`(data . ,d) (vtermrs--kitty-display-image d nil max-w max-h id nil))
+                 ((pred stringp) (vtermrs--kitty-display-image nil stored max-w max-h id nil))))))
           ("Delete"
-           (let ((stored (gethash (or id 0) vtermrs--kitty-images)))
-             (when (and stored (stringp stored) (file-exists-p stored)
-                        (string-prefix-p (temporary-file-directory) stored))
-               (delete-file stored))
-             (remhash (or id 0) vtermrs--kitty-images)))
+           (let* ((stored (gethash (or id 0) table))
+                  (path (when (and (consp stored) (eq (car stored) 'file))
+                          (cdr stored))))
+             (when (and (stringp path)
+                        (not (string-match-p "\0" path))
+                        (file-exists-p path)
+                        (string-prefix-p (temporary-file-directory) path))
+               (ignore-errors (delete-file path)))
+             (remhash (or id 0) table)))
           (_
            (vtermrs--kitty-display-image data file-path max-w max-h id nil))))))))
 
@@ -3621,8 +3656,12 @@ If STORE-P is non-nil, store the image data in the hash table."
                                                :max-height max-h)))))
           (when image
             (when store-p
-              (puthash (or id 0) (or data file-path) vtermrs--kitty-images))
-            (let ((inhibit-read-only t))
+              (let ((table (vtermrs--ensure-kitty-images)))
+                (cond
+                 (data (puthash (or id 0) (cons 'data data) table))
+                 (file-path (puthash (or id 0) (cons 'file file-path) table)))))
+            (let ((inhibit-read-only t)
+                  (inhibit-modification-hooks t))
               (goto-char (point-max))
               (insert-image image (format "[kitty:%d]" (or id 0)))
               (insert "\n")

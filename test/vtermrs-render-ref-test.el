@@ -4877,5 +4877,82 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
         (vtermrs--handle-events (vtermrs--poll-events term))
         (should (null (aref vtermrs--custom-palette 200)))))))
 
+;;; ============================================================
+;;; Wave 32: Kitty Image Isolation/Tagging, Audio Path Traversal & Title Sanitization (#242-#245)
+;;; ============================================================
+
+;;; 242. Kitty Image Isolation: Buffer-Local Hash Table Never Leaks Between Buffers
+(ert-deftest vtermrs-ref-kitty-images-buffer-local-isolation ()
+  "Ref test: Storing/cleaning Kitty images in buffer A never affects buffer B."
+  (let ((buf-a (generate-new-buffer " *vtermrs-kitty-a*"))
+        (buf-b (generate-new-buffer " *vtermrs-kitty-b*"))
+        (vtermrs-enable-inline-images t))
+    (unwind-protect
+        (progn
+          (with-current-buffer buf-a
+            (vtermrs--handle-kitty-image "Transmit" "png" "inline" "QUFB" 10 10 42)
+            (should (equal (gethash 42 vtermrs--kitty-images) (cons 'data "AAA"))))
+          (with-current-buffer buf-b
+            (should (or (null vtermrs--kitty-images)
+                        (null (gethash 42 vtermrs--kitty-images))))
+            (vtermrs--handle-kitty-image "Transmit" "png" "inline" "QkJC" 10 10 42)
+            (should (equal (gethash 42 vtermrs--kitty-images) (cons 'data "BBB"))))
+          ;; Cleaning buffer A must not wipe buffer B's image
+          (with-current-buffer buf-a
+            (vtermrs--cleanup-temp-images))
+          (with-current-buffer buf-b
+            (should (equal (gethash 42 vtermrs--kitty-images) (cons 'data "BBB")))))
+      (kill-buffer buf-a)
+      (kill-buffer buf-b))))
+
+;;; 243. Kitty Image Tagging: Inline Binary Data Dispatched as Data (Not File Path) & Safe Delete
+(ert-deftest vtermrs-ref-kitty-image-inline-data-vs-file-tag ()
+  "Ref test: Kitty Display passes inline bytes as DATA (not file-path) and Delete handles NUL bytes safely."
+  (let ((vtermrs-enable-inline-images t)
+        (seen-data nil)
+        (seen-file nil))
+    (with-temp-buffer
+      ;; Base64 of "\x89PNG\x00\x01" (contains NUL byte!)
+      (let ((b64 (base64-encode-string "\211PNG\0\1" t)))
+        (vtermrs--handle-kitty-image "Transmit" "png" "inline" b64 16 16 7)
+        (cl-letf (((symbol-function 'vtermrs--kitty-display-image)
+                   (lambda (d f _w _h _id _store)
+                     (setq seen-data d seen-file f))))
+          (vtermrs--handle-kitty-image "Display" "png" "inline" "" 16 16 7))
+        (should (equal seen-data "\211PNG\0\1"))
+        (should (null seen-file))
+        ;; Delete must not call file-exists-p on raw binary containing NUL byte
+        (vtermrs--handle-kitty-image "Delete" "png" "inline" "" nil nil 7)
+        (should (null (gethash 7 vtermrs--kitty-images)))))))
+
+;;; 244. Security: OSC 1337 Audio & File Transfer Names Sanitized Against Path Traversal
+(ert-deftest vtermrs-ref-audio-file-path-traversal-blocked ()
+  "Ref test: Audio and file transfer handlers strip directory traversal components from name."
+  (let* ((tmp-dir (make-temp-file "vtermrs-audio-" t))
+         (vtermrs-audio-directory tmp-dir)
+         (vtermrs-image-directory tmp-dir)
+         (vtermrs-enable-audio t)
+         (vtermrs-enable-file-transfer t))
+    (unwind-protect
+        (with-temp-buffer
+          (vtermrs--handle-audio-data "../../evil_clip" (base64-encode-string "RIFF" t) "audio/wav")
+          (should (file-exists-p (expand-file-name "evil_clip.wav" tmp-dir)))
+          (should-not (file-exists-p (expand-file-name "../../evil_clip.wav" tmp-dir)))
+          (vtermrs--handle-file-transfer "../../evil.txt" (base64-encode-string "DATA" t) 4 nil)
+          (should (file-exists-p (expand-file-name "evil.txt" tmp-dir)))
+          (should-not (file-exists-p (expand-file-name "../../evil.txt" tmp-dir))))
+      (ignore-errors (delete-directory tmp-dir t)))))
+
+;;; 245. Title Sanitization: OSC 2 Strips Control Chars & Handles Empty Title Cleanly
+(ert-deftest vtermrs-ref-osc2-title-sanitization-and-empty ()
+  "Ref test: vtermrs--handle-window-title-changed strips control chars and handles empty title."
+  (with-temp-buffer
+    (vtermrs--handle-window-title-changed "hello\n\r\t\x07world")
+    (should (equal vtermrs--title "helloworld"))
+    (should (string-prefix-p "*vtermrs: helloworld*" (buffer-name)))
+    (vtermrs--handle-window-title-changed "")
+    (should (equal vtermrs--title ""))
+    (should (string-prefix-p "*vtermrs*" (buffer-name)))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here
