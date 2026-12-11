@@ -585,7 +585,7 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
 ;;; 29. ITU T.416 Colon-Separated TrueColor (38:2::R:G:B & 48:2::R:G:B)
 (ert-deftest vtermrs-ref-itu-colon-truecolor ()
   "Ref test: ITU T.416 colon-separated RGB fg/bg (used by Neovim/Vim/btop) renders exact hex."
-  (dolist (b '(ghostty wezterm alacritty))
+  (dolist (b vtermrs-ref--backends)
     (let ((vtermrs-backend b))
       (with-temp-buffer
         (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil))
@@ -638,7 +638,7 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
 ;;; 32. Split CSI Sequence Across Two PTY Chunks
 (ert-deftest vtermrs-ref-split-csi-across-chunks ()
   "Ref test: Colon-SGR CSI split mid-sequence across two write-input chunks still renders exact RGB."
-  (dolist (b '(ghostty wezterm alacritty))
+  (dolist (b vtermrs-ref--backends)
     (let ((vtermrs-backend b))
       (with-temp-buffer
         (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil))
@@ -671,6 +671,409 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
           (should (string-match-p "zstd-row-0001" txt))
           (should (string-match-p "zstd-row-1400" txt))
           (should-not (string-match-p "^ALT$" txt)))))))
+
+;;; 34. macOS NFD Hangul (6 Jamo -> 2 Syllables) + Following RGB Face Alignment
+(ert-deftest vtermrs-ref-nfd-hangul-face-alignment ()
+  "Ref test: NFD decomposed Hangul (한글 = 6 Jamo) followed by RGB text keeps exact face alignment."
+  (dolist (b '(ghostty wezterm alacritty))
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input term "\033[Hinit\r\n")
+          (vtermrs--redraw term)
+          ;; NFD "한글": U+1112 U+1161 U+11AB U+1100 U+1173 U+11AF
+          (vtermrs--write-input
+           term
+           "\033[2;1H\u1112\u1161\u11ab\u1100\u1173\u11af\033[38;2;0;200;100mGREEN\033[0m")
+          (vtermrs--redraw term)
+          (goto-char (point-min))
+          (should (search-forward "GREEN" nil t))
+          (let ((f-first (vtermrs-ref--face-at (match-beginning 0)))
+                (f-last (vtermrs-ref--face-at (1- (match-end 0)))))
+            (should (equal (upcase (or (plist-get f-first :foreground) "")) "#00C864"))
+            (should (equal (upcase (or (plist-get f-last :foreground) "")) "#00C864"))))))))
+
+;;; 35. Bright ANSI Colors (SGR 90-97 fg & 100-107 bg)
+(ert-deftest vtermrs-ref-sgr-bright-colors-90-107 ()
+  "Ref test: Bright ANSI fg (91) and bg (104) map to palette indices 9 and 12 across all 4 backends."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input term "\033[H\033[91;104mBRIGHT\033[0m")
+          (vtermrs--redraw term)
+          (goto-char (point-min))
+          (should (search-forward "BRIGHT" nil t))
+          (let ((f (vtermrs-ref--face-at (match-beginning 0))))
+            (should (equal (upcase (or (plist-get f :foreground) "")) "#D54E53"))
+            (should (equal (upcase (or (plist-get f :background) "")) "#7AA6DA"))))))))
+
+;;; 36. Wide CJK Character Wrapping at Last Column (10-col grid, 9 ASCII + wide '한' + 'Z')
+(ert-deftest vtermrs-ref-wide-char-last-column-wrap ()
+  "Ref test: Wide char at last column wraps cleanly to next row without dropping characters."
+  (dolist (b vtermrs-ref--backends)
+    (let* ((res (vtermrs-ref--render-stream b 4 10 (list "\033[1;1H123456789한Z")))
+           (rows (plist-get res :rows)))
+      (if (eq b 'wezterm)
+          ;; Known upstream tattoy-wezterm-term behavior (performer.rs): places a
+          ;; double-width glyph at col N-1 and sets wrap_next for the following glyph.
+          ;; Verify zero characters are dropped.
+          (progn
+            (should (equal (nth 0 rows) "123456789한"))
+            (should (equal (nth 1 rows) "Z")))
+        (should (equal (nth 0 rows) "123456789"))
+        (should (equal (nth 1 rows) "한Z"))))))
+
+;;; 37. SU (CSI S) and SD (CSI T) Inside DECSTBM Scroll Region
+(ert-deftest vtermrs-ref-su-sd-inside-decstbm ()
+  "Ref test: CSI S (scroll up) and CSI T (scroll down) respect DECSTBM margins on all 4 backends."
+  (let ((stream (list
+                 "\033[1;1HHEAD\r\nR1\r\nR2\r\nR3\r\nR4\r\nFOOT"
+                 "\033[2;5r"     ; Margins: rows 2..5 (0-based 1..4)
+                 "\033[1S"       ; Scroll up 1 -> R2, R3, R4, ""
+                 "\033[1T")))    ; Scroll down 1 -> "", R2, R3, R4
+    (dolist (b vtermrs-ref--backends)
+      (let* ((res (vtermrs-ref--render-stream b 6 20 stream))
+             (rows (plist-get res :rows)))
+        (should (equal (nth 0 rows) "HEAD"))
+        (should (equal (nth 1 rows) ""))
+        (should (equal (nth 2 rows) "R2"))
+        (should (equal (nth 3 rows) "R3"))
+        (should (equal (nth 4 rows) "R4"))
+        (should (equal (nth 5 rows) "FOOT"))))))
+
+;;; 38. EL (CSI 0/1/2 K) and ED (CSI 0/1 J) Erase Modes
+(ert-deftest vtermrs-ref-el-and-ed-erase-modes ()
+  "Ref test: EL 0/1/2 and ED 0/1 erase the exact expected regions across all 4 backends."
+  (let ((stream (list
+                 "\033[1;1HAAAAABBBBB\r\nCCCCCDDDDD\r\nEEEEEFFFFF\r\nGGGGGHHHHH"
+                 "\033[1;6H\033[0K"    ; EL 0 -> "AAAAA"
+                 "\033[2;5H\033[1K"    ; EL 1 -> "     DDDDD"
+                 "\033[3;3H\033[2K"    ; EL 2 -> ""
+                 "\033[4;6H\033[0J"))) ; ED 0 -> "GGGGG"
+    (dolist (b vtermrs-ref--backends)
+      (let* ((res (vtermrs-ref--render-stream b 5 20 stream))
+             (rows (plist-get res :rows)))
+        (should (equal (nth 0 rows) "AAAAA"))
+        (should (equal (nth 1 rows) "     DDDDD"))
+        (should (equal (nth 2 rows) ""))
+        (should (equal (nth 3 rows) "GGGGG"))))))
+
+;;; 39. REP (CSI n b — Repeat Preceding Graphic Char, used by ncurses/vim/htop with xterm-256color)
+(ert-deftest vtermrs-ref-rep-csi-b ()
+  "Ref test: REP (CSI 9 b after '-') produces 10 dashes across all 4 backends."
+  (dolist (b vtermrs-ref--backends)
+    (let* ((res (vtermrs-ref--render-stream b 4 30 (list "\033[1;1H-\033[9bX")))
+           (row0 (nth 0 (plist-get res :rows))))
+      (should (equal row0 "----------X")))))
+
+;;; 40. Resize Inside Alt-Screen Then Exit Restores Scrollback Cleanly
+(ert-deftest vtermrs-ref-resize-inside-alt-screen-and-exit ()
+  "Ref test: Resizing while inside ?1049h alt-screen and then exiting ?1049l preserves scrollback."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 6 40 200 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input
+           term
+           (mapconcat (lambda (i) (format "SB-%02d" i)) (number-sequence 1 15) "\r\n"))
+          (vtermrs--redraw term)
+          ;; Enter alt screen, resize to 8x50, draw, then exit alt screen
+          (vtermrs--write-input term "\033[?1049h\033[HALT-RESIZED")
+          (vtermrs--redraw term)
+          (vtermrs--set-size term 8 50)
+          (vtermrs--redraw term)
+          (vtermrs--write-input term "\033[?1049l")
+          (vtermrs--redraw term)
+          (let ((txt (buffer-string)))
+            (should (string-match-p "SB-01" txt))
+            (should (string-match-p "SB-15" txt))
+            (should-not (string-match-p "ALT-RESIZED" txt))))))))
+
+;;; 41. DECOM (Origin Mode ?6h/?6l) with DECSTBM
+(ert-deftest vtermrs-ref-decom-origin-mode ()
+  "Ref test: CSI ?6h makes CUP 1;1H relative to DECSTBM top margin, ?6l restores absolute origin."
+  (let ((stream (list
+                 "\033[1;1HTOP\r\nR2\r\nR3\r\nR4\r\nR5\r\nBOT"
+                 "\033[3;5r"        ; Margins rows 3..5 (0-based 2..4)
+                 "\033[?6h"         ; Enable DECOM (origin mode)
+                 "\033[1;1HORIG"    ; Must write at row 3 (0-based 2)
+                 "\033[?6l"         ; Disable DECOM
+                 "\033[1;1HABS")))  ; Must write at row 1 (0-based 0)
+    (dolist (b vtermrs-ref--backends)
+      (let* ((res (vtermrs-ref--render-stream b 6 20 stream))
+             (rows (plist-get res :rows)))
+        (should (equal (nth 0 rows) "ABS"))
+        (should (equal (nth 1 rows) "R2"))
+        (should (equal (nth 2 rows) "ORIG"))
+        (should (equal (nth 5 rows) "BOT"))))))
+
+;;; 42. Selective SGR Attribute Reset (22/23/24/27/29/39/49)
+(ert-deftest vtermrs-ref-selective-sgr-reset ()
+  "Ref test: SGR 22/23/24/27/29/39/49 clear only their specific attribute, preserving others."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 6 60 100 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input
+           term
+           (concat
+            "\033[H"
+            "\033[1;3;4;7;9;38;2;255;0;0;48;2;0;0;255mALL"
+            "\033[22mNOBOLD"
+            "\033[23mNOITAL"
+            "\033[24mNOUL"
+            "\033[27mNOREV"
+            "\033[29mNOSTR"
+            "\033[39mDEFFG"
+            "\033[49mDEFBG"
+            "\033[0m"))
+          (vtermrs--redraw term)
+          (goto-char (point-min))
+          (should (search-forward "ALL" nil t))
+          (let ((f (vtermrs-ref--face-at (match-beginning 0))))
+            (should (eq (plist-get f :weight) 'bold))
+            (should (eq (plist-get f :slant) 'italic))
+            (should (plist-get f :underline))
+            (should (eq (plist-get f :strike-through) t))
+            (should (eq (plist-get f :inverse-video) t))
+            (should (equal (downcase (or (plist-get f :foreground) "")) "#ff0000"))
+            (should (equal (downcase (or (plist-get f :background) "")) "#0000ff")))
+          (should (search-forward "NOBOLD" nil t))
+          (let ((f (vtermrs-ref--face-at (match-beginning 0))))
+            (should-not (eq (plist-get f :weight) 'bold))
+            (should (eq (plist-get f :slant) 'italic)))
+          (should (search-forward "NOITAL" nil t))
+          (let ((f (vtermrs-ref--face-at (match-beginning 0))))
+            (should-not (eq (plist-get f :slant) 'italic))
+            (should (plist-get f :underline)))
+          (should (search-forward "NOUL" nil t))
+          (let ((f (vtermrs-ref--face-at (match-beginning 0))))
+            (should-not (plist-get f :underline))
+            (should (eq (plist-get f :strike-through) t)))
+          (should (search-forward "NOREV" nil t))
+          (let ((f (vtermrs-ref--face-at (match-beginning 0))))
+            (should-not (plist-get f :inverse-video))
+            (should (equal (downcase (or (plist-get f :foreground) "")) "#ff0000"))
+            (should (equal (downcase (or (plist-get f :background) "")) "#0000ff")))
+          (should (search-forward "NOSTR" nil t))
+          (let ((f (vtermrs-ref--face-at (match-beginning 0))))
+            (should-not (eq (plist-get f :strike-through) t))
+            (should (equal (downcase (or (plist-get f :foreground) "")) "#ff0000")))
+          (should (search-forward "DEFFG" nil t))
+          (let ((f (vtermrs-ref--face-at (match-beginning 0))))
+            (should-not (equal (downcase (or (plist-get f :foreground) "")) "#ff0000"))
+            (should (equal (downcase (or (plist-get f :background) "")) "#0000ff")))
+          (should (search-forward "DEFBG" nil t))
+          (let ((f (vtermrs-ref--face-at (match-beginning 0))))
+            (should-not (equal (downcase (or (plist-get f :background) "")) "#0000ff"))))))))
+
+;;; 43. Wide CJK Character Half-Overwrite (splitting a wide char cleanly clears its twin cell)
+(ert-deftest vtermrs-ref-wide-char-half-overwrite ()
+  "Ref test: Overwriting the first or second column of a CJK wide char clears its other half."
+  (dolist (b vtermrs-ref--backends)
+    (let* ((res (vtermrs-ref--render-stream
+                 b 4 20
+                 (list "\033[1;1H가나다"
+                       "\033[1;2HX"      ; Overwrite 2nd half of '가' -> " X나다"
+                       "\033[2;1H가나다"
+                       "\033[2;1HY")))   ; Overwrite 1st half of '가' -> "Y 나다"
+           (rows (plist-get res :rows)))
+      (should (equal (nth 0 rows) " X나다"))
+      (should (equal (nth 1 rows) "Y 나다")))))
+
+;;; 44. ICH (CSI @) and DCH (CSI P) Line Editing
+(ert-deftest vtermrs-ref-ich-dch-line-editing ()
+  "Ref test: CSI P (DCH) and CSI @ (ICH) shift characters accurately on all 4 backends."
+  (dolist (b vtermrs-ref--backends)
+    (let* ((res (vtermrs-ref--render-stream
+                 b 4 20
+                 (list "\033[1;1HABCDEFGH"
+                       "\033[1;3H\033[2P"     ; Delete C,D -> "ABEFGH"
+                       "\033[1;3H\033[2@XY"))) ; Insert 2 blanks & write XY -> "ABXYEFGH"
+           (row0 (nth 0 (plist-get res :rows))))
+      (should (equal row0 "ABXYEFGH")))))
+
+;;; 45. ECH (CSI X) Erase Characters In-Place with BCE
+(ert-deftest vtermrs-ref-ech-with-bce ()
+  "Ref test: CSI 3 X erases 3 chars in-place without shifting and applies current bg color."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 20 100 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input term "\033[1;1HABCDEFGH\033[1;3H\033[48;2;10;20;30m\033[3X\033[0m")
+          (vtermrs--redraw term)
+          (goto-char (point-min))
+          (let ((line (buffer-substring-no-properties (point-min) (line-end-position))))
+            (should (equal (string-trim-right line) "AB   FGH")))
+          ;; Column 2 (0-based, i.e., first erased space) must have BCE background #0a141e
+          (let ((f (vtermrs-ref--face-at (+ (point-min) 2))))
+            (should (equal (downcase (or (plist-get f :background) "")) "#0a141e"))))))))
+
+;;; 46. IL (CSI L) and DL (CSI M) Inside DECSTBM Scroll Region
+(ert-deftest vtermrs-ref-il-dl-inside-decstbm ()
+  "Ref test: CSI L (insert line) and CSI M (delete line) stay strictly within DECSTBM margins."
+  (let ((stream (list
+                 "\033[1;1HHEAD\r\nL1\r\nL2\r\nL3\r\nL4\r\nFOOT"
+                 "\033[2;5r"        ; Margins rows 2..5 (L1..L4)
+                 "\033[3;1H\033[1L" ; Insert blank line at row 3 -> L1, "", L2, L3 (L4 pushed out)
+                 "\033[2;1H\033[1M" ; Delete row 2 (L1) -> "", L2, L3, ""
+                 )))
+    (dolist (b vtermrs-ref--backends)
+      (let* ((res (vtermrs-ref--render-stream b 6 20 stream))
+             (rows (plist-get res :rows)))
+        (should (equal (nth 0 rows) "HEAD"))
+        (should (equal (nth 1 rows) ""))
+        (should (equal (nth 2 rows) "L2"))
+        (should (equal (nth 3 rows) "L3"))
+        (should (equal (nth 4 rows) ""))
+        (should (equal (nth 5 rows) "FOOT"))))))
+
+;;; 47. Tab Stops with Colored Text (no literal \t expansion or face drift)
+(ert-deftest vtermrs-ref-tab-stops-with-colors ()
+  "Ref test: Tab aligns to column 8 as spaces and preserves RGB face colors across all 4 backends."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 30 100 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input term "\033[1;1H\033[38;2;255;0;0mAB\t\033[38;2;0;255;0mCD\033[0m")
+          (vtermrs--redraw term)
+          (goto-char (point-min))
+          (let ((line (buffer-substring-no-properties (point-min) (line-end-position))))
+            (should-not (string-match-p "\t" line))
+            (should (equal (string-trim-right line) "AB      CD")))
+          (should (search-forward "CD" nil t))
+          (let ((f (vtermrs-ref--face-at (match-beginning 0))))
+            (should (equal (downcase (or (plist-get f :foreground) "")) "#00ff00"))))))))
+
+;;; 48. SGR 58/59 (Underline Color Set & Reset) on First-Frame Full Rebuild
+(ert-deftest vtermrs-ref-sgr59-underline-color-reset ()
+  "Ref test: SGR 4:3 + 58;2;255;0;0 renders curly underline (+ color) on full rebuild and 59 resets color."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 40 100 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input
+           term "\033[1;1H\033[4:3;58;2;255;0;0mRED\033[59mDEF\033[0m")
+          (vtermrs--redraw term)
+          (goto-char (point-min))
+          (should (search-forward "RED" nil t))
+          (let* ((f (vtermrs-ref--face-at (match-beginning 0)))
+                 (ul (plist-get f :underline)))
+            (should (listp ul))
+            (should (eq (plist-get ul :style) 'wave))
+            ;; C libvterm ABI does not store underline_color, but must preserve :style wave
+            ;; (and must not misparse the 0 in 58;2;255;0;0 as SGR 0 reset).
+            (unless (eq b 'libvtermrs)
+              (should (equal (downcase (or (plist-get ul :color) "")) "#ff0000"))))
+          (should (search-forward "DEF" nil t))
+          (let* ((f (vtermrs-ref--face-at (match-beginning 0)))
+                 (ul (plist-get f :underline)))
+            (should ul)
+            (should-not (equal (downcase (or (and (listp ul) (plist-get ul :color)) ""))
+                               "#ff0000"))))))))
+
+;;; 49. 256-Color Cube & Grayscale Ramp Boundary Exact Hex Values
+(ert-deftest vtermrs-ref-256color-cube-and-grayscale ()
+  "Ref test: 256-color indices 16, 196, 231, 232, 255 map to exact xterm hex values."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 40 100 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input
+           term
+           (concat "\033[H"
+                   "\033[38;5;16mA"     ; #000000
+                   "\033[38;5;196mB"    ; #ff0000
+                   "\033[38;5;231mC"    ; #ffffff
+                   "\033[38;5;232mD"    ; #080808
+                   "\033[38;5;255mE"    ; #eeeeee
+                   "\033[0m"))
+          (vtermrs--redraw term)
+          (goto-char (point-min))
+          (dolist (pair '(("A" . "#000000")
+                          ("B" . "#ff0000")
+                          ("C" . "#ffffff")
+                          ("D" . "#080808")
+                          ("E" . "#eeeeee")))
+            (should (search-forward (car pair) nil t))
+            (let ((f (vtermrs-ref--face-at (match-beginning 0))))
+              (should (equal (downcase (or (plist-get f :foreground) ""))
+                             (cdr pair))))))))))
+
+;;; 50. Emoji + Variation Selector (U+FE0F) Face Span Alignment
+(ert-deftest vtermrs-ref-emoji-variation-selector-face-alignment ()
+  "Ref test: Emoji and variation selector U+FE0F do not shift trailing RGB face spans."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 40 100 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input
+           term
+           "\033[H\033[38;2;255;200;0m⚠️ \033[38;2;0;255;128mWARN\033[0m \033[38;2;100;150;255m🚀 OK\033[0m")
+          (vtermrs--redraw term)
+          (goto-char (point-min))
+          (should (search-forward "WARN" nil t))
+          (let ((f (vtermrs-ref--face-at (match-beginning 0))))
+            (should (equal (downcase (or (plist-get f :foreground) "")) "#00ff80")))
+          (should (search-forward "OK" nil t))
+          (let ((f (vtermrs-ref--face-at (match-beginning 0))))
+            (should (equal (downcase (or (plist-get f :foreground) "")) "#6496ff"))))))))
+
+;;; 51. Partial Damage Update With Active Scrollback Preserves Both Scrollback and Visible Rows
+(ert-deftest vtermrs-ref-partial-damage-with-scrollback ()
+  "Ref test: Partial row update after scrollback push keeps scrollback intact and updates exact row."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 6 40 200 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input
+           term
+           (mapconcat (lambda (i) (format "ROW-%02d" i)) (number-sequence 1 20) "\r\n"))
+          (vtermrs--redraw term)
+          ;; Now update only visible row 3 (partial damage path, no scrollback change)
+          (vtermrs--write-input term "\033[3;1H\033[2K\033[38;2;255;128;0mPATCHED-ROW3\033[0m")
+          (vtermrs--redraw term)
+          (let ((txt (buffer-string)))
+            (should (string-match-p "ROW-01" txt))
+            (should (string-match-p "ROW-14" txt))
+            (should (string-match-p "PATCHED-ROW3" txt))
+            (should (string-match-p "ROW-20" txt)))
+          (goto-char (point-min))
+          (should (search-forward "PATCHED-ROW3" nil t))
+          (let ((f (vtermrs-ref--face-at (match-beginning 0))))
+            (should (equal (downcase (or (plist-get f :foreground) "")) "#ff8000"))))))))
+
+;;; 52. RIS (ESC c — Full Terminal Reset) Clears Screen, Margins, and Attributes
+(ert-deftest vtermrs-ref-ris-full-reset ()
+  "Ref test: ESC c (RIS) resets screen content, scroll margins, and active SGR attributes."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 6 30 100 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input
+           term
+           "\033[1;31;44mDIRTY\033[2;4r\033cCLEAN")
+          (vtermrs--redraw term)
+          (let ((txt (buffer-string)))
+            (should-not (string-match-p "DIRTY" txt))
+            (should (string-match-p "CLEAN" txt)))
+          (goto-char (point-min))
+          (should (search-forward "CLEAN" nil t))
+          (let ((f (vtermrs-ref--face-at (match-beginning 0))))
+            (should-not (eq (plist-get f :weight) 'bold))
+            (should-not (equal (downcase (or (plist-get f :foreground) "")) "#ff0000"))))))))
 
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

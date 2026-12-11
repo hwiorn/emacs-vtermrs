@@ -950,17 +950,28 @@ impl BatchRenderer {
         cols: u16,
     ) -> Result<()> {
         let mut text = String::with_capacity((rows as usize) * (cols as usize + 1));
-        let mut spans: Vec<(usize, usize, Color, Color, CellAttrs)> = Vec::new();
+        let mut spans: Vec<(
+            usize,
+            usize,
+            Color,
+            Color,
+            CellAttrs,
+            UnderlineStyle,
+            Option<Color>,
+        )> = Vec::new();
 
         let all_rows = backend.get_screen_rows_batch(0, rows as u16);
 
-        let mut pos = 0usize;
+        let mut char_pos = 0usize;
+        let mut cell_buf = String::with_capacity(16);
         for (row_idx, row_cells) in all_rows.iter().enumerate() {
             let mut col = 0usize;
-            let mut span_start = pos;
+            let mut span_start = char_pos;
             let mut last_fg = Color::Default;
             let mut last_bg = Color::Default;
             let mut last_attrs = CellAttrs::empty();
+            let mut last_ul_style = UnderlineStyle::None;
+            let mut last_ul_color: Option<Color> = None;
             let mut first_cell = true;
 
             while col < row_cells.len() && col < cols as usize {
@@ -972,94 +983,100 @@ impl BatchRenderer {
                 }
 
                 if !first_cell
-                    && (cell.fg != last_fg || cell.bg != last_bg || cell.attrs != last_attrs)
+                    && (cell.fg != last_fg
+                        || cell.bg != last_bg
+                        || cell.attrs != last_attrs
+                        || cell.underline_style != last_ul_style
+                        || cell.underline_color != last_ul_color)
                 {
-                    if pos > span_start {
+                    if char_pos > span_start {
                         spans.push((
                             span_start,
-                            pos,
+                            char_pos,
                             last_fg.clone(),
                             last_bg.clone(),
                             last_attrs,
+                            last_ul_style,
+                            last_ul_color.clone(),
                         ));
                     }
-                    span_start = pos;
+                    span_start = char_pos;
                 }
 
                 last_fg = cell.fg.clone();
                 last_bg = cell.bg.clone();
                 last_attrs = cell.attrs;
+                last_ul_style = cell.underline_style;
+                last_ul_color = cell.underline_color.clone();
                 first_cell = false;
 
                 if cell.char_count == 0 {
                     text.push(' ');
-                    pos += 1;
+                    char_pos += 1;
+                } else if cell.char_count == 1 {
+                    let ch = if cell.chars[0] == '\0' {
+                        ' '
+                    } else {
+                        cell.chars[0]
+                    };
+                    text.push(ch);
+                    char_pos += 1;
                 } else {
+                    cell_buf.clear();
                     for i in 0..cell.char_count as usize {
                         let ch = if cell.chars[i] == '\0' {
                             ' '
                         } else {
                             cell.chars[i]
                         };
-                        text.push(ch);
-                        pos += ch.len_utf8();
+                        cell_buf.push(ch);
+                    }
+                    for nfc_ch in cell_buf.nfc() {
+                        text.push(nfc_ch);
+                        char_pos += 1;
                     }
                 }
 
                 col += cell.width as usize;
             }
 
-            if pos > span_start {
+            if char_pos > span_start {
                 spans.push((
                     span_start,
-                    pos,
+                    char_pos,
                     last_fg.clone(),
                     last_bg.clone(),
                     last_attrs,
+                    last_ul_style,
+                    last_ul_color.clone(),
                 ));
             }
 
             if row_idx < rows as usize - 1 {
                 text.push('\n');
-                pos += 1;
+                char_pos += 1;
             }
         }
-
-        let (normalized_text, normalized_spans) = normalize_text_with_spans(&text, spans);
 
         env.call("erase-buffer", [])?;
-        env.call("insert", [normalized_text.as_str().into_lisp(env)?])?;
+        env.call("insert", [text.as_str().into_lisp(env)?])?;
 
-        // Convert UTF-8 byte offsets to 1-based Emacs character positions.
-        let mut byte_to_char = vec![0usize; normalized_text.len() + 1];
-        let mut char_idx = 0usize;
-        for (b_idx, ch) in normalized_text.char_indices() {
-            byte_to_char[b_idx] = char_idx;
-            char_idx += 1;
-            let end_b = b_idx + ch.len_utf8();
-            if end_b <= normalized_text.len() {
-                byte_to_char[end_b] = char_idx;
-            }
-        }
-
-        for (start, end, fg, bg, attrs) in normalized_spans {
-            let face = self.build_face(env, &fg, &bg, &attrs)?;
-            if face.is_not_nil() {
-                let c_start = byte_to_char[start.min(normalized_text.len())];
-                let c_end = byte_to_char[end.min(normalized_text.len())];
-                if c_end > c_start {
-                    let start_pos = (c_start + 1) as i64;
-                    let end_pos = (c_end + 1) as i64;
-                    env.call(
-                        "put-text-property",
-                        [
-                            start_pos.into_lisp(env)?,
-                            end_pos.into_lisp(env)?,
-                            env.intern("face")?,
-                            face,
-                        ],
-                    )?;
-                }
+        let face_sym = env.intern("face")?;
+        for (c_start, c_end, fg, bg, attrs, ul_style, ul_color) in spans {
+            let face =
+                self.build_face_with_underline(env, &fg, &bg, &attrs, &ul_style, &ul_color)?;
+            if face.is_not_nil() && c_end > c_start {
+                let start_pos = (c_start + 1) as i64;
+                let end_pos = (c_end + 1) as i64;
+                env.call(
+                    "put-text-property",
+                    [
+                        start_pos.into_lisp(env)?,
+                        end_pos.into_lisp(env)?,
+                        face_sym,
+                        face,
+                    ],
+                )?;
             }
         }
 
@@ -1371,17 +1388,28 @@ impl BatchRenderer {
             return Ok(());
         }
 
-        // Phase 1: Build text and collect spans in Rust (no funcalls)
+        // Phase 1: Build NFC-normalized text and collect spans in Rust (O(N), no funcalls)
         let mut text = String::with_capacity(cols as usize * 4);
-        let mut spans: Vec<(usize, usize, Color, Color, CellAttrs)> = Vec::new();
+        let mut spans: Vec<(
+            usize,
+            usize,
+            Color,
+            Color,
+            CellAttrs,
+            UnderlineStyle,
+            Option<Color>,
+        )> = Vec::new();
 
         let mut col = 0usize;
-        let mut byte_pos = 0usize;
+        let mut char_pos = 0usize;
         let mut span_start = 0usize;
         let mut last_fg = row_cells[0].fg.clone();
         let mut last_bg = row_cells[0].bg.clone();
         let mut last_attrs = row_cells[0].attrs;
+        let mut last_ul_style = row_cells[0].underline_style;
+        let mut last_ul_color = row_cells[0].underline_color.clone();
         let mut first_cell = true;
+        let mut cell_buf = String::with_capacity(16);
 
         let mut skip_next = false;
         while col < row_cells.len() && col < cols as usize {
@@ -1404,64 +1432,97 @@ impl BatchRenderer {
                 // Otherwise, it's a real character (including space) - don't skip
             }
 
-            if !first_cell && (cell.fg != last_fg || cell.bg != last_bg || cell.attrs != last_attrs)
+            if !first_cell
+                && (cell.fg != last_fg
+                    || cell.bg != last_bg
+                    || cell.attrs != last_attrs
+                    || cell.underline_style != last_ul_style
+                    || cell.underline_color != last_ul_color)
             {
-                if byte_pos > span_start {
+                if char_pos > span_start {
                     spans.push((
                         span_start,
-                        byte_pos,
+                        char_pos,
                         last_fg.clone(),
                         last_bg.clone(),
                         last_attrs,
+                        last_ul_style,
+                        last_ul_color.clone(),
                     ));
                 }
-                span_start = byte_pos;
+                span_start = char_pos;
             }
 
             last_fg = cell.fg.clone();
             last_bg = cell.bg.clone();
             last_attrs = cell.attrs;
+            last_ul_style = cell.underline_style;
+            last_ul_color = cell.underline_color.clone();
             first_cell = false;
 
             if cell.char_count == 0 {
                 text.push(' ');
+                char_pos += 1;
+            } else if cell.char_count == 1 {
+                let ch = cell.chars[0];
+                if ch != '\0' {
+                    text.push(ch);
+                    char_pos += 1;
+                    use unicode_width::UnicodeWidthChar;
+                    if ch.width().unwrap_or(1) > 1 {
+                        skip_next = true;
+                    }
+                }
             } else {
+                cell_buf.clear();
                 for i in 0..cell.char_count as usize {
-                    if cell.chars[i] != '\0' {
-                        text.push(cell.chars[i]);
+                    let ch = cell.chars[i];
+                    if ch != '\0' {
+                        cell_buf.push(ch);
                         if i == 0 {
                             use unicode_width::UnicodeWidthChar;
-                            if cell.chars[i].width().unwrap_or(1) > 1 {
+                            if ch.width().unwrap_or(1) > 1 {
                                 skip_next = true;
                             }
                         }
                     }
                 }
+                for nfc_ch in cell_buf.nfc() {
+                    text.push(nfc_ch);
+                    char_pos += 1;
+                }
             }
-            byte_pos = text.chars().count();
 
             col += 1;
         }
 
-        if byte_pos > span_start {
-            spans.push((span_start, byte_pos, last_fg, last_bg, last_attrs));
+        if char_pos > span_start {
+            spans.push((
+                span_start,
+                char_pos,
+                last_fg,
+                last_bg,
+                last_attrs,
+                last_ul_style,
+                last_ul_color,
+            ));
         }
 
-        let normalized_text: String = text.nfc().collect();
-        let max_chars = normalized_text.chars().count();
+        let max_chars = char_pos;
 
         let start_pos: i64 = env.call("point", [])?.into_rust()?;
-        env.call("insert", [normalized_text.as_str().into_lisp(env)?])?;
+        env.call("insert", [text.as_str().into_lisp(env)?])?;
 
         // Phase 4: Apply text properties (ghostel-style: 1 FFI call/span, zero overlay overhead)
         let face_sym = env.intern("face")?;
-        for (span_start, span_end, fg, bg, attrs) in spans {
+        for (span_start, span_end, fg, bg, attrs, ul_style, ul_color) in spans {
             let clamped_start = span_start.min(max_chars);
             let clamped_end = span_end.min(max_chars);
             if clamped_end <= clamped_start {
                 continue;
             }
-            let face = self.build_face(env, &fg, &bg, &attrs)?;
+            let face =
+                self.build_face_with_underline(env, &fg, &bg, &attrs, &ul_style, &ul_color)?;
             if face.is_not_nil() {
                 let prop_start = start_pos + clamped_start as i64;
                 let prop_end = start_pos + clamped_end as i64;
@@ -1487,7 +1548,14 @@ impl BatchRenderer {
         end: i64,
         cell: &crate::backend::Cell,
     ) -> Result<()> {
-        let face = self.build_face(env, &cell.fg, &cell.bg, &cell.attrs)?;
+        let face = self.build_face_with_underline(
+            env,
+            &cell.fg,
+            &cell.bg,
+            &cell.attrs,
+            &cell.underline_style,
+            &cell.underline_color,
+        )?;
         if face.is_not_nil() {
             let overlay = env.call("make-overlay", [start.into_lisp(env)?, end.into_lisp(env)?])?;
             env.call("overlay-put", [overlay, env.intern("face")?, face])?;
@@ -1512,7 +1580,11 @@ impl BatchRenderer {
     }
 
     fn compare_cells(&self, a: &crate::backend::Cell, b: &crate::backend::Cell) -> bool {
-        a.fg == b.fg && a.bg == b.bg && a.attrs == b.attrs
+        a.fg == b.fg
+            && a.bg == b.bg
+            && a.attrs == b.attrs
+            && a.underline_style == b.underline_style
+            && a.underline_color == b.underline_color
     }
 
     fn build_face<'a>(
@@ -3076,7 +3148,7 @@ mod empty_cell_tests {
             &UnderlineStyle::Dotted,
             &None,
         );
-        assert_eq!(face, ":underline (:style dotted)");
+        assert_eq!(face, ":underline (:style dots)");
     }
 
     #[test]
@@ -3088,7 +3160,7 @@ mod empty_cell_tests {
             &UnderlineStyle::Dashed,
             &None,
         );
-        assert_eq!(face, ":underline (:style dashed)");
+        assert_eq!(face, ":underline (:style dashes)");
     }
 
     #[test]
