@@ -3079,5 +3079,136 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
                   (vtermrs--update term (char-to-string ch) nil nil nil))
                 (should (equal captured sample))))))))))
 
+;;; 151. Unicode Blank Spaces (NBSP, En/Em/Thin, Fullwidth U+3000, Braille Blank U+2800)
+(ert-deftest vtermrs-ref-unicode-blank-spaces-and-fullwidth-space ()
+  "Ref test: NBSP, En/Em/Thin spaces, CJK fullwidth space U+3000, and Braille blank U+2800 align cursor & RGB."
+  (let ((samples (list
+                  (concat "A" (string #x00A0 #x2002 #x2003 #x2009 #x202F) "B")
+                  (concat "A" (string #x3000 #x3000) "B")
+                  (concat "A" (string #x2800 #x2800) "B"))))
+    (dolist (s samples)
+      (dolist (b vtermrs-ref--backends)
+        (let ((vtermrs-backend b))
+          (with-temp-buffer
+            (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil))
+                  (inhibit-read-only t))
+              (vtermrs--write-input term (concat "\033[1;1H" s "\033[38;2;0;255;0mZ\033[0m"))
+              (vtermrs--redraw term)
+              (should (equal (char-before (point)) ?Z))
+              (goto-char (point-min))
+              (should (equal (string-trim-right (buffer-substring-no-properties
+                                                 (line-beginning-position) (line-end-position)))
+                             (concat s "Z")))
+              (should (search-forward "Z" nil t))
+              (should (equal (downcase (or (plist-get (vtermrs-ref--face-at (match-beginning 0)) :foreground) ""))
+                             "#00ff00")))))))))
+
+;;; 152. Invisible Format, Hangul Fillers, BiDi Controls, and Line/Paragraph Separators
+(ert-deftest vtermrs-ref-invisible-format-bidi-and-line-separators ()
+  "Ref test: Hangul fillers, ZWSP/ZWNJ/ZWJ/BOM/SHY, BiDi RLO/isolates, and U+2028/2029 never corrupt cursor/faces."
+  (let ((samples (list
+                  (concat "A" (string #x3164 #x115F #x1160) "B")
+                  (concat "A" (string #x200B #x200C #x200D #x2060 #xFEFF #x00AD #x200E #x200F #x202E #x2066 #x2069) "B")
+                  (concat "A" (string #x2028 #x2029) "B"))))
+    (dolist (s samples)
+      (dolist (b vtermrs-ref--backends)
+        (let ((vtermrs-backend b))
+          (with-temp-buffer
+            (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil))
+                  (inhibit-read-only t))
+              (vtermrs--write-input term (concat "\033[1;1H" s "\033[38;2;0;255;0mZ\033[0m"))
+              (vtermrs--redraw term)
+              (should (equal (char-before (point)) ?Z))
+              (goto-char (point-min))
+              (let ((line (string-trim-right (buffer-substring-no-properties
+                                              (line-beginning-position) (line-end-position)))))
+                (should (string-prefix-p "A" line))
+                (should (string-suffix-p "BZ" line)))
+              (should (search-forward "Z" nil t))
+              (should (equal (downcase (or (plist-get (vtermrs-ref--face-at (match-beginning 0)) :foreground) ""))
+                             "#00ff00")))))))))
+
+;;; 153. C0 Controls (CAN 0x18 & SUB 0x1A Cancel In-Progress CSI; VT/FF Vertical Advance)
+(ert-deftest vtermrs-ref-c0-can-sub-vt-ff-controls ()
+  "Ref test: CAN (0x18) and SUB (0x1A) abort in-progress CSI sequences cleanly; VT/FF advance row preserving col."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 5 40 50 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input term "\033[1;1H\033[31;1\030OK1 \033[44;7\032OK2")
+          (vtermrs--redraw term)
+          (goto-char (point-min))
+          (should (equal (string-trim-right (buffer-substring-no-properties
+                                             (line-beginning-position) (line-end-position)))
+                         "OK1 OK2"))
+          ;; Cancelled CSI must not have applied bold/red or reverse/blue
+          (should (null (vtermrs-ref--face-at (point-min))))
+          ;; VT (0x0B) and FF (0x0C) advance down preserving column like bare LF
+          (vtermrs--write-input term "\033[2J\033[3J\033[1;1HA\013B\014C")
+          (vtermrs--redraw term)
+          (goto-char (point-min))
+          (should (equal (string-trim-right (buffer-substring-no-properties
+                                             (line-beginning-position) (line-end-position)))
+                         "A"))
+          (forward-line 1)
+          (should (equal (string-trim-right (buffer-substring-no-properties
+                                             (line-beginning-position) (line-end-position)))
+                         " B"))
+          (forward-line 1)
+          (should (equal (string-trim-right (buffer-substring-no-properties
+                                             (line-beginning-position) (line-end-position)))
+                         "  C")))))))
+
+;;; 154. Malformed UTF-8 (RFC 3629: Overlong 0xC0 0xAF, Surrogates ED A0 80, Out-of-Range F4 90 80 80)
+(ert-deftest vtermrs-ref-malformed-utf8-rfc3629-no-overlong-slash ()
+  "Ref test: Overlong 0xC0 0xAF NEVER decodes to '/'; surrogates and >U+10FFFF emit U+FFFD without crashing."
+  (let ((bad (concat (unibyte-string ?A
+                                     #xC0 #xAF           ; Overlong '/' (MUST NOT become '/')
+                                     #xED #xA0 #x80      ; UTF-16 high surrogate U+D800
+                                     #xED #xBF #xBF      ; UTF-16 low surrogate U+DFFF
+                                     #xF4 #x90 #x80 #x80 ; > U+10FFFF
+                                     #xF5 #x80 #x80 #x80 ; Invalid lead 0xF5
+                                     #xFE #xFF)
+                     "B")))
+    (dolist (b vtermrs-ref--backends)
+      (let ((vtermrs-backend b))
+        (with-temp-buffer
+          (let ((term (vtermrs--new 4 50 50 nil nil nil nil nil))
+                (inhibit-read-only t))
+            (vtermrs--write-input term (concat "\033[1;1H" bad "\033[38;2;0;255;0mZ\033[0m"))
+            (vtermrs--redraw term)
+            (should (equal (char-before (point)) ?Z))
+            (goto-char (point-min))
+            (let ((line (string-trim-right (buffer-substring-no-properties
+                                            (line-beginning-position) (line-end-position)))))
+              (should (string-prefix-p "A" line))
+              (should (string-suffix-p "BZ" line))
+              ;; Overlong 0xC0 0xAF must NEVER decode to ASCII '/'
+              (should-not (string-match-p "/" line))
+              ;; Must emit at least one U+FFFD replacement char
+              (should (string-match-p (string #xFFFD) line)))
+            (should (search-forward "Z" nil t))
+            (should (equal (downcase (or (plist-get (vtermrs-ref--face-at (match-beginning 0)) :foreground) ""))
+                           "#00ff00"))))))))
+
+;;; 155. Noncharacters (U+FDD0, U+FFFF), Replacement Char (U+FFFD), and PUA Nerd Font (U+E0B0)
+(ert-deftest vtermrs-ref-noncharacters-pua-and-replacement-char ()
+  "Ref test: U+FFFD, Nerd Font PUA U+E0B0, and noncharacters U+FDD0/U+FFFF preserve cursor and RGB."
+  (let ((s (concat "A" (string #xFFFD #xE0B0 #xFDD0 #xFFFF) "B")))
+    (dolist (b vtermrs-ref--backends)
+      (let ((vtermrs-backend b))
+        (with-temp-buffer
+          (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil))
+                (inhibit-read-only t))
+            (vtermrs--write-input term (concat "\033[1;1H" s "\033[38;2;255;128;0mZ\033[0m"))
+            (vtermrs--redraw term)
+            (should (equal (char-before (point)) ?Z))
+            (goto-char (point-min))
+            (should (search-forward (string #xE0B0) nil t))
+            (should (search-forward "Z" nil t))
+            (should (equal (downcase (or (plist-get (vtermrs-ref--face-at (match-beginning 0)) :foreground) ""))
+                           "#ff8000"))))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here
