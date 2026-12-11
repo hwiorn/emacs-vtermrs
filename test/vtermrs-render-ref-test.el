@@ -5097,5 +5097,55 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
         (vtermrs-copy-mode -1)
         (should (string-match-p "QUEUED_DURING_COPY" (buffer-string)))))))
 
+;;; ============================================================
+;;; Wave 35: Server Row O(N) Render, Reverse-Video Single-Color & Empty Kill-Ring Yank (#254-#257)
+;;; ============================================================
+
+;;; 254. Server Row Render: Empty Cell String Normalized to Space & Width-0 Skipped
+(ert-deftest vtermrs-ref-server-render-row-empty-char-and-wide-alignment ()
+  "Ref test: vtermrs--server-render-row normalizes empty cell strings to space and skips width-0 cells."
+  (let ((rendered (vtermrs--server-render-row
+                   '[((c . "가") (w . 2))
+                     ((c . "") (w . 0))
+                     ((c . "") (w . 1))
+                     ((c . "B") (w . 1))])))
+    (should (equal rendered "가 B"))))
+
+;;; 255. Server Cell Reverse Video: Single-Color Uses :inverse-video, Both Colors Swap
+(ert-deftest vtermrs-ref-server-cell-reverse-video-single-vs-both-colors ()
+  "Ref test: Reverse video swaps fg/bg only when both are explicit; single-color keeps :inverse-video t."
+  ;; Single foreground color + reverse -> keeps :foreground and adds :inverse-video t
+  (let ((f1 (vtermrs--server-cell-to-face
+             '((f . ((t . "R") (r . 255) (g . 0) (b . 0)))
+               (a . ((R . t)))))))
+    (should (equal (plist-get f1 :foreground) "#ff0000"))
+    (should (eq (plist-get f1 :inverse-video) t)))
+  ;; Both foreground and background + reverse -> swaps cleanly
+  (let ((f2 (vtermrs--server-cell-to-face
+             '((f . ((t . "R") (r . 255) (g . 0) (b . 0)))
+               (b . ((t . "R") (r . 0) (g . 0) (b . 255)))
+               (a . ((R . t)))))))
+    (should (equal (plist-get f2 :foreground) "#0000ff"))
+    (should (equal (plist-get f2 :background) "#ff0000"))))
+
+;;; 256. Yank Safety: Empty kill-ring Never Signals Error
+(ert-deftest vtermrs-ref-yank-empty-kill-ring-safe ()
+  "Ref test: vtermrs-yank does not signal 'Kill ring is empty' when kill-ring is nil."
+  (with-temp-buffer
+    (let ((kill-ring nil)
+          (kill-ring-yank-pointer nil)
+          (interprogram-paste-function nil)
+          (vtermrs--term nil))
+      (should (null (vtermrs-yank))))))
+
+;;; 257. Compat Layer: vtermrs-compat Loads Cleanly and Exposes Core Aliases
+(ert-deftest vtermrs-ref-compat-layer-aliases-defined ()
+  "Ref test: vtermrs-compat provides standard vterm.el command aliases."
+  (require 'vtermrs-compat)
+  (dolist (fn '(vterm vterm-other-window vterm-send-key vterm-send-string
+                      vterm-yank vterm-clear vterm-clear-scrollback
+                      vterm-copy-mode vterm-copy-mode-done))
+    (should (fboundp fn))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

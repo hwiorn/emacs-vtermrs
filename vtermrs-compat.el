@@ -27,6 +27,8 @@ With prefix ARG, prompt for shell command."
   (interactive "P")
   (vtermrs arg))
 
+;;;###autoload
+(defalias 'vterm-other-window 'vtermrs-other-window)
 (defalias 'vterm-mode 'vtermrs-mode)
 (defalias 'vterm-send-key 'vtermrs-send-key)
 (defalias 'vterm-send-string 'vtermrs-send-string)

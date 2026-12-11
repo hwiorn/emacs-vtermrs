@@ -1489,7 +1489,7 @@ With prefix ARG, also clear the scrollback buffer."
 (defun vtermrs-yank ()
   "Yank text into the terminal (supports both Direct and Server modes)."
   (interactive)
-  (let ((text (current-kill 0)))
+  (let ((text (condition-case nil (current-kill 0 t) (error nil))))
     (when text
       (cond
        ((bound-and-true-p vtermrs--server-mode)
@@ -2512,8 +2512,9 @@ Handles both old format (fg/bg/attrs) and new compact format (f/b/a)."
     (when (eq (or (cdr (assoc 'S attrs)) (cdr (assoc 'strikethrough attrs))) t)
       (push '(:strike-through t) face-props))
     (when (eq (or (cdr (assoc 'R attrs)) (cdr (assoc 'reverse attrs))) t)
-      (let ((has-color (cl-some (lambda (p) (memq (car p) '(:foreground :background))) face-props)))
-        (if has-color
+      (let ((has-fg (cl-some (lambda (p) (eq (car p) :foreground)) face-props))
+            (has-bg (cl-some (lambda (p) (eq (car p) :background)) face-props)))
+        (if (and has-fg has-bg)
             (let ((new-props nil))
               (dolist (prop face-props)
                 (cond
@@ -2527,33 +2528,33 @@ Handles both old format (fg/bg/attrs) and new compact format (f/b/a)."
     (apply #'append face-props)))
 
 (defun vtermrs--server-render-row (row-cells)
-  "Render ROW-CELLS (vector or list) to a propertized string.
-Handles both old format (char) and new compact format (c), skipping width-0 continuation cells."
-  (let ((result "")
-        (current-text "")
+  "Render ROW-CELLS (vector or list) to a propertized string in O(N) time.
+Handles both old format (char) and new compact format (c), skipping width-0
+continuation cells and normalizing empty cell strings to space."
+  (let ((segments nil)
+        (current-chars nil)
         (current-face nil)
         (cells-list (if (vectorp row-cells) (append row-cells nil) row-cells)))
     (dolist (cell cells-list)
       (let ((width (or (cdr (assoc 'w cell)) (cdr (assoc 'width cell)) 1)))
         (unless (= width 0)
-          (let ((char (or (cdr (assoc 'c cell)) (cdr (assoc 'char cell))))
-                (face (vtermrs--server-cell-to-face cell)))
-            (when (and current-text (not (equal face current-face)))
-              (when (> (length current-text) 0)
-                (setq result (concat result
-                                     (if current-face
-                                         (propertize current-text 'face current-face)
-                                       current-text))))
-              (setq current-text "")
-              (setq current-face face))
-            (setq current-text (concat current-text (or char " ")))
+          (let* ((raw-char (or (cdr (assoc 'c cell)) (cdr (assoc 'char cell))))
+                 (char (if (and (stringp raw-char) (not (string-empty-p raw-char)))
+                           raw-char
+                         " "))
+                 (face (vtermrs--server-cell-to-face cell)))
+            (when (and current-chars (not (equal face current-face)))
+              (let ((run (apply #'concat (nreverse current-chars))))
+                (push (if current-face (propertize run 'face current-face) run)
+                      segments))
+              (setq current-chars nil))
+            (push char current-chars)
             (setq current-face face)))))
-    (when (> (length current-text) 0)
-      (setq result (concat result
-                           (if current-face
-                               (propertize current-text 'face current-face)
-                             current-text))))
-    result))
+    (when current-chars
+      (let ((run (apply #'concat (nreverse current-chars))))
+        (push (if current-face (propertize run 'face current-face) run)
+              segments)))
+    (apply #'concat (nreverse segments))))
 
 (defvar-local vtermrs--server-row-cache nil
   "Cache of rendered rows for diff-based updates.")
@@ -2906,6 +2907,15 @@ Reattaches to existing session or creates new one based on `vtermrs-auto-reattac
       (setq session-id (vtermrs--server-create-session)))
     (when session-id
       (vtermrs--server-mode-create session-id))))
+
+;;;###autoload
+(defun vtermrs-other-window (&optional arg)
+  "Create a new vtermrs terminal in another window.
+Passes ARG to `vtermrs'."
+  (interactive "P")
+  (let ((pop-up-windows t))
+    (other-window-prefix)
+    (vtermrs arg)))
 
 (defun vtermrs-direct (&optional arg)
   "Create a new vtermrs terminal in Direct mode (local PTY).
