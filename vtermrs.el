@@ -2421,16 +2421,19 @@ Buffers partial socket reads so split JSON lines are never dropped."
          (when (and vtermrs--term data)
            (let ((bytes (apply #'unibyte-string (append data nil))))
              (vtermrs--write-input vtermrs--term bytes)
-             (let ((inhibit-read-only t))
-               (vtermrs--update vtermrs--term nil))))))
+             (let ((inhibit-read-only t)
+                   (inhibit-modification-hooks t))
+               (vtermrs--update vtermrs--term nil))
+             (vtermrs--schedule-render)))))
       ("Frame"
-       (vtermrs--server-render-frame (cdr (assoc 'frame msg))
-                                     (cdr (assoc 'events msg))))
+       (unless (bound-and-true-p vtermrs-copy-mode)
+         (vtermrs--server-render-frame (cdr (assoc 'frame msg))
+                                       (cdr (assoc 'events msg)))))
       ("SessionExit"
        (message "vtermrs: Session exited")
-       (when vtermrs--server-process
-         (delete-process vtermrs--server-process)
-         (setq vtermrs--server-process nil)))
+       (when (and vtermrs--server-process (process-live-p vtermrs--server-process))
+         (delete-process vtermrs--server-process))
+       (setq vtermrs--server-process nil))
       ("Error"
        (message "vtermrs: Server error [%s]: %s"
                 (cdr (assoc 'code msg))
@@ -2448,10 +2451,16 @@ Handles both old format (type/Rgb/Indexed) and new compact format (t/R/I)."
        (let ((r (cdr (assoc 'r color)))
              (g (cdr (assoc 'g color)))
              (b (cdr (assoc 'b color))))
-         (list type (format "#%02x%02x%02x" r g b))))
+         (when (and (integerp r) (integerp g) (integerp b))
+           (list type (format "#%02x%02x%02x"
+                              (min 255 (max 0 r))
+                              (min 255 (max 0 g))
+                              (min 255 (max 0 b)))))))
       ((or "Indexed" "I")
-       (let ((index (or (cdr (assoc 'i color)) (cdr (assoc 'index color)))))
-         (list type (vtermrs--indexed-color-to-hex index))))
+       (let* ((index (or (cdr (assoc 'i color)) (cdr (assoc 'index color))))
+              (hex (vtermrs--indexed-color-to-hex index)))
+         (when hex
+           (list type hex))))
       (_ nil))))
 
 (defun vtermrs--indexed-color-to-hex (index)

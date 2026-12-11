@@ -5032,5 +5032,70 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
         (should (= vtermrs--last-command-exit-code 0))
         (should (string-match-p "한글_OK" (buffer-string)))))))
 
+;;; ============================================================
+;;; Wave 34: Milestone #250+ Server Frame Copy-Mode, Color Spec & Raw Output (#250-#253)
+;;; ============================================================
+
+;;; 250. Milestone #250: Server Color Face Spec Guards Missing RGB & Out-of-Range Indexed
+(ert-deftest vtermrs-ref-server-color-to-face-spec-guards ()
+  "Ref test: vtermrs--server-color-to-face-spec clamps RGB and returns nil on malformed/out-of-range colors."
+  (should (equal (vtermrs--server-color-to-face-spec '((t . "R") (r . 255) (g . 128) (b . 0)) :foreground)
+                 '(:foreground "#ff8000")))
+  ;; Clamps >255 / <0 RGB channels
+  (should (equal (vtermrs--server-color-to-face-spec '((t . "R") (r . 999) (g . -5) (b . 16)) :background)
+                 '(:background "#ff0010")))
+  ;; Missing RGB channel returns nil instead of signaling wrong-type-argument
+  (should (null (vtermrs--server-color-to-face-spec '((t . "R") (r . 10)) :foreground)))
+  ;; Out-of-range Indexed returns nil (never `(:foreground nil)`)
+  (should (null (vtermrs--server-color-to-face-spec '((t . "I") (i . 300)) :foreground)))
+  (should (null (vtermrs--server-color-to-face-spec '((t . "I") (i . -1)) :background))))
+
+;;; 251. Server Mode Copy-Mode Freeze: Incoming Frame Does Not Overwrite Buffer During Copy Mode
+(ert-deftest vtermrs-ref-server-mode-copy-mode-preserves-buffer ()
+  "Ref test: Server Frame messages do not overwrite buffer content while vtermrs-copy-mode is active."
+  (with-temp-buffer
+    (let ((vtermrs-copy-mode t)
+          (vtermrs--server-row-cache nil))
+      (insert "FROZEN_FOR_COPY")
+      (vtermrs--server-handle-message
+       `((type . "Frame")
+         (frame . ((full . t) (nr . 1) (nc . 10)
+                   (r . [((i . 0) (c . [((c . "X"))]))])))))
+      (should (equal (buffer-string) "FROZEN_FOR_COPY")))))
+
+;;; 252. Server Mode Raw Output: Schedules Render and Suppresses Modification Hooks
+(ert-deftest vtermrs-ref-server-raw-output-schedules-render ()
+  "Ref test: Server Output message writes bytes to VT backend and schedules a render."
+  (let ((vtermrs-backend 'libvtermrs)
+        (scheduled nil))
+    (with-temp-buffer
+      (let ((vtermrs--term (vtermrs--new 4 30 20 nil nil nil nil nil))
+            (inhibit-read-only t))
+        (cl-letf (((symbol-function 'vtermrs--schedule-render)
+                   (lambda () (setq scheduled t))))
+          (vtermrs--server-handle-message
+           `((type . "Output") (data . ,(vconcat "RAW_SRV_OK"))))
+          (should scheduled)
+          (vtermrs--redraw vtermrs--term)
+          (should (string-match-p "RAW_SRV_OK" (buffer-string))))))))
+
+;;; 253. Copy-Mode Exit: Exiting vtermrs-copy-mode Immediately Flushes Pending Render
+(ert-deftest vtermrs-ref-copy-mode-exit-flushes-pending-render ()
+  "Ref test: Disabling vtermrs-copy-mode immediately renders output accumulated while paused."
+  (let ((vtermrs-backend 'libvtermrs))
+    (with-temp-buffer
+      (let ((vtermrs--term (vtermrs--new 4 30 20 nil nil nil nil nil))
+            (vtermrs-render-method 'row-diff)
+            (vtermrs--render-pending nil)
+            (vtermrs--render-timer nil))
+        (vtermrs-copy-mode 1)
+        (vtermrs--write-input vtermrs--term "QUEUED_DURING_COPY")
+        ;; While in copy-mode, do-render skips
+        (vtermrs--do-render)
+        (should-not (string-match-p "QUEUED_DURING_COPY" (buffer-string)))
+        ;; Exiting copy-mode immediately renders
+        (vtermrs-copy-mode -1)
+        (should (string-match-p "QUEUED_DURING_COPY" (buffer-string)))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here
