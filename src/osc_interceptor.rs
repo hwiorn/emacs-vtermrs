@@ -3116,7 +3116,20 @@ impl OscInterceptor {
             _ => 0,
         };
 
-        let cb = button_code + modifiers + motion;
+        // In X10/URXVT modes (non-SGR), button release is always encoded with
+        // button code 3 regardless of which button was released; SGR 1006 keeps
+        // the original button code and uses the lowercase 'm' terminator.
+        let effective_button: u8 = if !self.mouse_mode.sgr
+            && matches!(event.event_type, MouseEventType::Release)
+        {
+            3
+        } else {
+            button_code
+        };
+
+        let cb = effective_button
+            .saturating_add(modifiers)
+            .saturating_add(motion);
         let col = event.col.saturating_add(1);
         let row = event.row.saturating_add(1);
 
@@ -3127,10 +3140,10 @@ impl OscInterceptor {
             };
             format!("\x1b[<{};{};{}{}", cb, col, row, suffix).into_bytes()
         } else if self.mouse_mode.urxvt {
-            format!("\x1b[{};{};{}M", cb + 32, col, row).into_bytes()
+            format!("\x1b[{};{};{}M", (cb as u16) + 32, col, row).into_bytes()
         } else {
             let mut result = vec![0x1b, b'[', b'M'];
-            result.push(cb + 32);
+            result.push(cb.saturating_add(32));
             result.push((col.min(223) + 32) as u8);
             result.push((row.min(223) + 32) as u8);
             result

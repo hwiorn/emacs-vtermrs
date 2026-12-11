@@ -2653,8 +2653,8 @@ fn encode_mouse_event<'a>(
     let event = MouseEvent {
         button,
         event_type,
-        row: row.max(0) as u16,
-        col: col.max(0) as u16,
+        row: row.clamp(0, u16::MAX as i64) as u16,
+        col: col.clamp(0, u16::MAX as i64) as u16,
         shift: shift.is_not_nil(),
         meta: meta.is_not_nil(),
         ctrl: ctrl.is_not_nil(),

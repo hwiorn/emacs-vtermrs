@@ -1253,6 +1253,13 @@ Returns a string suitable for sending to the terminal."
       (setq result key)))
     result))
 
+(defun vtermrs--process-live-p ()
+  "Return non-nil if `vtermrs--process' is usable for sending input.
+Returns t for live process objects and non-process test mocks, nil for exited processes."
+  (and vtermrs--process
+       (or (not (processp vtermrs--process))
+           (process-live-p vtermrs--process))))
+
 (defun vtermrs-send-key (key &optional shift meta ctrl)
   "Send KEY to the terminal."
   (interactive "sKey: ")
@@ -1263,12 +1270,12 @@ Returns a string suitable for sending to the terminal."
           (vtermrs--server-send-input key-bytes)))
     ;; Direct mode: process through local VT backend
     (when vtermrs--term
-      (let ((inhibit-read-only t))
+      (let ((inhibit-read-only t)
+            (inhibit-modification-hooks t))
         (let ((output (vtermrs--update vtermrs--term key shift meta ctrl)))
-          (when (and output (stringp output))
-            (when vtermrs--process
-              (process-send-string vtermrs--process output))))
-        (when vtermrs--process
+          (when (and output (stringp output) (vtermrs--process-live-p))
+            (process-send-string vtermrs--process output)))
+        (when (and (processp vtermrs--process) (process-live-p vtermrs--process))
           (accept-process-output vtermrs--process 0 nil t))
         (vtermrs--schedule-render)))))
 
@@ -1276,7 +1283,7 @@ Returns a string suitable for sending to the terminal."
   "Send STRING to the terminal."
   (if (bound-and-true-p vtermrs--server-mode)
       (vtermrs--server-send-input string)
-    (when vtermrs--process
+    (when (vtermrs--process-live-p)
       (process-send-string vtermrs--process string))))
 
 (defun vtermrs-send-return ()
@@ -1490,7 +1497,7 @@ With prefix ARG, also clear the scrollback buffer."
        (vtermrs--term
         (vtermrs-send-key "<start_paste>")
         (let ((output (vtermrs--send-string vtermrs--term text)))
-          (when (and output (stringp output) vtermrs--process)
+          (when (and output (stringp output) (vtermrs--process-live-p))
             (process-send-string vtermrs--process output)))
         (vtermrs-send-key "<end_paste>"))))))
 
@@ -2784,7 +2791,8 @@ DATA can be a string or a list of bytes."
         ;; Cancel any coalesced render timer first so it cannot fire AFTER
         ;; the exit message and overwrite/corrupt the buffer.
         (vtermrs--cancel-render-timer)
-        (let ((inhibit-read-only t))
+        (let ((inhibit-read-only t)
+              (inhibit-modification-hooks t))
           ;; Flush any final pending terminal output (including when DEC 2026
           ;; synchronized output was left active by an interrupted TUI app).
           (when vtermrs--term

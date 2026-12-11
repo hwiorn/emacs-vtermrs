@@ -4610,5 +4610,91 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
         (should-not hook-fired)
         (should (= (point-min) (point-max)))))))
 
+;;; ============================================================
+;;; Wave 29: X10/URXVT Mouse Release, Dead-Process Input Safety & Overflow Guards (#230-#233)
+;;; ============================================================
+
+;;; 230. Mouse Protocol: X10 & URXVT Release Uses Button Code 3, SGR 1006 Keeps Button + 'm'
+(ert-deftest vtermrs-ref-mouse-x10-urxvt-release-encoding ()
+  "Ref test: X10/URXVT mouse release encodes button 3, while SGR 1006 keeps button with 'm'."
+  (let ((vtermrs-backend 'libvtermrs))
+    (with-temp-buffer
+      (let ((term (vtermrs--new 6 40 50 nil nil nil nil nil)))
+        ;; Enable X10 mouse mode (CSI ? 1000 h) without SGR 1006
+        (vtermrs--write-input term "\033[?1000h")
+        ;; Press left button (button=1, type=0) at (row=2, col=5) -> cb=0+32=32, cx=6+32=38, cy=3+32=35
+        (let ((press (vtermrs--encode-mouse-event term 1 0 2 5 nil nil nil))
+              ;; Release left button (button=1, type=1) -> must encode button 3 (3+32=35='#')!
+              (rel (vtermrs--encode-mouse-event term 1 1 2 5 nil nil nil)))
+          (should (equal press "\033[M &#"))
+          (should (equal rel "\033[M#&#")))
+        ;; Enable URXVT mode (CSI ? 1015 h) -> release must use cb=3+32=35
+        (vtermrs--write-input term "\033[?1015h")
+        (should (equal (vtermrs--encode-mouse-event term 1 1 2 5 nil nil nil)
+                       "\033[35;6;3M"))
+        ;; Enable SGR 1006 (CSI ? 1006 h) -> release keeps button 0 with lowercase 'm'
+        (vtermrs--write-input term "\033[?1006h")
+        (should (equal (vtermrs--encode-mouse-event term 1 1 2 5 nil nil nil)
+                       "\033[<0;6;3m"))))))
+
+;;; 231. Mouse Protocol: Large / Negative Coordinates Clamped Safely Without Overflow
+(ert-deftest vtermrs-ref-mouse-large-and-negative-coords-no-overflow ()
+  "Ref test: Negative and >65535 mouse coordinates clamp safely without panic or wraparound."
+  (let ((vtermrs-backend 'libvtermrs))
+    (with-temp-buffer
+      (let ((term (vtermrs--new 6 40 50 nil nil nil nil nil)))
+        (vtermrs--write-input term "\033[?1000h\033[?1006h")
+        ;; Negative coords clamp to (0, 0) -> 1-based (1, 1)
+        (should (equal (vtermrs--encode-mouse-event term 1 0 -5 -10 nil nil nil)
+                       "\033[<0;1;1M"))
+        ;; Huge coords > u16::MAX clamp cleanly without wraparound
+        (let ((huge (vtermrs--encode-mouse-event term 1 0 999999 999999 nil nil nil)))
+          (should (stringp huge))
+          (should (string-prefix-p "\033[<0;" huge)))))))
+
+;;; 232. Input Safety: vtermrs-send-key / send-string / yank Never Error on Exited Process
+(ert-deftest vtermrs-ref-dead-process-send-key-string-yank-safe ()
+  "Ref test: Sending keys, strings, or yanking in a buffer with an exited process does not signal error."
+  (let ((vtermrs-backend 'libvtermrs))
+    (with-temp-buffer
+      (let* ((vtermrs--term (vtermrs--new 6 40 50 nil nil nil nil nil))
+             (proc (make-pipe-process :name "vtermrs-test-dead-input" :buffer (current-buffer)))
+             (vtermrs--process proc)
+             (vtermrs--render-timer nil)
+             (kill-ring '("PASTE_ON_DEAD")))
+        (unwind-protect
+            (progn
+              (delete-process proc)
+              (should-not (process-live-p proc))
+              (should-not (vtermrs--process-live-p))
+              ;; None of these may throw "Process ... not running"
+              (vtermrs-send-key "a")
+              (vtermrs-send-string "hello")
+              (vtermrs-yank)
+              (vtermrs--handle-kitty-keyboard-query)
+              (should t))
+          (vtermrs--cancel-render-timer))))))
+
+;;; 233. Sentinel Safety: vtermrs--sentinel Flushes Output Without Firing Modification Hooks
+(ert-deftest vtermrs-ref-sentinel-inhibits-modification-hooks ()
+  "Ref test: vtermrs--sentinel flushes final screen with inhibit-modification-hooks."
+  (let ((vtermrs-backend 'libvtermrs)
+        (hook-fired nil))
+    (with-temp-buffer
+      (let* ((vtermrs--term (vtermrs--new 4 40 50 nil nil nil nil nil))
+             (vtermrs-kill-buffer-on-exit nil)
+             (vtermrs--render-timer nil)
+             (proc (make-pipe-process :name "vtermrs-test-sentinel-hooks" :buffer (current-buffer)))
+             (after-change-functions
+              (list (lambda (_b _e _l) (setq hook-fired t)))))
+        (unwind-protect
+            (progn
+              (vtermrs--write-input vtermrs--term "FINAL_EXIT_LINE")
+              (vtermrs--sentinel proc "finished\n")
+              (should-not hook-fired)
+              (should (string-match-p "FINAL_EXIT_LINE" (buffer-string))))
+          (when (process-live-p proc)
+            (delete-process proc)))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here
