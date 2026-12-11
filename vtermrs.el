@@ -3083,13 +3083,10 @@ The function receives the URL as its argument.")
   "Handle CSI 22 J - move current screen content to scrollback.
 This clears the screen and moves its content to scrollback history."
   (when vtermrs--term
-    (let ((inhibit-read-only t))
-      (save-excursion
-        (goto-char (point-min))
-        (let ((screen-content (buffer-substring-no-properties
-                               (point-min) (point-max))))
-          (erase-buffer)
-          (vtermrs--invalidate))))))
+    (let ((inhibit-read-only t)
+          (inhibit-modification-hooks t))
+      (erase-buffer)
+      (vtermrs--invalidate))))
 
 (defun vtermrs--handle-unscroll (lines)
   "Handle CSI n +T - restore LINES from scrollback to screen.
@@ -3098,8 +3095,11 @@ This is the reverse of move-screen-to-scrollback."
     (vtermrs--invalidate)))
 
 (defun vtermrs--handle-clipboard-set (selection data)
-  "Handle clipboard set event for SELECTION with DATA."
-  (when vtermrs-enable-osc52-clipboard
+  "Handle clipboard set event for SELECTION with DATA.
+Guards against non-string or oversized (>1MB) payloads."
+  (when (and vtermrs-enable-osc52-clipboard
+             (stringp data)
+             (<= (length data) (* 1024 1024)))
     (when (display-graphic-p)
       (ignore-errors
         (pcase selection
@@ -3113,7 +3113,9 @@ This is the reverse of move-screen-to-scrollback."
 (defun vtermrs--handle-clipboard-query (selection)
   "Handle clipboard query event for SELECTION.
 Sends the clipboard content back to the terminal."
-  (when (and vtermrs-enable-osc52-clipboard vtermrs--term vtermrs--process)
+  (when (and vtermrs-enable-osc52-clipboard vtermrs--term vtermrs--process
+             (or (not (processp vtermrs--process))
+                 (process-live-p vtermrs--process)))
     (let* ((data (or (when (display-graphic-p)
                        (ignore-errors
                          (pcase selection
@@ -3613,39 +3615,46 @@ If STORE-P is non-nil, store the image data in the hash table."
 (defun vtermrs--mouse-event-to-terminal (event)
   "Convert Emacs mouse EVENT to terminal escape sequence and send it."
   (interactive "e")
-  (when (and vtermrs--term vtermrs--process (vtermrs-mouse-enabled-p))
-    (let* ((pos (event-start event))
-           (window (posn-window pos))
-           (area (posn-area pos))
-           (col-row (posn-col-row pos))
-           (col (car col-row))
-           (row (cdr col-row))
-           (button (event-basic-type event))
-           (modifiers (event-modifiers event))
-           (button-num (pcase button
-                         ('mouse-1 1)
-                         ('mouse-2 2)
-                         ('mouse-3 3)
-                         ('wheel-up 4)
-                         ('wheel-down 5)
-                         ('wheel-left 6)
-                         ('wheel-right 7)
-                         (_ 1)))
-           (event-type (cond
-                        ((memq button '(wheel-up wheel-down wheel-left wheel-right)) 0)
-                        ((memq 'down modifiers) 0)   ; button press
-                        ((memq 'drag modifiers) 2)   ; motion while pressed
-                        ((memq 'click modifiers) 1)  ; button release
-                        (t 1)))
-           (shift (if (memq 'shift modifiers) t nil))
-           (meta (if (memq 'meta modifiers) t nil))
-           (ctrl (if (memq 'control modifiers) t nil))
-           (encoded (vtermrs--encode-mouse-event
-                     vtermrs--term
-                     button-num event-type row col
-                     shift meta ctrl)))
-      (when encoded
-        (process-send-string vtermrs--process encoded)))))
+  (let* ((pos (event-start event))
+         (window (posn-window pos))
+         (area (posn-area pos))
+         (col-row (posn-col-row pos))
+         (col (and (consp col-row) (car col-row)))
+         (row (and (consp col-row) (cdr col-row))))
+    (when (and (null area) (integerp col) (integerp row))
+      (with-current-buffer (if (window-live-p window)
+                               (window-buffer window)
+                             (current-buffer))
+        (when (and vtermrs--term vtermrs--process
+                   (or (not (processp vtermrs--process))
+                       (process-live-p vtermrs--process))
+                   (vtermrs-mouse-enabled-p))
+          (let* ((button (event-basic-type event))
+                 (modifiers (event-modifiers event))
+                 (button-num (pcase button
+                               ('mouse-1 1)
+                               ('mouse-2 2)
+                               ('mouse-3 3)
+                               ('wheel-up 4)
+                               ('wheel-down 5)
+                               ('wheel-left 6)
+                               ('wheel-right 7)
+                               (_ 1)))
+                 (event-type (cond
+                              ((memq button '(wheel-up wheel-down wheel-left wheel-right)) 0)
+                              ((memq 'down modifiers) 0)   ; button press
+                              ((memq 'drag modifiers) 2)   ; motion while pressed
+                              ((memq 'click modifiers) 1)  ; button release
+                              (t 1)))
+                 (shift (if (memq 'shift modifiers) t nil))
+                 (meta (if (memq 'meta modifiers) t nil))
+                 (ctrl (if (memq 'control modifiers) t nil))
+                 (encoded (vtermrs--encode-mouse-event
+                           vtermrs--term
+                           button-num event-type row col
+                           shift meta ctrl)))
+            (when encoded
+              (process-send-string vtermrs--process encoded))))))))
 
 (defun vtermrs-mouse-down (event)
   "Handle mouse down EVENT.

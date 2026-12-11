@@ -4534,5 +4534,81 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
           (should (integerp synced-pt))
           (should (= synced-pt (point))))))))
 
+;;; ============================================================
+;;; Wave 28: Mouse Edge Cases, OSC 52 Guards & Scrollback Move Hook Safety (#226-#229)
+;;; ============================================================
+
+;;; 226. Mouse Resilience: Non-Text Area (Fringe/Mode-Line) & Nil Col-Row Never Error
+(ert-deftest vtermrs-ref-mouse-event-non-text-area-and-nil-coords-safe ()
+  "Ref test: vtermrs--mouse-event-to-terminal safely ignores non-text area or nil col-row."
+  (let ((vtermrs-backend 'libvtermrs)
+        (sent nil))
+    (with-temp-buffer
+      (let ((vtermrs--term (vtermrs--new 6 40 50 nil nil nil nil nil))
+            (vtermrs--process 'fake-proc))
+        (vtermrs--write-input vtermrs--term "\033[?1000h\033[?1006h")
+        (cl-letf (((symbol-function 'process-send-string)
+                   (lambda (_p s) (push s sent)))
+                  ((symbol-function 'posn-window) (lambda (_) nil)))
+          ;; Non-text area (mode-line) must be ignored cleanly
+          (cl-letf (((symbol-function 'posn-area) (lambda (_) 'mode-line))
+                    ((symbol-function 'posn-col-row) (lambda (_) '(0 . 0))))
+            (vtermrs--mouse-event-to-terminal (list 'down-mouse-1 (list nil 1))))
+          ;; Nil col-row must be ignored cleanly
+          (cl-letf (((symbol-function 'posn-area) (lambda (_) nil))
+                    ((symbol-function 'posn-col-row) (lambda (_) nil)))
+            (vtermrs--mouse-event-to-terminal (list 'down-mouse-1 (list nil 1))))
+          (should (null sent)))))))
+
+;;; 227. Mouse Resilience: Dead Process Ignored Without Error
+(ert-deftest vtermrs-ref-mouse-event-dead-process-safe ()
+  "Ref test: vtermrs--mouse-event-to-terminal does not error when process has exited."
+  (let ((vtermrs-backend 'libvtermrs))
+    (with-temp-buffer
+      (let* ((vtermrs--term (vtermrs--new 6 40 50 nil nil nil nil nil))
+             (proc (make-pipe-process :name "vtermrs-test-mouse-dead" :buffer (current-buffer)))
+             (vtermrs--process proc))
+        (vtermrs--write-input vtermrs--term "\033[?1000h\033[?1006h")
+        (delete-process proc)
+        (should-not (process-live-p proc))
+        (cl-letf (((symbol-function 'posn-area) (lambda (_) nil))
+                  ((symbol-function 'posn-col-row) (lambda (_) '(3 . 2)))
+                  ((symbol-function 'posn-window) (lambda (_) nil)))
+          (should (null (vtermrs--mouse-event-to-terminal (list 'down-mouse-1 (list nil 1))))))))))
+
+;;; 228. OSC 52 Clipboard Resilience: Nil/Oversized Set & Dead-Process Query Safe
+(ert-deftest vtermrs-ref-osc52-clipboard-guards ()
+  "Ref test: OSC 52 clipboard handlers ignore nil/oversized data and dead processes."
+  (let ((vtermrs-enable-osc52-clipboard t)
+        (kill-ring '("INITIAL_CLIP")))
+    ;; Nil data must not throw wrong-type-argument stringp
+    (vtermrs--handle-clipboard-set 'clipboard nil)
+    (should (equal (car kill-ring) "INITIAL_CLIP"))
+    ;; Valid UTF-8 Korean clipboard set works
+    (vtermrs--handle-clipboard-set 'clipboard "한글 클립보드")
+    (should (equal (car kill-ring) "한글 클립보드"))
+    ;; Dead process query must not throw
+    (with-temp-buffer
+      (let* ((proc (make-pipe-process :name "vtermrs-test-osc52-dead" :buffer (current-buffer)))
+             (vtermrs--term 'dummy)
+             (vtermrs--process proc))
+        (delete-process proc)
+        (should (null (vtermrs--handle-clipboard-query 'clipboard)))))))
+
+;;; 229. Scrollback Move Handler: Suppresses Modification Hooks on Erase
+(ert-deftest vtermrs-ref-move-screen-to-scrollback-inhibits-hooks ()
+  "Ref test: vtermrs--handle-move-screen-to-scrollback erases buffer with inhibit-modification-hooks."
+  (let ((hook-fired nil))
+    (with-temp-buffer
+      (let ((vtermrs--term 'dummy)
+            (after-change-functions
+             (list (lambda (_b _e _l) (setq hook-fired t)))))
+        (let ((inhibit-modification-hooks t))
+          (insert "OLD_SCREEN"))
+        (cl-letf (((symbol-function 'vtermrs--invalidate) (lambda () nil)))
+          (vtermrs--handle-move-screen-to-scrollback))
+        (should-not hook-fired)
+        (should (= (point-min) (point-max)))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here
