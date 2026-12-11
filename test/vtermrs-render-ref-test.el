@@ -5612,5 +5612,68 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
             (should (string-match-p "LIVE_MAIN" txt))
             (should-not (string-match-p "ALT_TUI_ONLY" txt))))))))
 
+;;; ============================================================
+;;; Wave 41 (Goal Deep Audit): max_scrollback Top-Trim Boundedness,
+;;; 3x3 Colored Curly Underline & Zstd Cold Eviction (#276-#278)
+;;; ============================================================
+
+;;; 276. Performance/Memory: Emacs Buffer Stays Strictly Bounded at max_scrollback + rows
+(ert-deftest vtermrs-ref-max-scrollback-buffer-strictly-bounded-3renderers ()
+  "Ref test: Pushing 40 colored lines with max_scrollback=10 keeps buffer bounded at 14 lines with 0 zombie overlays."
+  (dolist (m '(normal row-diff char-diff))
+    (let ((vtermrs-backend 'libvtermrs))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 30 10 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (dotimes (i 40)
+            (vtermrs--write-input term (format "\033[38;2;200;80;20mLINE_%02d\033[0m\r\n" i))
+            (pcase m
+              ('normal (vtermrs--redraw term))
+              ('row-diff (vtermrs--redraw-diff term))
+              ('char-diff (vtermrs--redraw-char-diff term))))
+          (let* ((lines (split-string (buffer-string) "\n"))
+                 (zombies (cl-remove-if-not
+                           (lambda (o) (= (overlay-start o) (overlay-end o)))
+                           (overlays-in (point-min) (point-max)))))
+            ;; Strictly bounded: max_scrollback(10) + rows(4) = 14 lines!
+            (should (<= (length lines) 14))
+            (should (= (length zombies) 0))
+            (should (string-match-p "LINE_39" (buffer-string)))
+            (should-not (string-match-p "LINE_00" (buffer-string)))))))))
+
+;;; 277. 3-Backend x 3-Renderer Colored Curly Underline (SGR 4:3 + 58:2) Parity
+(ert-deftest vtermrs-ref-3x3-colored-curly-underline-parity ()
+  "Ref test: ghostty, wezterm, alacritty x normal, row-diff, char-diff all render red-pink curly underline."
+  (dolist (b '(ghostty wezterm alacritty))
+    (dolist (m '(normal row-diff char-diff))
+      (let ((vtermrs-backend b))
+        (with-temp-buffer
+          (let ((term (vtermrs--new 3 30 20 nil nil nil nil nil))
+                (inhibit-read-only t))
+            (vtermrs--write-input term "\033[4:3;58:2::255:0:128mWAVE\033[0m")
+            (pcase m
+              ('normal (vtermrs--redraw term))
+              ('row-diff (vtermrs--redraw-diff term))
+              ('char-diff (vtermrs--redraw-char-diff term)))
+            (should (equal (vtermrs-ref--face-at 1)
+                           '(:underline (:color "#FF0080" :style wave))))))))))
+
+;;; 278. Zstd Cold Scrollback + Ring Eviction: Bounded Buffer & Korean RGB Intact
+(ert-deftest vtermrs-ref-zstd-cold-scrollback-eviction-bounded ()
+  "Ref test: Pushing 500 Korean RGB lines into max_scrollback=300 evicts cleanly without corruption."
+  (let ((vtermrs-backend 'libvtermrs))
+    (with-temp-buffer
+      (let ((term (vtermrs--new 4 40 300 nil nil nil nil nil))
+            (inhibit-read-only t))
+        (vtermrs--write-input
+         term
+         (mapconcat (lambda (i) (format "\033[38;2;40;180;220m한글_%03d\033[0m\r\n" i))
+                    (number-sequence 1 500) ""))
+        (vtermrs--redraw-diff term)
+        (let ((lines (split-string (buffer-string) "\n")))
+          (should (<= (length lines) 304))
+          (should (string-match-p "한글_500" (buffer-string)))
+          (should-not (string-match-p "한글_001" (buffer-string))))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

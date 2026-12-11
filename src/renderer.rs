@@ -534,6 +534,21 @@ impl BatchRenderer {
             self.linenum += rendered;
             self.sb_pending = 0;
 
+            // Keep Emacs buffer strictly bounded to `scrollback.len()` when the
+            // ring buffer evicts old lines at `max_scrollback`, preventing both
+            // unbounded Emacs buffer growth and spurious full-buffer rebuild freezes.
+            if self.sb_current > sb_len as i64 {
+                let excess = self.sb_current - sb_len as i64;
+                let pmin = env.call("point-min", [])?;
+                env.call("goto-char", [pmin])?;
+                env.call("forward-line", [excess.into_lisp(env)?])?;
+                let del_end = env.call("point", [])?;
+                env.call("remove-overlays", [pmin, del_end])?;
+                env.call("delete-region", [pmin, del_end])?;
+                self.sb_current -= excess;
+                self.linenum -= excess;
+            }
+
             // Refresh the entire visible screen so multi-line scrolls never leave stale rows.
             let full_screen_damage = DamageRegion {
                 start_row: 0,
