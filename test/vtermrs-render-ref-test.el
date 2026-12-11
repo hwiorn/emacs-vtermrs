@@ -463,5 +463,29 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
       (vtermrs-mouse-down '(mouse-1 nil))
       (should (eq called 'set-point)))))
 
+;;; 22. DEC Special Graphics (ESC ( 0 -> Box Drawing) Across ALL 4 Backends
+(ert-deftest vtermrs-ref-dec-special-graphics-all-4-backends ()
+  "Ref test: ESC ( 0 lqqqk ESC ( B renders ┌───┐ across all 4 backends including libvtermrs."
+  (dolist (b vtermrs-ref--backends)
+    (let* ((res (vtermrs-ref--render-stream b 4 20 (list "\033[H\033(0lqqqk\033(B")))
+           (row0 (nth 0 (plist-get res :rows))))
+      (should (equal row0 "┌───┐")))))
+
+;;; 23. OSC 7 Directory Change: URL-Decoded UTF-8 & Trailing Slash
+(ert-deftest vtermrs-ref-osc7-directory-url-decode-and-trailing-slash ()
+  "Ref test: OSC 7 handler URL-decodes spaces/Korean and ensures trailing slash on `default-directory'."
+  (let* ((base (make-temp-file "vtermrs-osc7-" t))
+         (sub (expand-file-name "한글 폴더" base))
+         (encoded (concat (directory-file-name base) "/%ED%95%9C%EA%B8%80%20%ED%8F%B4%EB%8D%94")))
+    (unwind-protect
+        (progn
+          (make-directory sub t)
+          (with-temp-buffer
+            (vtermrs--handle-directory-changed encoded)
+            (should (equal (file-truename default-directory)
+                           (file-name-as-directory (file-truename sub))))
+            (should (string-suffix-p "/" default-directory))))
+      (delete-directory base t))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

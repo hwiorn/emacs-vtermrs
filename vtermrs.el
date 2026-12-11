@@ -2980,9 +2980,16 @@ Sends the clipboard content back to the terminal."
     (message "vtermrs notification: %s - %s" (or title "") body)))
 
 (defun vtermrs--handle-directory-changed (dir)
-  "Handle directory change to DIR."
-  (when (and dir (file-directory-p dir))
-    (setq default-directory dir)))
+  "Handle OSC 7 directory change to DIR.
+URL-decodes UTF-8 percent-encoded paths and ensures a trailing slash
+as required by Emacs `default-directory'."
+  (when (and (stringp dir) (not (string-empty-p dir)))
+    (let* ((decoded (if (string-match-p "%" dir)
+                        (decode-coding-string (url-unhex-string dir) 'utf-8)
+                      dir))
+           (normalized (file-name-as-directory decoded)))
+      (when (file-directory-p normalized)
+        (setq default-directory normalized)))))
 
 (defun vtermrs--handle-title-changed (title)
   "Handle title change to TITLE."

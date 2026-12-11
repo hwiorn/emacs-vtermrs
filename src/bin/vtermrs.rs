@@ -568,6 +568,9 @@ impl Session {
         let mut cmd = CommandBuilder::new(&shell);
         cmd.args(args);
         cmd.cwd(&cwd);
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        cmd.env("INSIDE_EMACS", "vterm");
         for (key, value) in env {
             cmd.env(key, value);
         }
