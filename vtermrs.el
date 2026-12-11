@@ -1495,10 +1495,13 @@ SESSION-INFO is a plist with :shell, :cwd, :title."
                      (t (format "*vtermrs:%s*" (file-name-nondirectory shell))))))
     (generate-new-buffer-name base-name)))
 
+(defvar-local vtermrs--title nil
+  "Latest terminal title received via OSC 0/2.")
+
 (defun vtermrs--update-buffer-name ()
   "Update buffer name based on current session state."
   (when vtermrs--term
-    (let* ((title (ignore-errors (vtermrs--get-title vtermrs--term)))
+    (let* ((title vtermrs--title)
            (new-name (funcall vtermrs-buffer-name-function
                               (list :title title
                                     :cwd default-directory
@@ -2955,6 +2958,7 @@ Sends the clipboard content back to the terminal."
 (defun vtermrs--handle-title-changed (title)
   "Handle title change to TITLE."
   (when title
+    (setq vtermrs--title title)
     (vtermrs--update-buffer-name)))
 
 (defun vtermrs--handle-badge-changed (badge)

@@ -2086,6 +2086,117 @@ This tests the elisp logic, not actual redisplay behavior."
     (should (equal (aref vec 4) "alive"))
     (should (equal (aref vec 5) "2"))))
 
+(ert-deftest vtermrs-live-pty-env-and-color-face-properties ()
+  "Direct mode via `vtermrs-direct' must set TERM/COLORTERM, disable font-lock, and render faces."
+  (let ((vtermrs-backend 'libvtermrs)
+        (vtermrs-shell "/bin/sh")
+        (buf nil))
+    (unwind-protect
+        (progn
+          (setq buf (vtermrs-direct))
+          (with-current-buffer buf
+            (should-not font-lock-mode)
+            (let ((proc vtermrs--process))
+              (should (process-live-p proc))
+              (process-send-string
+               proc
+               "printf 'ENV:%s:%s\\n' \"$TERM\" \"$COLORTERM\"; printf '\\033[32m%s%s\\033[0m\\n' COLOR _OK\n")
+              (let ((deadline (+ (float-time) 3.0)))
+                (while (and (< (float-time) deadline)
+                            (not (string-match-p "COLOR_OK" (buffer-string))))
+                  (accept-process-output proc 0.05)
+                  (when vtermrs--term
+                    (let ((inhibit-read-only t))
+                      (vtermrs--redraw-diff vtermrs--term)))))
+              (let ((content (buffer-string)))
+                (should (string-match-p "ENV:xterm-256color:truecolor" content))
+                (should (string-match-p "COLOR_OK" content))
+                (goto-char (point-min))
+                (should (search-forward "COLOR_OK" nil t))
+                (let ((p (match-beginning 0)))
+                  (should (or (get-text-property p 'face)
+                              (cl-some (lambda (o) (overlay-get o 'face))
+                                       (overlays-at p)))))))))
+      (when (buffer-live-p buf)
+        (with-current-buffer buf
+          (when (and vtermrs--process (process-live-p vtermrs--process))
+            (set-process-query-on-exit-flag vtermrs--process nil)
+            (delete-process vtermrs--process)))
+        (kill-buffer buf)))))
+
+(ert-deftest vtermrs-no-erase-buffer-flicker-on-enter-and-scroll ()
+  "Normal scrolling, Enter presses, and keystrokes must NOT call `erase-buffer' after init."
+  (dolist (backend '(libvtermrs ghostty wezterm alacritty))
+    (let ((vtermrs-backend backend))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 10 60 200 nil nil nil nil nil))
+              (inhibit-read-only t)
+              (erase-count 0))
+          ;; Initial render (allowed to initialize buffer)
+          (vtermrs--write-input term "prompt$ init\r\n")
+          (vtermrs--redraw term)
+          ;; Spy on `erase-buffer' during subsequent scrolling + keystrokes
+          (let ((orig-erase (symbol-function 'erase-buffer)))
+            (cl-letf (((symbol-function 'erase-buffer)
+                       (lambda ()
+                         (cl-incf erase-count)
+                         (funcall orig-erase))))
+              (dotimes (i 18)
+                (vtermrs--write-input term (format "prompt$ line-%02d\r\n" i))
+                (vtermrs--redraw term)
+                (vtermrs--update term "a" nil nil nil))))
+          (should (= erase-count 0))
+          (should (string-match-p "line-17" (buffer-string))))))))
+
+(ert-deftest vtermrs-dec-modes-no-mouse-message-spam ()
+  "Toggling DEC modes (?1, ?25, ?1049, ?2004, ?1000, ?1006) must never spam *Messages*."
+  (let ((vtermrs-backend 'libvtermrs)
+        (logged nil))
+    (with-temp-buffer
+      (let ((term (vtermrs--new 24 80 100 nil nil nil nil nil))
+            (vtermrs--term nil)
+            (inhibit-read-only t))
+        (setq vtermrs--term term)
+        (let ((orig-msg (symbol-function 'message)))
+          (cl-letf (((symbol-function 'message)
+                     (lambda (fmt &rest args)
+                       (when fmt
+                         (push (apply #'format fmt args) logged))
+                       (apply orig-msg fmt args))))
+            (vtermrs--write-input
+             term
+             "\033[?1h\033[?2004h\033[?1049h\033[?25l\033[?1000h\033[?1006h\033[?1006l\033[?1000l\033[?1049l\033[?2004l\033[?1l")
+            (vtermrs--handle-events (vtermrs--poll-events term))))
+        (should-not (cl-some (lambda (m) (string-match-p "Mouse mode" m)) logged))))))
+
+(ert-deftest vtermrs-list-sessions-renders-non-empty-table ()
+  "Session list UI must render all columns even with custom global json-* settings."
+  (let ((json-object-type 'hash-table)
+        (json-array-type 'vector)
+        (json-key-type 'string)
+        (vtermrs-enable-session-management t))
+    (unwind-protect
+        (cl-letf (((symbol-function 'vtermrs--session-server-send-message)
+                   (lambda (_msg)
+                     '((type . "Sessions")
+                       (sessions . (((id . "sess-42")
+                                     (name . "build-pane")
+                                     (shell . "/bin/zsh")
+                                     (cwd . "/tmp/proj")
+                                     (attached_clients . 2)
+                                     (alive . t))))))))
+          (vtermrs-list-sessions)
+          (with-current-buffer "*vtermrs-sessions*"
+            (let ((txt (buffer-string)))
+              (should (string-match-p "sess-42" txt))
+              (should (string-match-p "/bin/zsh" txt))
+              (should (string-match-p "/tmp/proj" txt))
+              (should (string-match-p "build-pane" txt))
+              (should (string-match-p "alive" txt))
+              (should (string-match-p "2" txt)))))
+      (when (get-buffer "*vtermrs-sessions*")
+        (kill-buffer "*vtermrs-sessions*")))))
+
 (ert-deftest vtermrs-install-customization-options ()
   "Test installation customization options exist."
   (should (boundp 'vtermrs-install-dir))

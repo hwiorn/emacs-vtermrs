@@ -77,3 +77,31 @@ emacs -Q -L "$PROJECT_ROOT" -L "$PROJECT_ROOT/test" --batch \
 	-l vterm-test.el \
 	-l vtermrs-scrollback-test.el \
 	-f ert-run-tests-batch-and-exit
+
+echo ""
+echo "=== Test 5: Byte-compile undefined internal function audit ==="
+emacs -Q -L "$PROJECT_ROOT" --batch \
+	-l bytecomp \
+	-l vtermrs \
+	--eval "(let* ((tmp-elc (make-temp-file \"vtermrs-bc-\" nil \".elc\"))
+                       (byte-compile-dest-file-function (lambda (_) tmp-elc))
+                       (warnings nil)
+                       (byte-compile-log-warning-function
+                        (lambda (string &optional _pos _fill _level)
+                          (push string warnings)
+                          t)))
+                  (unwind-protect
+                      (progn
+                        (byte-compile-file (expand-file-name \"vtermrs.el\" \"$PROJECT_ROOT\"))
+                        (let ((bad (seq-filter
+                                    (lambda (w)
+                                      (and (string-match-p \"not known to be defined\" w)
+                                           (string-match-p \"vtermrs\" w)))
+                                    warnings)))
+                          (if bad
+                              (progn
+                                (dolist (b bad) (message \"[FAIL] Undefined vtermrs symbol: %s\" b))
+                                (kill-emacs 1))
+                            (message \"[OK] Zero undefined vtermrs symbols in byte-compile audit\"))))
+                    (when (file-exists-p tmp-elc)
+                      (delete-file tmp-elc))))"
