@@ -2576,7 +2576,7 @@ Supports diff-based updates: only changed rows are sent."
           (inhibit-read-only t)
           (inhibit-modification-hooks t))
       (when title
-        (rename-buffer (format "*vtermrs:%s*" title) t))
+        (vtermrs--handle-window-title-changed title))
       (when rows
         (unless vtermrs--server-row-cache
           (setq vtermrs--server-row-cache (make-hash-table :test 'eql)))
@@ -2586,8 +2586,7 @@ Supports diff-based updates: only changed rows are sent."
             (progn
               (clrhash vtermrs--server-row-cache)
               (erase-buffer)
-              (let ((row-idx 0)
-                    (total-rows (length rows)))
+              (let ((total-rows (length rows)))
                 (dotimes (i total-rows)
                   (let* ((row-data (if (vectorp rows) (aref rows i) (nth i rows)))
                          (cells (or (cdr (assoc 'c row-data)) row-data))
@@ -2612,12 +2611,28 @@ Supports diff-based updates: only changed rows are sent."
                             (make-string (or num-cols 80) ?\s)))
                 (when (< i (1- total-rows))
                   (insert "\n")))))
+            ;; Trim ghost rows & stale cache keys when terminal height shrinks
+            (when (> (hash-table-count vtermrs--server-row-cache) total-rows)
+              (let ((stale-keys nil))
+                (maphash (lambda (k _v)
+                           (when (and (integerp k) (>= k total-rows))
+                             (push k stale-keys)))
+                         vtermrs--server-row-cache)
+                (dolist (k stale-keys)
+                  (remhash k vtermrs--server-row-cache)))
+              (save-excursion
+                (goto-char (point-min))
+                (when (and (> total-rows 0) (= (forward-line (1- total-rows)) 0))
+                  (let ((trim-start (line-end-position)))
+                    (when (< trim-start (point-max))
+                      (remove-overlays trim-start (point-max))
+                      (delete-region trim-start (point-max)))))))
             (let ((rows-list (if (vectorp rows) (append rows nil) rows)))
               (dolist (row-data rows-list)
                 (let* ((row-idx (cdr (assoc 'i row-data)))
                        (cells (cdr (assoc 'c row-data)))
                        (rendered (vtermrs--server-render-row cells)))
-                  (when row-idx
+                  (when (and (integerp row-idx) (>= row-idx 0) (< row-idx total-rows))
                     (puthash row-idx rendered vtermrs--server-row-cache)
                     (save-excursion
                       (goto-char (point-min))
@@ -2634,22 +2649,20 @@ Supports diff-based updates: only changed rows are sent."
           (forward-line cursor-row)
           (move-to-column cursor-col)))))
   (when events
-    (dolist (event (if (vectorp events) (append events nil) events))
-      (let ((event-type (cdr (assoc 'event_type event))))
-        (pcase event-type
-          ("Bell" (ding))
-          ("TitleChanged"
-           (let ((new-title (cdr (assoc 'title event))))
-             (when new-title
-               (rename-buffer (format "*vtermrs:%s*" new-title) t))))
-          ("DirectoryChanged"
-           (let ((path (cdr (assoc 'path event))))
-             (when path
-               (setq default-directory path))))
-          ("ClipboardSet"
-           (let ((data (cdr (assoc 'data event))))
-             (when data
-               (kill-new data)))))))))
+    (let ((rang-bell nil))
+      (dolist (event (if (vectorp events) (append events nil) events))
+        (let ((event-type (cdr (assoc 'event_type event))))
+          (pcase event-type
+            ("Bell"
+             (unless rang-bell
+               (setq rang-bell t)
+               (ding)))
+            ("TitleChanged"
+             (vtermrs--handle-window-title-changed (cdr (assoc 'title event))))
+            ("DirectoryChanged"
+             (vtermrs--handle-directory-changed (cdr (assoc 'path event))))
+            ("ClipboardSet"
+             (vtermrs--handle-clipboard-set 'clipboard (cdr (assoc 'data event))))))))))
 
 (defun vtermrs--server-sentinel (proc event)
   "Sentinel for server connection.

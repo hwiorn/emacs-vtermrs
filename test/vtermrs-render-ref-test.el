@@ -5675,5 +5675,101 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
           (should (string-match-p "한글_500" (buffer-string)))
           (should-not (string-match-p "한글_001" (buffer-string))))))))
 
+;;; ============================================================
+;;; Wave 42 (Goal Sweep): Server Shrink Ghost-Row Trim, Unified Event Handlers,
+;;; Binary+UTF-8 Recovery & BCE Status Bar Shrink (#279-#282)
+;;; ============================================================
+
+;;; 279. Server Diff Frame Shrink: Trims Ghost Rows & Stale Cache Entries
+(ert-deftest vtermrs-ref-server-diff-frame-shrink-trims-ghost-rows ()
+  "Ref test: Shrinking nr in a server diff frame removes trailing ghost lines and stale cache keys."
+  (with-temp-buffer
+    (let ((vtermrs--server-row-cache nil)
+          (inhibit-read-only t))
+      ;; 1. Full 5-row frame
+      (vtermrs--server-render-frame
+       `((full . t) (nr . 5) (nc . 10)
+         (r . [((i . 0) (c . [((c . "0"))]))
+               ((i . 1) (c . [((c . "1"))]))
+               ((i . 2) (c . [((c . "2"))]))
+               ((i . 3) (c . [((c . "3"))]))
+               ((i . 4) (c . [((c . "4"))]))]))
+       nil)
+      (should (= (length (split-string (buffer-string) "\n")) 5))
+      ;; 2. Diff frame shrunk to 3 rows
+      (vtermrs--server-render-frame
+       `((full . :json-false) (nr . 3) (nc . 10)
+         (r . [((i . 1) (c . [((c . "X"))]))]))
+       nil)
+      (let ((rows (split-string (buffer-string) "\n")))
+        (should (= (length rows) 3))
+        (should (= (hash-table-count vtermrs--server-row-cache) 3))
+        (should (equal rows '("0" "X" "2")))))))
+
+;;; 280. Server Frame Events: Sanitized Title, Normalized Dir, Guarded Clipboard & Coalesced Bell
+(ert-deftest vtermrs-ref-server-frame-events-unified-handlers ()
+  "Ref test: Server frame events sanitize title, validate/normalize dir, respect osc52 flag, and coalesce bells."
+  (with-temp-buffer
+    (let ((vtermrs--title nil)
+          (default-directory "/")
+          (vtermrs-enable-osc52-clipboard t)
+          (kill-ring '("OLD"))
+          (ding-count 0))
+      (cl-letf (((symbol-function 'ding) (lambda (&rest _) (setq ding-count (1+ ding-count)))))
+        (vtermrs--server-render-frame
+         nil
+         [((event_type . "Bell"))
+          ((event_type . "Bell"))
+          ((event_type . "Bell"))
+          ((event_type . "TitleChanged") (title . "srv\n\x07title"))
+          ((event_type . "DirectoryChanged") (path . "/tmp"))
+          ((event_type . "DirectoryChanged") (path . "/nonexistent_vtermrs_srv_dir"))
+          ((event_type . "ClipboardSet") (data . "SRV_CLIP"))])
+        (should (= ding-count 1))
+        (should (equal vtermrs--title "srvtitle"))
+        (should (equal (file-truename default-directory) (file-truename "/tmp/")))
+        (should (equal (car kill-ring) "SRV_CLIP"))))))
+
+;;; 281. 4-Backend Invalid Binary Bytes + Valid Korean UTF-8 Recovery in char-diff
+(ert-deftest vtermrs-ref-4backend-invalid-binary-then-korean-char-diff ()
+  "Ref test: Invalid high/overlong/surrogate bytes followed by valid Korean RGB render cleanly across 4 backends."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 30 20 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input term (unibyte-string #xff #xfe #x80 #xc0 #xaf #xed #xa0 #x80))
+          (vtermrs--write-input term "\033[38;2;10;200;50m정상한글\033[0m")
+          (vtermrs--redraw-char-diff term)
+          (should (string-match-p "정상한글" (buffer-string))))))))
+
+;;; 282. 4-Backend CHT/CBT/EL 1 Parity & BCE Status Bar Shrink in char-diff
+(ert-deftest vtermrs-ref-4backend-cht-cbt-el1-and-bce-bar-shrink ()
+  "Ref test: All 4 backends agree on CHT/CBT/EL 1, and char-diff removes BCE overlays when bar shrinks."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 24 20 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input
+           term
+           "0123456789ABCDEF\033[1;1H\033[2IX\033[1ZY\r\nLINE2_TEXT\033[2;5H\033[1K")
+          (vtermrs--redraw term)
+          (let ((rows (split-string (buffer-string) "\n")))
+            (should (equal (string-trim-right (nth 0 rows)) "0123456789ABCDEFY"))
+            (should (equal (string-trim-right (nth 1 rows)) "     _TEXT")))))))
+  ;; BCE 20-col colored bar shrunk to 4-char plain "DONE" in char-diff -> 0 lingering overlays
+  (let ((vtermrs-backend 'libvtermrs))
+    (with-temp-buffer
+      (let ((term (vtermrs--new 3 20 20 nil nil nil nil nil))
+            (inhibit-read-only t))
+        (vtermrs--write-input term "\033[48;2;0;120;200mSTATUS\033[K\033[0m")
+        (vtermrs--redraw-char-diff term)
+        (should (= (length (car (split-string (buffer-string) "\n"))) 20))
+        (vtermrs--write-input term "\rDONE\033[K")
+        (vtermrs--redraw-char-diff term)
+        (should (equal (string-trim-right (car (split-string (buffer-string) "\n"))) "DONE"))
+        (should (= (length (overlays-in (point-min) (point-max))) 0))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here
