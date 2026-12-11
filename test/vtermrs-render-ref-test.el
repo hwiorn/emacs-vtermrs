@@ -64,7 +64,7 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
                   "\033[H"
                   "\033[38;2;12;180;240;48;2;30;40;50mRGB\033[0m "
                   "\033[1;3;4;9mATTR\033[0m "
-                  "\033[38;5;196mC256\033[0m"))))
+                  "\033[38;5;196;48;5;235mC256\033[0m"))))
     (dolist (b vtermrs-ref--backends)
       (let ((vtermrs-backend b))
         (with-temp-buffer
@@ -88,10 +88,11 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
               (should (eq (plist-get f :slant) 'italic))
               (should (plist-get f :underline))
               (should (plist-get f :strike-through)))
-            ;; Verify 256-color index 196 (#FF0000)
+            ;; Verify exact 256-color cube (196 = #FF0000) and grayscale (235 = #262626)
             (should (search-forward "C256" nil t))
             (let ((f (vtermrs-ref--face-at (match-beginning 0))))
-              (should (stringp (plist-get f :foreground))))))))))
+              (should (equal (upcase (plist-get f :foreground)) "#FF0000"))
+              (should (equal (upcase (plist-get f :background)) "#262626")))))))))
 
 ;;; 2. DECSTBM Scroll Region (vim / tmux / htop fixed header & footer)
 (ert-deftest vtermrs-ref-decstbm-scroll-region ()
@@ -216,6 +217,83 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
           (should (equal (vtermrs-ref--row-text 0) "=== DASHBOARD ==="))
           (should (equal (vtermrs-ref--row-text 1) "CPU: 95%"))
           (should (equal (vtermrs-ref--row-text 2) "MEM: 29%")))))))
+
+;;; 9. OSC 10/11 Foreground/Background Color Query (Vim dark/light auto-detection)
+(ert-deftest vtermrs-ref-osc11-background-color-query ()
+  "Ref test: OSC 10/11 color queries must reply with 16-bit rgb:RRRR/GGGG/BBBB even when unset."
+  (with-temp-buffer
+    (let ((vtermrs--term 'dummy-term)
+          (vtermrs--process 'dummy-proc)
+          (vtermrs--foreground-color nil)
+          (vtermrs--background-color nil)
+          (sent nil))
+      (cl-letf (((symbol-function 'process-send-string)
+                 (lambda (_proc str) (push str sent))))
+        (vtermrs--handle-color-query 'background nil)
+        (vtermrs--handle-color-query 'foreground nil)
+        (setq sent (nreverse sent))
+        (should (= (length sent) 2))
+        (should (string-match-p "\\`\e\\]11;rgb:[0-9a-f]\\{4\\}/[0-9a-f]\\{4\\}/[0-9a-f]\\{4\\}\e\\\\\\'"
+                                (nth 0 sent)))
+        (should (string-match-p "\\`\e\\]10;rgb:[0-9a-f]\\{4\\}/[0-9a-f]\\{4\\}/[0-9a-f]\\{4\\}\e\\\\\\'"
+                                (nth 1 sent)))))))
+
+;;; 10. Emacs Theme ANSI-16 Palette Sync
+(ert-deftest vtermrs-ref-theme-ansi-palette-sync ()
+  "Ref test: `vtermrs--set-ansi-palette' updates rendered ANSI-16 colors cleanly."
+  (let ((custom-palette (list "#111111" "#AA2233" "#22BB44" "#CCAA22"
+                              "#3366CC" "#9944AA" "#22AAAA" "#DDDDDD"
+                              "#555555" "#FF5566" "#55FF77" "#FFEE55"
+                              "#6699FF" "#CC77DD" "#55DDDD" "#FFFFFF")))
+    (unwind-protect
+        (progn
+          (should (vtermrs--set-ansi-palette custom-palette))
+          (let ((vtermrs-backend 'ghostty))
+            (with-temp-buffer
+              (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil))
+                    (inhibit-read-only t))
+                (vtermrs--write-input term "\033[H\033[34mBLUE\033[0m")
+                (vtermrs--redraw term)
+                (goto-char (point-min))
+                (should (search-forward "BLUE" nil t))
+                (let ((f (vtermrs-ref--face-at (match-beginning 0))))
+                  (should (equal (upcase (plist-get f :foreground)) "#3366CC")))))))
+      (vtermrs--sync-theme-palette))))
+
+;;; 11. Inline TUI Redraw (Claude Code / Codex / Agy style: ?2026 sync, rounded borders, spinners, CSI A + CSI J)
+(ert-deftest vtermrs-ref-inline-tui-claude-codex-agy ()
+  "Ref test: Inline TUI with ?2026 sync output, rounded boxes, spinners, and CSI A/J redraws."
+  (let ((frames
+         (list
+          ;; Prior scrollback + initial inline menu
+          (concat
+           (mapconcat (lambda (i) (format "history-line-%02d" i)) (number-sequence 1 12) "\r\n")
+           "\r\n"
+           "\033[?2026h\033[?25l"
+           "\033[38;2;217;119;87m╭────────────────────────╮\033[0m\r\n"
+           "\033[38;2;217;119;87m│\033[0m ⠋ \033[1mClaude / Agy / Codex\033[0m \033[38;2;217;119;87m│\033[0m\r\n"
+           "\033[38;2;217;119;87m╰────────────────────────╯\033[0m\r\n"
+           "> Option 1 (한글)\r\n"
+           "  Option 2 (日本語)"
+           "\033[?2026l")
+          ;; In-place redraw moving cursor up 4 rows + erase to end + update selection & spinner
+          (concat
+           "\033[?2026h\r\033[4A\033[0J"
+           "\033[38;2;217;119;87m╭────────────────────────╮\033[0m\r\n"
+           "\033[38;2;217;119;87m│\033[0m ⠙ \033[1mClaude / Agy / Codex\033[0m \033[38;2;217;119;87m│\033[0m\r\n"
+           "\033[38;2;217;119;87m╰────────────────────────╯\033[0m\r\n"
+           "  Option 1 (한글)\r\n"
+           "> Option 2 (日本語)"
+           "\033[?25h\033[?2026l"))))
+    (dolist (b vtermrs-ref--backends)
+      (let* ((res (vtermrs-ref--render-stream b 8 40 frames))
+             (txt (plist-get res :text)))
+        (should (string-match-p "history-line-01" txt))
+        (should (string-match-p "╭────────────────────────╮" txt))
+        (should (string-match-p "⠙ Claude / Agy / Codex" txt))
+        (should (string-match-p "> Option 2 (日本語)" txt))
+        ;; Old spinner frame must be replaced, not duplicated
+        (should-not (string-match-p "⠋ Claude" txt))))))
 
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

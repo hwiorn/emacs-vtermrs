@@ -503,6 +503,7 @@ Downloads and installs the server if not found."
 (declare-function vtermrs--available-backends "vtermrs-module")
 (declare-function vtermrs--current-os "vtermrs-module")
 (declare-function vtermrs--default-backend "vtermrs-module")
+(declare-function vtermrs--set-ansi-palette "vtermrs-module")
 
 ;;; ============================================================
 ;;; Customization
@@ -602,7 +603,7 @@ Otherwise validates that the requested backend is available."
         (message "vtermrs: Backend '%s' not available, using '%s'" requested fallback)
         fallback))))
 
-(defcustom vtermrs-enable-session-management nil
+(defcustom vtermrs-enable-session-management t
   "Enable session management via vtermrs server.
 When non-nil, terminals are managed by a separate server process
 that survives Emacs crashes. Requires vtermrs server to be running."
@@ -1025,7 +1026,6 @@ Returns non-nil if successful."
         ('normal (vtermrs--redraw vtermrs--term))
         ('row-diff (vtermrs--redraw-diff vtermrs--term))
         ('char-diff (vtermrs--redraw-char-diff vtermrs--term))))
-    (redisplay t)
     (vtermrs--maybe-trigger-virtual-scroll)))
 
 (defun vtermrs--schedule-render ()
@@ -1387,7 +1387,10 @@ These keys will not be sent to the terminal."
   "Major mode for vtermrs terminal emulator."
   :group 'vtermrs
   (vtermrs--load-module)
+  (vtermrs--sync-theme-palette)
   (font-lock-mode -1)
+  (setq-local scroll-conservatively 101)
+  (setq-local scroll-margin 0)
   (buffer-disable-undo)
   (setq buffer-read-only t)
   (setq-local scroll-conservatively 101)
@@ -3016,33 +3019,85 @@ Sends the clipboard content back to the terminal."
      (when color
        (set-cursor-color color)))))
 
+(defun vtermrs--color-to-hex (color)
+  "Convert Emacs COLOR name or hex string to `#RRGGBB', or nil if invalid."
+  (when (and (stringp color)
+             (not (member color '("unspecified" "unspecified-fg" "unspecified-bg"))))
+    (let ((rgb (color-values color)))
+      (when (and rgb (= (length rgb) 3))
+        (format "#%02X%02X%02X"
+                (/ (nth 0 rgb) 256)
+                (/ (nth 1 rgb) 256)
+                (/ (nth 2 rgb) 256))))))
+
+(defun vtermrs--sync-theme-palette ()
+  "Sync the active Emacs theme's ANSI 16-color palette to the Rust renderer.
+Reads colors from `vterm-color-*' / `ansi-color-*' faces when available."
+  (when (fboundp 'vtermrs--set-ansi-palette)
+    (let* ((normal-faces
+            '((vterm-color-black ansi-color-black "#2B2B2B")
+              (vterm-color-red ansi-color-red "#CC6666")
+              (vterm-color-green ansi-color-green "#B5BD68")
+              (vterm-color-yellow ansi-color-yellow "#F0C674")
+              (vterm-color-blue ansi-color-blue "#81A2BE")
+              (vterm-color-magenta ansi-color-magenta "#B294BB")
+              (vterm-color-cyan ansi-color-cyan "#8ABEB7")
+              (vterm-color-white ansi-color-white "#C5C8C6")))
+           (bright-faces
+            '((vterm-color-bright-black ansi-color-bright-black "#666666")
+              (vterm-color-bright-red ansi-color-bright-red "#D54E53")
+              (vterm-color-bright-green ansi-color-bright-green "#B9CA4A")
+              (vterm-color-bright-yellow ansi-color-bright-yellow "#E7C547")
+              (vterm-color-bright-blue ansi-color-bright-blue "#7AA6DA")
+              (vterm-color-bright-magenta ansi-color-bright-magenta "#C397D8")
+              (vterm-color-bright-cyan ansi-color-bright-cyan "#70C0B1")
+              (vterm-color-bright-white ansi-color-bright-white "#EAEAEA")))
+           (resolve
+            (lambda (spec)
+              (let ((f1 (nth 0 spec))
+                    (f2 (nth 1 spec))
+                    (fallback (nth 2 spec)))
+                (or (and (facep f1) (vtermrs--color-to-hex (face-foreground f1 nil t)))
+                    (and (facep f2) (vtermrs--color-to-hex (face-foreground f2 nil t)))
+                    fallback))))
+           (palette (append (mapcar resolve normal-faces)
+                            (mapcar resolve bright-faces))))
+      (vtermrs--set-ansi-palette palette))))
+
 (defun vtermrs--handle-color-query (target index)
   "Handle color query for TARGET (palette INDEX if applicable).
-Sends the current color back to the terminal."
+Sends the current color back to the terminal, falling back to Emacs's
+active default theme colors so applications like Vim detect dark/light mode."
   (when (and vtermrs--term vtermrs--process)
     (let ((color (pcase target
                    ('palette (and index (aref vtermrs--color-palette index)))
-                   ('foreground vtermrs--foreground-color)
-                   ('background vtermrs--background-color)
-                   ('cursor vtermrs--cursor-color))))
+                   ('foreground (or (vtermrs--color-to-hex vtermrs--foreground-color)
+                                    (vtermrs--color-to-hex (face-foreground 'default nil t))
+                                    "#C5C8C6"))
+                   ('background (or (vtermrs--color-to-hex vtermrs--background-color)
+                                    (vtermrs--color-to-hex (face-background 'default nil t))
+                                    "#1D1F21"))
+                   ('cursor (or (vtermrs--color-to-hex vtermrs--cursor-color)
+                                (vtermrs--color-to-hex (face-background 'cursor nil t))
+                                "#C5C8C6")))))
       (when color
         (let ((response (vtermrs--encode-color-response target index color)))
           (when response
             (process-send-string vtermrs--process response)))))))
 
 (defun vtermrs--encode-color-response (target index color)
-  "Encode color response for TARGET (INDEX if palette) with COLOR."
+  "Encode color response for TARGET (INDEX if palette) with COLOR.
+Uses standard 16-bit XTerm `rgb:RRRR/GGGG/BBBB' format."
   (when color
-    (let* ((rgb (color-values color))
-           (r (/ (nth 0 rgb) 256))
-           (g (/ (nth 1 rgb) 256))
-           (b (/ (nth 2 rgb) 256))
-           (color-str (format "rgb:%02x/%02x/%02x" r g b)))
-      (pcase target
-        ('palette (format "\e]4;%d;%s\e\\" index color-str))
-        ('foreground (format "\e]10;%s\e\\" color-str))
-        ('background (format "\e]11;%s\e\\" color-str))
-        ('cursor (format "\e]12;%s\e\\" color-str))))))
+    (let* ((rgb (color-values color)))
+      (when (and rgb (= (length rgb) 3))
+        (let ((color-str (format "rgb:%04x/%04x/%04x"
+                                 (nth 0 rgb) (nth 1 rgb) (nth 2 rgb))))
+          (pcase target
+            ('palette (format "\e]4;%d;%s\e\\" index color-str))
+            ('foreground (format "\e]10;%s\e\\" color-str))
+            ('background (format "\e]11;%s\e\\" color-str))
+            ('cursor (format "\e]12;%s\e\\" color-str))))))))
 
 (defvar-local vtermrs--cursor-shape 'box
   "Current cursor shape: box, bar, or hbar.")

@@ -4,10 +4,59 @@ use crate::backend::{Cell, CellAttrs, Color, CursorPos, DamageRegion, UnderlineS
 use crate::scrollback::RingScrollback;
 use anyhow::Result;
 use emacs::{Env, IntoLisp, Value};
+use parking_lot::RwLock;
 use rayon::prelude::*;
 use similar::{ChangeTag, TextDiff};
+use std::sync::LazyLock;
 
 use unicode_normalization::UnicodeNormalization;
+
+static ANSI_PALETTE: LazyLock<RwLock<[String; 16]>> = LazyLock::new(|| {
+    RwLock::new([
+        "#2B2B2B".to_string(),
+        "#CC6666".to_string(),
+        "#B5BD68".to_string(),
+        "#F0C674".to_string(),
+        "#81A2BE".to_string(),
+        "#B294BB".to_string(),
+        "#8ABEB7".to_string(),
+        "#C5C8C6".to_string(),
+        "#666666".to_string(),
+        "#D54E53".to_string(),
+        "#B9CA4A".to_string(),
+        "#E7C547".to_string(),
+        "#7AA6DA".to_string(),
+        "#C397D8".to_string(),
+        "#70C0B1".to_string(),
+        "#EAEAEA".to_string(),
+    ])
+});
+
+pub fn indexed_color_hex(idx: u8) -> String {
+    let i = idx as i32;
+    if i < 16 {
+        let palette = ANSI_PALETTE.read();
+        palette[i as usize].clone()
+    } else if i < 232 {
+        let idx = i - 16;
+        let r = idx / 36;
+        let g = (idx % 36) / 6;
+        let b = idx % 6;
+        format!(
+            "#{:02X}{:02X}{:02X}",
+            if r == 0 { 0 } else { 55 + r * 40 },
+            if g == 0 { 0 } else { 55 + g * 40 },
+            if b == 0 { 0 } else { 55 + b * 40 }
+        )
+    } else {
+        let gray = 8 + (i - 232) * 10;
+        format!("#{:02X}{:02X}{:02X}", gray, gray, gray)
+    }
+}
+
+pub fn set_ansi_palette(colors: [String; 16]) {
+    *ANSI_PALETTE.write() = colors;
+}
 
 /// Pre-rendered frame data for efficient Elisp application
 #[derive(Debug, Clone)]
@@ -464,6 +513,15 @@ impl BatchRenderer {
         } else {
             // Normal screen update: update damaged visible rows in-place without erasing buffer
             // or touching scrollback (eliminates flicker on Enter / scrolling / full-screen updates).
+            let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
+            let mut user_scrolled_up = false;
+            if win.is_not_nil() && self.sb_current > 0 {
+                let win_start: i64 = env.call("window-start", [win])?.into_rust()?;
+                self.goto_line(env, self.sb_current + 1)?;
+                let screen_start_before: i64 = env.call("point", [])?.into_rust()?;
+                user_scrolled_up = win_start < screen_start_before;
+            }
+
             let effective_damage = if is_full {
                 DamageRegion {
                     start_row: 0,
@@ -474,6 +532,15 @@ impl BatchRenderer {
                 damage.clone()
             };
             self.refresh_damaged_rows_text_property(env, backend, &effective_damage, cols)?;
+
+            // Keep window-start pinned to the live screen top when not browsing scrollback,
+            // preventing Emacs from recentering/drifting during inline TUI redraws (claude/codex/agy).
+            if win.is_not_nil() && !user_scrolled_up {
+                let screen_start_line = self.sb_current + 1;
+                self.goto_line(env, screen_start_line)?;
+                let screen_start_pos = env.call("point", [])?;
+                env.call("set-window-start", [win, screen_start_pos, env.intern("t")?])?;
+            }
         }
 
         Ok(())
@@ -1385,14 +1452,8 @@ impl BatchRenderer {
         match color {
             Color::Default => Ok(None),
             Color::Indexed(idx) => {
-                let args = env.call("list", &[])?;
-                let result =
-                    env.call("vtermrs--get-color", [(*idx as i64).into_lisp(env)?, args])?;
-                if result.is_not_nil() {
-                    Ok(Some(result))
-                } else {
-                    Ok(None)
-                }
+                let hex = indexed_color_hex(*idx);
+                Ok(Some(hex.into_lisp(env)?))
             }
             Color::Rgb(r, g, b) => {
                 let color_str = format!("#{:02X}{:02X}{:02X}", r, g, b);
@@ -1488,13 +1549,8 @@ impl BatchRenderer {
             Color::Indexed(idx) => {
                 let i = *idx as i32;
                 if i < 16 {
-                    // Must match vtermrs--color-palette in vtermrs.el
-                    const COLORS: [&str; 16] = [
-                        "#2B2B2B", "#E00000", "#00E000", "#E0E000", "#0000E0", "#E000E0",
-                        "#00E0E0", "#F0F0F0", "#5F5F5F", "#FF5F5F", "#5FFF5F", "#FFFF5F",
-                        "#5F5FFF", "#FF5FFF", "#5FFFFF", "#FFFFFF",
-                    ];
-                    COLORS.get(i as usize).map(|s| s.to_string())
+                    let palette = ANSI_PALETTE.read();
+                    palette.get(i as usize).cloned()
                 } else if i < 232 {
                     let idx = i - 16;
                     let r = idx / 36;

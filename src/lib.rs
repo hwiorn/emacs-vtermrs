@@ -619,12 +619,8 @@ macro_rules! with_term_read {
 
 #[defun(name = "vtermrs--get-color")]
 fn get_color<'a>(env: &'a Env, idx: i64, _args: Value<'a>) -> Result<Value<'a>> {
-    const COLORS: [&str; 16] = [
-        "#000000", "#E00000", "#00E000", "#E0E000", "#0000E0", "#E000E0", "#00E0E0", "#E0E0E0",
-        "#808080", "#FF0000", "#00FF00", "#FFFF00", "#0000FF", "#FF00FF", "#00FFFF", "#FFFFFF",
-    ];
-    let i = ((idx % 16) + 16) % 16;
-    COLORS[i as usize].into_lisp(env)
+    let clamped = idx.clamp(0, 255) as u8;
+    renderer::indexed_color_hex(clamped).into_lisp(env)
 }
 
 #[defun(name = "vtermrs--goto-line")]
@@ -2696,6 +2692,26 @@ fn encode_clipboard_response<'a>(
 
 /// Returns a list of available backends compiled into this module.
 /// Each backend is returned as a symbol (e.g., 'libvterm, 'wezterm, 'ghostty, 'alacritty, 'libvtermrs).
+/// Update the active ANSI 16-color palette used by the renderer (e.g. from Emacs theme).
+#[defun]
+fn set_ansi_palette<'e>(env: &'e Env, colors: Value<'e>) -> Result<Value<'e>> {
+    let mut palette: Vec<String> = Vec::with_capacity(16);
+    let mut cur = colors;
+    while cur.is_not_nil() && palette.len() < 16 {
+        let head = env.call("car", [cur])?;
+        let s: String = head.into_rust()?;
+        palette.push(s);
+        cur = env.call("cdr", [cur])?;
+    }
+    if palette.len() == 16 {
+        if let Ok(arr) = palette.try_into() {
+            renderer::set_ansi_palette(arr);
+            return env.intern("t");
+        }
+    }
+    env.intern("nil")
+}
+
 /// This allows Elisp to query which backends are available at runtime.
 #[defun]
 fn available_backends<'a>(env: &'a Env) -> Result<Value<'a>> {

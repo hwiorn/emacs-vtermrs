@@ -432,9 +432,9 @@ When a key is sent, the terminal should be invalidated (return 1)."
     (let ((face-r (vterm-test-get-face-at 1))
           (face-g (vterm-test-get-face-at 2))
           (face-b (vterm-test-get-face-at 3)))
-      (should (vterm-test-face-has-property face-r :foreground "#E00000"))
-      (should (vterm-test-face-has-property face-g :foreground "#00E000"))
-      (should (vterm-test-face-has-property face-b :foreground "#0000E0")))))
+      (should (vterm-test-face-has-property face-r :foreground "#CC6666"))
+      (should (vterm-test-face-has-property face-g :foreground "#B5BD68"))
+      (should (vterm-test-face-has-property face-b :foreground "#81A2BE")))))
 
 (ert-deftest vterm-render-basic-background-colors ()
   "Verify basic background colors render correctly."
@@ -444,9 +444,9 @@ When a key is sent, the terminal should be invalidated (return 1)."
     (let ((face-r (vterm-test-get-face-at 1))
           (face-g (vterm-test-get-face-at 2))
           (face-b (vterm-test-get-face-at 3)))
-      (should (vterm-test-face-has-property face-r :background "#E00000"))
-      (should (vterm-test-face-has-property face-g :background "#00E000"))
-      (should (vterm-test-face-has-property face-b :background "#0000E0")))))
+      (should (vterm-test-face-has-property face-r :background "#CC6666"))
+      (should (vterm-test-face-has-property face-g :background "#B5BD68"))
+      (should (vterm-test-face-has-property face-b :background "#81A2BE")))))
 
 (ert-deftest vterm-render-256-colors ()
   "Verify 256-color palette renders correctly."
@@ -508,7 +508,7 @@ When a key is sent, the terminal should be invalidated (return 1)."
     (vterm--write-input term "\033[1;31;4mTEST\033[0m")
     (vterm--redraw term)
     (let ((face (vterm-test-get-face-at 1)))
-      (should (vterm-test-face-has-property face :foreground "#E00000"))
+      (should (vterm-test-face-has-property face :foreground "#CC6666"))
       (should (vterm-test-face-has-property face :weight 'bold))
       (should (vterm-test-face-has-property face :underline 't)))))
 
@@ -541,7 +541,7 @@ When a key is sent, the terminal should be invalidated (return 1)."
     (vterm--redraw term)
     (let ((face-red (vterm-test-get-face-at 1))
           (face-normal (vterm-test-get-face-at 4)))
-      (should (vterm-test-face-has-property face-red :foreground "#E00000"))
+      (should (vterm-test-face-has-property face-red :foreground "#CC6666"))
       (should (null face-normal)))))
 
 ;;; Cursor Movement Verification Tests
