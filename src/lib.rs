@@ -540,39 +540,41 @@ fn process_key_generic<B: VtBackend>(backend: &mut B, key: &str, modifiers: Modi
     match key {
         "<start_paste>" => backend.keyboard_start_paste(),
         "<end_paste>" => backend.keyboard_end_paste(),
-        "<tab>" => backend.keyboard_key(TermKey::Tab, modifiers),
-        "<backtab>" | "<iso-lefttab>" => backend.keyboard_key(TermKey::Tab, modifiers | Modifiers::SHIFT),
-        "<backspace>" => backend.keyboard_key(TermKey::Backspace, modifiers),
-        "<escape>" => backend.keyboard_key(TermKey::Escape, modifiers),
+        "<tab>" | "TAB" => backend.keyboard_key(TermKey::Tab, modifiers),
+        "<backtab>" | "<iso-lefttab>" => {
+            backend.keyboard_key(TermKey::Tab, modifiers | Modifiers::SHIFT)
+        }
+        "<backspace>" | "DEL" | "backspace" => backend.keyboard_key(TermKey::Backspace, modifiers),
+        "<escape>" | "ESC" => backend.keyboard_key(TermKey::Escape, modifiers),
         "<return>" | "RET" => backend.keyboard_unichar('\r', modifiers),
-        "<up>" => backend.keyboard_key(TermKey::Up, modifiers),
-        "<down>" => backend.keyboard_key(TermKey::Down, modifiers),
-        "<left>" => backend.keyboard_key(TermKey::Left, modifiers),
-        "<right>" => backend.keyboard_key(TermKey::Right, modifiers),
-        "<insert>" => backend.keyboard_key(TermKey::Insert, modifiers),
-        "<delete>" => backend.keyboard_key(TermKey::Delete, modifiers),
-        "<home>" => backend.keyboard_key(TermKey::Home, modifiers),
-        "<end>" => backend.keyboard_key(TermKey::End, modifiers),
-        "<prior>" => backend.keyboard_key(TermKey::PageUp, modifiers),
-        "<next>" => backend.keyboard_key(TermKey::PageDown, modifiers),
-        "<f1>" => backend.keyboard_key(TermKey::Function(1), modifiers),
-        "<f2>" => backend.keyboard_key(TermKey::Function(2), modifiers),
-        "<f3>" => backend.keyboard_key(TermKey::Function(3), modifiers),
-        "<f4>" => backend.keyboard_key(TermKey::Function(4), modifiers),
-        "<f5>" => backend.keyboard_key(TermKey::Function(5), modifiers),
-        "<f6>" => backend.keyboard_key(TermKey::Function(6), modifiers),
-        "<f7>" => backend.keyboard_key(TermKey::Function(7), modifiers),
-        "<f8>" => backend.keyboard_key(TermKey::Function(8), modifiers),
-        "<f9>" => backend.keyboard_key(TermKey::Function(9), modifiers),
-        "<f10>" => backend.keyboard_key(TermKey::Function(10), modifiers),
-        "<f11>" => backend.keyboard_key(TermKey::Function(11), modifiers),
-        "<f12>" => backend.keyboard_key(TermKey::Function(12), modifiers),
+        "<up>" | "up" => backend.keyboard_key(TermKey::Up, modifiers),
+        "<down>" | "down" => backend.keyboard_key(TermKey::Down, modifiers),
+        "<left>" | "left" => backend.keyboard_key(TermKey::Left, modifiers),
+        "<right>" | "right" => backend.keyboard_key(TermKey::Right, modifiers),
+        "<insert>" | "insert" => backend.keyboard_key(TermKey::Insert, modifiers),
+        "<delete>" | "delete" => backend.keyboard_key(TermKey::Delete, modifiers),
+        "<home>" | "home" => backend.keyboard_key(TermKey::Home, modifiers),
+        "<end>" | "end" => backend.keyboard_key(TermKey::End, modifiers),
+        "<prior>" | "prior" => backend.keyboard_key(TermKey::PageUp, modifiers),
+        "<next>" | "next" => backend.keyboard_key(TermKey::PageDown, modifiers),
+        "<f1>" | "f1" => backend.keyboard_key(TermKey::Function(1), modifiers),
+        "<f2>" | "f2" => backend.keyboard_key(TermKey::Function(2), modifiers),
+        "<f3>" | "f3" => backend.keyboard_key(TermKey::Function(3), modifiers),
+        "<f4>" | "f4" => backend.keyboard_key(TermKey::Function(4), modifiers),
+        "<f5>" | "f5" => backend.keyboard_key(TermKey::Function(5), modifiers),
+        "<f6>" | "f6" => backend.keyboard_key(TermKey::Function(6), modifiers),
+        "<f7>" | "f7" => backend.keyboard_key(TermKey::Function(7), modifiers),
+        "<f8>" | "f8" => backend.keyboard_key(TermKey::Function(8), modifiers),
+        "<f9>" | "f9" => backend.keyboard_key(TermKey::Function(9), modifiers),
+        "<f10>" | "f10" => backend.keyboard_key(TermKey::Function(10), modifiers),
+        "<f11>" | "f11" => backend.keyboard_key(TermKey::Function(11), modifiers),
+        "<f12>" | "f12" => backend.keyboard_key(TermKey::Function(12), modifiers),
         "<kp-enter>" => backend.keyboard_key(TermKey::KeypadEnter, modifiers),
         "SPC" => backend.keyboard_unichar(' ', modifiers),
         "<clear_scrollback>" | "<start>" | "<stop>" => {}
         _ => {
             if key == "j" && modifiers.contains(Modifiers::CTRL) {
-                backend.keyboard_unichar('\n', Modifiers::empty());
+                backend.keyboard_unichar('\n', modifiers & Modifiers::ALT);
             } else if let Some(c) = key.chars().next() {
                 if key.chars().count() == 1 {
                     backend.keyboard_unichar(c, modifiers);

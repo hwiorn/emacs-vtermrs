@@ -4696,5 +4696,104 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
           (when (process-live-p proc)
             (delete-process proc)))))))
 
+;;; ============================================================
+;;; Wave 30: Direct-Mode Key Aliases, Modifiers, DECCKM & Bracketed Paste (#234-#237)
+;;; ============================================================
+
+;;; 234. Direct-Mode Keys: Short Names (TAB/DEL/ESC/up/down/left/right/f1) Work Across 4 Backends
+(ert-deftest vtermrs-ref-direct-mode-short-key-names-4backends ()
+  "Ref test: Direct mode vtermrs--update accepts short key names without angle brackets."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b)
+          (captured nil))
+      (cl-letf (((symbol-function 'vtermrs--flush-output)
+                 (lambda (s) (setq captured (concat captured s)))))
+        (with-temp-buffer
+          (let ((term (vtermrs--new 6 40 50 nil nil nil nil nil)))
+            (dolist (tc '(("TAB" "\t") ("ESC" "\e") ("up" "\e[A") ("down" "\e[B")
+                          ("right" "\e[C") ("left" "\e[D") ("f1" "\eOP")))
+              (setq captured nil)
+              (vtermrs--update term (nth 0 tc) nil nil nil)
+              (should (equal captured (nth 1 tc))))
+            (setq captured nil)
+            (vtermrs--update term "DEL" nil nil nil)
+            (should (member captured '("\177" "\x08")))))))))
+
+;;; 235. Direct-Mode Keys: Ctrl+C, C-M-j, Shift+Tab & Modified Arrows Across 4 Backends
+(ert-deftest vtermrs-ref-direct-mode-modifiers-and-cmj-4backends ()
+  "Ref test: Direct mode encodes C-c, C-M-j, Backtab, and C-left across all 4 backends."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b)
+          (captured nil))
+      (cl-letf (((symbol-function 'vtermrs--flush-output)
+                 (lambda (s) (setq captured (concat captured s)))))
+        (with-temp-buffer
+          (let ((term (vtermrs--new 6 40 50 nil nil nil nil nil)))
+            (setq captured nil)
+            (vtermrs--update term "c" nil nil t)
+            (should (equal captured "\x03"))
+            (setq captured nil)
+            (vtermrs--update term "j" nil t t)
+            (should (equal captured "\e\n"))
+            (setq captured nil)
+            (vtermrs--update term "<backtab>" nil nil nil)
+            (should (equal captured "\e[Z"))
+            (setq captured nil)
+            (vtermrs--update term "<left>" nil nil t)
+            (should (equal captured "\e[1;5D"))))))))
+
+;;; 236. Direct-Mode Keys: DECCKM (CSI ? 1 h / l) Application Cursor Keys Across 4 Backends
+(ert-deftest vtermrs-ref-direct-mode-decckm-cursor-keys-4backends ()
+  "Ref test: CSI ? 1 h switches arrows to SS3 (\\eOA..D) and CSI ? 1 l restores CSI (\\e[A..D)."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b)
+          (captured nil))
+      (cl-letf (((symbol-function 'vtermrs--flush-output)
+                 (lambda (s) (setq captured (concat captured s)))))
+        (with-temp-buffer
+          (let ((term (vtermrs--new 6 40 50 nil nil nil nil nil)))
+            (setq captured nil)
+            (vtermrs--update term "<up>" nil nil nil)
+            (should (equal captured "\e[A"))
+            (vtermrs--write-input term "\033[?1h")
+            (setq captured nil)
+            (vtermrs--update term "<up>" nil nil nil)
+            (should (equal captured "\eOA"))
+            (setq captured nil)
+            (vtermrs--update term "<down>" nil nil nil)
+            (should (equal captured "\eOB"))
+            (vtermrs--write-input term "\033[?1l")
+            (setq captured nil)
+            (vtermrs--update term "<up>" nil nil nil)
+            (should (equal captured "\e[A"))))))))
+
+;;; 237. Direct-Mode Keys: Bracketed Paste (CSI ? 2004 h / l) Across 4 Backends
+(ert-deftest vtermrs-ref-direct-mode-bracketed-paste-4backends ()
+  "Ref test: <start_paste>/<end_paste> emit CSI 200~/201~ only when DEC 2004 is enabled."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b)
+          (captured nil))
+      (cl-letf (((symbol-function 'vtermrs--flush-output)
+                 (lambda (s) (setq captured (concat captured s)))))
+        (with-temp-buffer
+          (let ((term (vtermrs--new 6 40 50 nil nil nil nil nil)))
+            ;; Disabled by default -> nil / empty
+            (setq captured nil)
+            (vtermrs--update term "<start_paste>" nil nil nil)
+            (should (or (null captured) (equal captured "")))
+            ;; Enable DEC 2004 -> emits bracketed paste markers
+            (vtermrs--write-input term "\033[?2004h")
+            (setq captured nil)
+            (vtermrs--update term "<start_paste>" nil nil nil)
+            (should (equal captured "\e[200~"))
+            (setq captured nil)
+            (vtermrs--update term "<end_paste>" nil nil nil)
+            (should (equal captured "\e[201~"))
+            ;; Disable DEC 2004 -> stops emitting markers
+            (vtermrs--write-input term "\033[?2004l")
+            (setq captured nil)
+            (vtermrs--update term "<start_paste>" nil nil nil)
+            (should (or (null captured) (equal captured "")))))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here
