@@ -1386,15 +1386,19 @@ These keys will not be sent to the terminal."
   (vtermrs-send-key "l" nil nil t))
 
 (defun vtermrs-yank ()
-  "Yank text into the terminal."
+  "Yank text into the terminal (supports both Direct and Server modes)."
   (interactive)
   (let ((text (current-kill 0)))
     (when text
-      (vtermrs-send-key "<start_paste>")
-      (let ((output (vtermrs--send-string vtermrs--term text)))
-        (when (and output (stringp output) vtermrs--process)
-          (process-send-string vtermrs--process output)))
-      (vtermrs-send-key "<end_paste>"))))
+      (cond
+       ((bound-and-true-p vtermrs--server-mode)
+        (vtermrs--server-send-input text))
+       (vtermrs--term
+        (vtermrs-send-key "<start_paste>")
+        (let ((output (vtermrs--send-string vtermrs--term text)))
+          (when (and output (stringp output) vtermrs--process)
+            (process-send-string vtermrs--process output)))
+        (vtermrs-send-key "<end_paste>"))))))
 
 (define-derived-mode vtermrs-mode fundamental-mode "VTermRS"
   "Major mode for vtermrs terminal emulator."
@@ -2353,15 +2357,18 @@ Handles both old format (fg/bg/attrs) and new compact format (f/b/a)."
     (when (eq (or (cdr (assoc 'S attrs)) (cdr (assoc 'strikethrough attrs))) t)
       (push '(:strike-through t) face-props))
     (when (eq (or (cdr (assoc 'R attrs)) (cdr (assoc 'reverse attrs))) t)
-      (let ((new-props nil))
-        (dolist (prop face-props)
-          (cond
-           ((eq (car prop) :foreground)
-            (push (cons :background (cdr prop)) new-props))
-           ((eq (car prop) :background)
-            (push (cons :foreground (cdr prop)) new-props))
-           (t (push prop new-props))))
-        (setq face-props new-props)))
+      (let ((has-color (cl-some (lambda (p) (memq (car p) '(:foreground :background))) face-props)))
+        (if has-color
+            (let ((new-props nil))
+              (dolist (prop face-props)
+                (cond
+                 ((eq (car prop) :foreground)
+                  (push (cons :background (cdr prop)) new-props))
+                 ((eq (car prop) :background)
+                  (push (cons :foreground (cdr prop)) new-props))
+                 (t (push prop new-props))))
+              (setq face-props new-props))
+          (push '(:inverse-video t) face-props))))
     (apply #'append face-props)))
 
 (defun vtermrs--server-render-row (row-cells)
@@ -3437,19 +3444,29 @@ If STORE-P is non-nil, store the image data in the hash table."
         (process-send-string vtermrs--process encoded)))))
 
 (defun vtermrs-mouse-down (event)
-  "Handle mouse down EVENT."
+  "Handle mouse down EVENT.
+Forwards to terminal when mouse tracking is active; otherwise falls back to
+standard Emacs mouse window-focus and drag selection."
   (interactive "e")
-  (vtermrs--mouse-event-to-terminal event))
+  (if (vtermrs-mouse-enabled-p)
+      (vtermrs--mouse-event-to-terminal event)
+    (if (memq 'down (event-modifiers event))
+        (mouse-drag-region event)
+      (mouse-set-point event))))
 
 (defun vtermrs-mouse-drag (event)
   "Handle mouse drag EVENT."
   (interactive "e")
-  (vtermrs--mouse-event-to-terminal event))
+  (if (vtermrs-mouse-enabled-p)
+      (vtermrs--mouse-event-to-terminal event)
+    (mouse-set-region event)))
 
 (defun vtermrs-mouse-up (event)
   "Handle mouse up EVENT."
   (interactive "e")
-  (vtermrs--mouse-event-to-terminal event))
+  (if (vtermrs-mouse-enabled-p)
+      (vtermrs--mouse-event-to-terminal event)
+    (mouse-set-point event)))
 
 (defun vtermrs-wheel-up (event)
   "Handle wheel up EVENT."

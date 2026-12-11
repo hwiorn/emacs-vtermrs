@@ -435,5 +435,33 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
       (vtermrs-send-shift-return)
       (should (equal (car sent) "\e\r")))))
 
+;;; 19. Server Mode Default-Color Reverse Video (vim/less/htop statusline)
+(ert-deftest vtermrs-ref-server-mode-default-reverse-video ()
+  "Ref test: Server mode cell with reverse=t and default colors must set :inverse-video t."
+  (let ((face (vtermrs--server-cell-to-face '((c . "X") (a . ((R . t)))))))
+    (should (eq (plist-get face :inverse-video) t))))
+
+;;; 20. Server Mode Yank Works Without Local `vtermrs--term'
+(ert-deftest vtermrs-ref-server-mode-yank ()
+  "Ref test: `vtermrs-yank' in server mode sends clipboard text via `vtermrs--server-send-input'."
+  (let ((vtermrs--server-mode t)
+        (vtermrs--term nil)
+        (sent nil))
+    (cl-letf (((symbol-function 'current-kill) (lambda (_n &optional _do-not-move) "pasted-text"))
+              ((symbol-function 'vtermrs--server-send-input) (lambda (s) (push s sent))))
+      (vtermrs-yank)
+      (should (equal sent '("pasted-text"))))))
+
+;;; 21. Mouse Click Falls Back to Emacs Focus/Selection When Mouse Tracking Is Off
+(ert-deftest vtermrs-ref-mouse-down-fallback-when-disabled ()
+  "Ref test: `vtermrs-mouse-down' falls back to `mouse-set-point' when mouse mode is off."
+  (let ((vtermrs--term nil)
+        (called nil))
+    (cl-letf (((symbol-function 'vtermrs-mouse-enabled-p) (lambda () nil))
+              ((symbol-function 'event-modifiers) (lambda (_e) '(click)))
+              ((symbol-function 'mouse-set-point) (lambda (_e) (setq called 'set-point))))
+      (vtermrs-mouse-down '(mouse-1 nil))
+      (should (eq called 'set-point)))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here
