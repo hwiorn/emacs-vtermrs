@@ -700,10 +700,35 @@ impl OscInterceptor {
     }
 
     pub fn process(&mut self, input: &[u8]) -> Vec<u8> {
-        self.passthrough.clear();
+        // SIMD fast path: pure plain-text chunk with no ESC byte while in Ground state.
+        if self.state == ParserState::Ground && memchr::memchr(0x1B, input).is_none() {
+            return input.to_vec();
+        }
 
-        for &byte in input {
-            self.process_byte(byte);
+        self.passthrough.clear();
+        self.passthrough.reserve(input.len());
+
+        let mut i = 0;
+        let len = input.len();
+        while i < len {
+            if self.state == ParserState::Ground {
+                match memchr::memchr(0x1B, &input[i..]) {
+                    Some(offset) => {
+                        if offset > 0 {
+                            self.passthrough.extend_from_slice(&input[i..i + offset]);
+                        }
+                        self.state = ParserState::Escape;
+                        i += offset + 1;
+                    }
+                    None => {
+                        self.passthrough.extend_from_slice(&input[i..]);
+                        break;
+                    }
+                }
+            } else {
+                self.process_byte(input[i]);
+                i += 1;
+            }
         }
 
         self.flush_incomplete();

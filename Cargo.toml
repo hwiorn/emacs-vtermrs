@@ -54,8 +54,9 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # Zero-copy serialization
 rkyv = { version = "0.8", features = ["bytecheck"] }
 
-# Scrollback cold-tier compression
+# Scrollback cold-tier compression & SIMD byte scanning
 zstd = "0.13"
+memchr = "2"
 
 # Backend Options (Optional features)
 vtparse = { version = "0.7", optional = true }

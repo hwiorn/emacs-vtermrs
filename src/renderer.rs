@@ -32,6 +32,20 @@ static ANSI_PALETTE: LazyLock<RwLock<[String; 16]>> = LazyLock::new(|| {
     ])
 });
 
+#[inline]
+fn rgb_to_hex_buf(r: u8, g: u8, b: u8) -> [u8; 7] {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    [
+        b'#',
+        HEX[(r >> 4) as usize],
+        HEX[(r & 0x0F) as usize],
+        HEX[(g >> 4) as usize],
+        HEX[(g & 0x0F) as usize],
+        HEX[(b >> 4) as usize],
+        HEX[(b & 0x0F) as usize],
+    ]
+}
+
 pub fn indexed_color_hex(idx: u8) -> String {
     let i = idx as i32;
     if i < 16 {
@@ -42,15 +56,16 @@ pub fn indexed_color_hex(idx: u8) -> String {
         let r = idx / 36;
         let g = (idx % 36) / 6;
         let b = idx % 6;
-        format!(
-            "#{:02X}{:02X}{:02X}",
-            if r == 0 { 0 } else { 55 + r * 40 },
-            if g == 0 { 0 } else { 55 + g * 40 },
-            if b == 0 { 0 } else { 55 + b * 40 }
-        )
+        let buf = rgb_to_hex_buf(
+            if r == 0 { 0 } else { (55 + r * 40) as u8 },
+            if g == 0 { 0 } else { (55 + g * 40) as u8 },
+            if b == 0 { 0 } else { (55 + b * 40) as u8 },
+        );
+        unsafe { std::str::from_utf8_unchecked(&buf) }.to_string()
     } else {
-        let gray = 8 + (i - 232) * 10;
-        format!("#{:02X}{:02X}{:02X}", gray, gray, gray)
+        let gray = (8 + (i - 232) * 10) as u8;
+        let buf = rgb_to_hex_buf(gray, gray, gray);
+        unsafe { std::str::from_utf8_unchecked(&buf) }.to_string()
     }
 }
 
@@ -1043,7 +1058,7 @@ impl BatchRenderer {
     }
 
     fn refresh_damaged_rows_text_property(
-        &self,
+        &mut self,
         env: &Env,
         backend: &dyn VtBackend,
         damage: &DamageRegion,
@@ -1054,6 +1069,18 @@ impl BatchRenderer {
 
         if end_row <= start_row {
             return Ok(());
+        }
+
+        // Batch contiguous multi-row updates into a single delete-region + insert FFI call
+        // instead of per-row goto_line/delete-region/insert loops (cuts 24-row FFI calls ~20x).
+        if end_row - start_row > 1 {
+            return self.refresh_damaged_screen_rows(
+                env,
+                backend,
+                damage,
+                backend.get_rows() as i64,
+                cols,
+            );
         }
 
         let vtermrs_sym = env.intern("vtermrs")?;
@@ -1584,12 +1611,33 @@ impl BatchRenderer {
         match color {
             Color::Default => Ok(None),
             Color::Indexed(idx) => {
-                let hex = indexed_color_hex(*idx);
-                Ok(Some(hex.into_lisp(env)?))
+                let i = *idx as i32;
+                if i < 16 {
+                    let palette = ANSI_PALETTE.read();
+                    Ok(Some(palette[i as usize].as_str().into_lisp(env)?))
+                } else if i < 232 {
+                    let idx = i - 16;
+                    let r = idx / 36;
+                    let g = (idx % 36) / 6;
+                    let b = idx % 6;
+                    let buf = rgb_to_hex_buf(
+                        if r == 0 { 0 } else { (55 + r * 40) as u8 },
+                        if g == 0 { 0 } else { (55 + g * 40) as u8 },
+                        if b == 0 { 0 } else { (55 + b * 40) as u8 },
+                    );
+                    let s = unsafe { std::str::from_utf8_unchecked(&buf) };
+                    Ok(Some(s.into_lisp(env)?))
+                } else {
+                    let gray = (8 + (i - 232) * 10) as u8;
+                    let buf = rgb_to_hex_buf(gray, gray, gray);
+                    let s = unsafe { std::str::from_utf8_unchecked(&buf) };
+                    Ok(Some(s.into_lisp(env)?))
+                }
             }
             Color::Rgb(r, g, b) => {
-                let color_str = format!("#{:02X}{:02X}{:02X}", r, g, b);
-                Ok(Some(color_str.into_lisp(env)?))
+                let buf = rgb_to_hex_buf(*r, *g, *b);
+                let s = unsafe { std::str::from_utf8_unchecked(&buf) };
+                Ok(Some(s.into_lisp(env)?))
             }
         }
     }
