@@ -181,6 +181,10 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
     pub fn set_mouse_mode(&self, mode: u16, enabled: bool) {
         self.interceptor.lock().set_mouse_mode(mode, enabled);
     }
+
+    pub fn is_sync_output_active(&self) -> bool {
+        self.interceptor.lock().is_sync_output_active()
+    }
 }
 
 use crate::backend::libvterm::LibvtermBackend;

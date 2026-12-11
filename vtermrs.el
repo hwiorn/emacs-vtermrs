@@ -2841,6 +2841,8 @@ The function receives the URL as its argument.")
            (vtermrs--handle-hyperlink-end))
           ('mouse-mode-changed
            (vtermrs--handle-mouse-mode-changed (nth 1 event) (nth 2 event)))
+          ('cursor-visibility
+           (vtermrs--handle-cursor-visibility (nth 1 event)))
           ('notification
            (vtermrs--handle-notification (nth 1 event) (nth 2 event)))
           ('directory-changed
@@ -2944,6 +2946,10 @@ Sends the clipboard content back to the terminal."
   "Handle mouse mode change event by refreshing cached mouse state."
   (when vtermrs--term
     (setq vtermrs--mouse-mode (vtermrs--get-mouse-mode vtermrs--term))))
+
+(defun vtermrs--handle-cursor-visibility (visible)
+  "Handle DECTCEM (?25h/?25l) cursor visibility change."
+  (setq-local cursor-type (if visible vtermrs--cursor-shape nil)))
 
 (defun vtermrs--handle-notification (title body)
   "Handle desktop notification with TITLE and BODY."

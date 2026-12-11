@@ -295,5 +295,88 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
         ;; Old spinner frame must be replaced, not duplicated
         (should-not (string-match-p "⠋ Claude" txt))))))
 
+;;; 12. BCE (Background Color Erase) Full-Width Statusline in Alt-Screen (Vim / htop)
+(ert-deftest vtermrs-ref-bce-colored-statusline-not-trimmed ()
+  "Ref test: Styled trailing spaces (BCE statuslines / highlight bars) must NOT be trimmed in alt-screen."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 6 40 50 nil nil nil nil nil))
+              (inhibit-read-only t))
+          ;; Alt-screen Vim/htop statusline with RGB background filled to end-of-line via CSI K
+          (vtermrs--write-input term "\033[?1049h\033[1;1H\033[48;2;30;40;50m-- INSERT --\033[K\033[0m")
+          (vtermrs--redraw term)
+          (goto-char (point-min))
+          (let* ((line (buffer-substring-no-properties (line-beginning-position) (line-end-position)))
+                 (last-col-pos (1- (line-end-position)))
+                 (face-at-end (vtermrs-ref--face-at last-col-pos)))
+            (should (= (length line) 40))
+            (should (equal (upcase (plist-get face-at-end :background)) "#1E2832"))))))))
+
+;;; 13. DEC Mode 2026 Synchronized Output (prevents blank/torn intermediate TUI frames)
+(ert-deftest vtermrs-ref-dec-2026-synchronized-output-no-blank-frame ()
+  "Ref test: Clear+redraw split across chunks inside ?2026h..?2026l must never flash blank."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 6 40 50 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input term "\033[?1049h\033[HSTABLE-CONTENT")
+          (vtermrs--redraw term)
+          (should (string-match-p "STABLE-CONTENT" (buffer-string)))
+          ;; Chunk 1: begin sync update + erase entire screen (mid-frame!)
+          (vtermrs--write-input term "\033[?2026h\033[H\033[2J")
+          (vtermrs--redraw term)
+          ;; Screen must NOT flash blank while ?2026h is open
+          (should (string-match-p "STABLE-CONTENT" (buffer-string)))
+          ;; Chunk 2: draw new frame + end sync update
+          (vtermrs--write-input term "\033[HNEW-ATOMIC-FRAME\033[?2026l")
+          (vtermrs--redraw term)
+          (should (string-match-p "NEW-ATOMIC-FRAME" (buffer-string)))
+          (should-not (string-match-p "STABLE-CONTENT" (buffer-string))))))))
+
+;;; 14. DECTCEM (?25l / ?25h) Cursor Visibility Sync
+(ert-deftest vtermrs-ref-dectcem-cursor-visibility-hide-show ()
+  "Ref test: ?25l hides Emacs cursor-type and ?25h restores it."
+  (let ((vtermrs-backend 'ghostty))
+    (with-temp-buffer
+      (let ((term (vtermrs--new 6 40 50 nil nil nil nil nil))
+            (vtermrs--term nil)
+            (vtermrs--cursor-shape 'box)
+            (cursor-type 'box))
+        (setq vtermrs--term term)
+        (vtermrs--write-input term "\033[?25l")
+        (vtermrs--handle-events (vtermrs--poll-events term))
+        (should (null cursor-type))
+        (vtermrs--write-input term "\033[?25h")
+        (vtermrs--handle-events (vtermrs--poll-events term))
+        (should (eq cursor-type 'box))))))
+
+;;; 15. Reverse Video (SGR 7) + IL/DL/RI Scroll Ops (Vim k/Ctrl-U & statusline)
+(ert-deftest vtermrs-ref-reverse-video-and-il-dl-ri ()
+  "Ref test: SGR 7 reverse video, IL (CSI L), DL (CSI M), and RI (ESC M) across all 4 backends."
+  (let ((stream (list
+                 "\033[1;1HROW-1\r\nROW-2\r\nROW-3\r\nROW-4"
+                 "\033[2;1H\033[1LINSERTED"    ; IL 1 at row 2 -> shifts ROW-2.. down
+                 "\033[4;1H\033[1M"            ; DL 1 at row 4 -> removes ROW-3
+                 "\033[5;1H\033[7mREV-STATUS\033[0m")))
+    (dolist (b vtermrs-ref--backends)
+      (let ((vtermrs-backend b))
+        (with-temp-buffer
+          (let ((term (vtermrs--new 6 40 50 nil nil nil nil nil))
+                (inhibit-read-only t))
+            (dolist (c stream)
+              (vtermrs--write-input term c)
+              (vtermrs--redraw term))
+            (should (equal (vtermrs-ref--row-text 0) "ROW-1"))
+            (should (equal (vtermrs-ref--row-text 1) "INSERTED"))
+            (should (equal (vtermrs-ref--row-text 2) "ROW-2"))
+            (should (equal (vtermrs-ref--row-text 3) "ROW-4"))
+            (should (equal (vtermrs-ref--row-text 4) "REV-STATUS"))
+            (goto-char (point-min))
+            (should (search-forward "REV-STATUS" nil t))
+            (let ((f (vtermrs-ref--face-at (match-beginning 0))))
+              (should (plist-get f :inverse-video)))))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

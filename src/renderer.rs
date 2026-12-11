@@ -1667,7 +1667,22 @@ impl BatchRenderer {
         } else {
             content.nfc().collect()
         };
-        let content_trimmed = normalized_content.trim_end().to_string();
+        // Preserve trailing spaces that carry visible styling (BCE background fill,
+        // reverse-video statuslines in vim/htop, shaded code blocks in claude/codex).
+        let text_end = normalized_content.trim_end().chars().count();
+        let styled_end = spans
+            .iter()
+            .filter(|(_, _, f)| {
+                f.contains(":background")
+                    || f.contains(":inverse-video")
+                    || f.contains(":underline")
+                    || f.contains(":strike-through")
+            })
+            .map(|(_, e, _)| *e)
+            .max()
+            .unwrap_or(0);
+        let keep_chars = text_end.max(styled_end);
+        let content_trimmed: String = normalized_content.chars().take(keep_chars).collect();
         let max_chars = content_trimmed.chars().count();
         spans.retain_mut(|(s, e, _)| {
             *s = (*s).min(max_chars);

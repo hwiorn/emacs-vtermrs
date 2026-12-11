@@ -621,6 +621,11 @@ pub struct OscInterceptor {
     kitty_keyboard_stack: Vec<KittyKeyboardFlags>,
     kitty_image_chunks: HashMap<u32, ChunkedImageBuilder>,
     image_limits: ImageLimits,
+    /// DEC Mode 2026 (Synchronized Output): true between `?2026h` and `?2026l`.
+    sync_output: bool,
+    sync_output_since: Option<std::time::Instant>,
+    /// DEC Mode 25 (DECTCEM): cursor visibility (default true).
+    cursor_visible: bool,
 }
 
 impl Default for OscInterceptor {
@@ -650,7 +655,26 @@ impl OscInterceptor {
             kitty_keyboard_stack: Vec::new(),
             kitty_image_chunks: HashMap::new(),
             image_limits: limits,
+            sync_output: false,
+            sync_output_since: None,
+            cursor_visible: true,
         }
+    }
+
+    /// Returns true while DEC Mode 2026 (Synchronized Output) is active and within
+    /// the 100ms safety timeout (so a hung app can never freeze rendering).
+    pub fn is_sync_output_active(&self) -> bool {
+        if !self.sync_output {
+            return false;
+        }
+        match self.sync_output_since {
+            Some(since) => since.elapsed() < std::time::Duration::from_millis(100),
+            None => false,
+        }
+    }
+
+    pub fn cursor_visible(&self) -> bool {
+        self.cursor_visible
     }
 
     pub fn set_image_limits(&mut self, limits: ImageLimits) {
@@ -902,6 +926,24 @@ impl OscInterceptor {
             1006 => self.mouse_mode.sgr = enable,
             1015 => self.mouse_mode.urxvt = enable,
             1016 => self.mouse_mode.pixel = enable,
+            25 => {
+                if self.cursor_visible != enable {
+                    self.cursor_visible = enable;
+                    if let Some(ref sender) = self.event_sender {
+                        sender.send(TermEvent::CursorVisibilityChanged(enable));
+                    }
+                }
+                return;
+            }
+            2026 => {
+                self.sync_output = enable;
+                self.sync_output_since = if enable {
+                    Some(std::time::Instant::now())
+                } else {
+                    None
+                };
+                return;
+            }
             _ => return,
         }
 
@@ -4102,10 +4144,29 @@ mod tests {
         let input = b"\x1b[?1h\x1b[?7h\x1b[?25l\x1b[?1049h\x1b[?2004h\x1b[?2004l\x1b[?1l";
         let output = interceptor.process(input);
         assert_eq!(output, input);
+        let events: Vec<_> = rx.try_iter().collect();
         assert!(
-            rx.try_recv().is_err(),
+            !events
+                .iter()
+                .any(|e| matches!(e, TermEvent::MouseModeChanged { .. })),
             "non-mouse DEC modes must not emit MouseModeChanged"
         );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, TermEvent::CursorVisibilityChanged(false))),
+            "DECTCEM ?25l must emit CursorVisibilityChanged(false)"
+        );
+    }
+
+    #[test]
+    fn test_dec_mode_2026_synchronized_output() {
+        let (mut interceptor, _rx) = make_interceptor_with_sender();
+        assert!(!interceptor.is_sync_output_active());
+        interceptor.process(b"\x1b[?2026h\x1b[H\x1b[2J");
+        assert!(interceptor.is_sync_output_active());
+        interceptor.process(b"hello\x1b[?2026l");
+        assert!(!interceptor.is_sync_output_active());
     }
 
     #[test]

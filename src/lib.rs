@@ -1012,6 +1012,10 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
         }
     }
 
+    if !force_redraw && term.is_sync_output_active() {
+        return env.intern("nil");
+    }
+
     let mut backend = term.backend.write();
     let height = backend.get_rows() as i64;
     let needs_render = backend.is_invalidated() || force_redraw;
@@ -1337,6 +1341,19 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                         env.intern("mouse-mode-changed")?,
                         (*mode as i64).into_lisp(env)?,
                         if *enabled {
+                            env.intern("t")?
+                        } else {
+                            env.intern("nil")?
+                        },
+                    ],
+                )?);
+            }
+            TermEvent::CursorVisibilityChanged(visible) => {
+                result_events.push(env.call(
+                    "list",
+                    [
+                        env.intern("cursor-visibility")?,
+                        if *visible {
                             env.intern("t")?
                         } else {
                             env.intern("nil")?
@@ -2130,6 +2147,10 @@ fn do_redraw_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
         }
     }
 
+    if term.is_sync_output_active() {
+        return env.intern("nil");
+    }
+
     let mut backend = term.backend.write();
     let height = backend.get_rows() as i64;
     let needs_render = backend.is_invalidated();
@@ -2219,6 +2240,10 @@ fn do_redraw_char_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
             crate::event::TermEvent::AltScreenChanged(active) => alt_screen_change = Some(active),
             _ => {}
         }
+    }
+
+    if term.is_sync_output_active() {
+        return env.intern("nil");
     }
 
     let mut backend = term.backend.write();
