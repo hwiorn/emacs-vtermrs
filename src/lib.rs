@@ -1703,6 +1703,17 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
             TermEvent::KittyKeyboardQuery => {
                 result_events.push(env.call("list", [env.intern("kitty-keyboard-query")?])?);
             }
+            TermEvent::SixelImage(img) => {
+                result_events.push(env.call(
+                    "list",
+                    [
+                        env.intern("sixel-image")?,
+                        (img.width as i64).into_lisp(env)?,
+                        (img.height as i64).into_lisp(env)?,
+                        (img.data.len() as i64).into_lisp(env)?,
+                    ],
+                )?);
+            }
             TermEvent::CursorShapeChanged(shape) => {
                 let shape_sym = match shape {
                     crate::event::CursorShape::Default => "default",

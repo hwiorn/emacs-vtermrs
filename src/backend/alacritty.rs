@@ -313,7 +313,8 @@ mod imp {
     impl VtBackend for AlacrittyBackend {
         fn new(rows: u16, cols: u16) -> Result<Self> {
             let safe_rows = rows.max(1);
-            let safe_cols = cols.max(1);
+            // alacritty_terminal requires at least 2 columns for wide (CJK) characters
+            let safe_cols = cols.max(2);
             let size = TermSize {
                 cols: safe_cols as usize,
                 lines: safe_rows as usize,
@@ -453,7 +454,8 @@ mod imp {
 
         fn resize(&mut self, rows: u16, cols: u16) -> Result<()> {
             let safe_rows = rows.max(1);
-            let safe_cols = cols.max(1);
+            // alacritty_terminal requires at least 2 columns for wide (CJK) characters
+            let safe_cols = cols.max(2);
             if safe_rows == self.rows && safe_cols == self.cols {
                 self.damage = DamageRegion {
                     start_row: 0,

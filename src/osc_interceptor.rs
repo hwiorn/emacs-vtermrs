@@ -922,6 +922,21 @@ impl OscInterceptor {
                 self.handle_kitty_keyboard_pop();
                 true
             }
+            // DECSCUSR - Set cursor style (CSI Ps SP q)
+            (b'q', false, false, false) if self.csi_raw.ends_with(b" ") => {
+                let ps = self.csi_params.first().copied().unwrap_or(0);
+                let shape = match ps {
+                    0 => CursorShape::Default,
+                    1 | 2 => CursorShape::Block,
+                    3 | 4 => CursorShape::Underline,
+                    5 | 6 => CursorShape::Bar,
+                    _ => CursorShape::Default,
+                };
+                if let Some(ref sender) = self.event_sender {
+                    sender.send(TermEvent::CursorShapeChanged(shape));
+                }
+                false
+            }
             // CSI 3 J - Erase saved scrollback lines (xterm / `clear` command)
             (b'J', false, false, false) if self.csi_params.contains(&3) => {
                 if let Some(ref sender) = self.event_sender {
@@ -1112,6 +1127,39 @@ impl OscInterceptor {
         }
     }
 
+    /// Returns true if `buf` currently ends with an incomplete UTF-8 multi-byte sequence,
+    /// meaning an incoming `0x9C` byte is a UTF-8 continuation byte (e.g. Korean '한' = ED 95 9C),
+    /// NOT an 8-bit C1 ST terminator.
+    #[inline]
+    fn is_utf8_continuation_in(buf: &[u8]) -> bool {
+        let len = buf.len();
+        if len == 0 {
+            return false;
+        }
+        // Walk back up to 3 bytes looking for a UTF-8 lead byte
+        let mut cont_count = 0usize;
+        let mut idx = len;
+        while idx > 0 && cont_count < 3 {
+            idx -= 1;
+            let b = buf[idx];
+            if (b & 0xC0) == 0x80 {
+                cont_count += 1;
+            } else {
+                let expected_cont = if (0xC2..=0xDF).contains(&b) {
+                    1
+                } else if (0xE0..=0xEF).contains(&b) {
+                    2
+                } else if (0xF0..=0xF4).contains(&b) {
+                    3
+                } else {
+                    0
+                };
+                return cont_count < expected_cont;
+            }
+        }
+        false
+    }
+
     fn handle_osc_payload(&mut self, byte: u8) {
         match byte {
             0x07 => {
@@ -1121,7 +1169,7 @@ impl OscInterceptor {
             0x1B => {
                 self.state = ParserState::OscEscape;
             }
-            0x9C => {
+            0x9C if !Self::is_utf8_continuation_in(&self.osc_payload) => {
                 self.handle_osc_complete();
                 self.state = ParserState::Ground;
             }
@@ -2288,7 +2336,11 @@ impl OscInterceptor {
     fn handle_apc_payload(&mut self, byte: u8) {
         match byte {
             0x1B => self.state = ParserState::ApcEscape,
-            0x9C | 0x07 => {
+            0x07 => {
+                self.handle_apc_complete();
+                self.state = ParserState::Ground;
+            }
+            0x9C if !Self::is_utf8_continuation_in(&self.apc_payload) => {
                 self.handle_apc_complete();
                 self.state = ParserState::Ground;
             }
@@ -2629,7 +2681,7 @@ impl OscInterceptor {
     fn handle_dcs_payload(&mut self, byte: u8) {
         match byte {
             0x1B => self.state = ParserState::DcsEscape,
-            0x9C => {
+            0x9C if !Self::is_utf8_continuation_in(&self.dcs_payload) => {
                 self.handle_dcs_complete();
                 self.state = ParserState::Ground;
             }

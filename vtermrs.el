@@ -2666,9 +2666,24 @@ DATA can be a string or a list of bytes."
   (let ((buf (process-buffer process)))
     (when (buffer-live-p buf)
       (with-current-buffer buf
+        ;; Cancel any coalesced render timer first so it cannot fire AFTER
+        ;; the exit message and overwrite/corrupt the buffer.
+        (vtermrs--cancel-render-timer)
         (let ((inhibit-read-only t))
+          ;; Flush any final pending terminal output (including when DEC 2026
+          ;; synchronized output was left active by an interrupted TUI app).
+          (when vtermrs--term
+            (setq vtermrs--render-pending nil)
+            (let ((events (ignore-errors (vtermrs--poll-events vtermrs--term))))
+              (when events
+                (vtermrs--handle-events events)))
+            (ignore-errors
+              (if (fboundp 'vtermrs--redraw-force)
+                  (vtermrs--redraw-force vtermrs--term)
+                (vtermrs--redraw vtermrs--term))))
+          (setq-local cursor-type t)
           (goto-char (point-max))
-          (insert (format "\n\nProcess %s\n" event)))))))
+          (insert (format "\n\nProcess %s\n" (string-trim-right event))))))))
 
 ;;;###autoload
 (defun vtermrs-switch-backend (backend)

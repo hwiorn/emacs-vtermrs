@@ -362,9 +362,9 @@ mod imp {
             let size = wezterm_term::TerminalSize {
                 rows: safe_rows as usize,
                 cols: safe_cols as usize,
-                pixel_width: 0,
-                pixel_height: 0,
-                dpi: 0,
+                pixel_width: (safe_cols as usize) * 8,
+                pixel_height: (safe_rows as usize) * 16,
+                dpi: 96,
             };
 
             let config = Arc::new(SharedConfig(RwLock::new(WeztermConfig {
@@ -549,9 +549,9 @@ mod imp {
             let size = wezterm_term::TerminalSize {
                 rows: safe_rows as usize,
                 cols: safe_cols as usize,
-                pixel_width: 0,
-                pixel_height: 0,
-                dpi: 0,
+                pixel_width: (safe_cols as usize) * 8,
+                pixel_height: (safe_rows as usize) * 16,
+                dpi: 96,
             };
             terminal.resize(size);
             self.rows = safe_rows;
