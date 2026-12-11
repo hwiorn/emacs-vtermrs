@@ -2880,9 +2880,10 @@ Sends the clipboard content back to the terminal."
   "Handle hyperlink end."
   (setq vtermrs--current-hyperlink nil))
 
-(defun vtermrs--handle-mouse-mode-changed (mode enabled)
-  "Handle mouse mode change: MODE is the DEC mode number, ENABLED is t or nil."
-  (message "vtermrs: Mouse mode %d %s" mode (if enabled "enabled" "disabled")))
+(defun vtermrs--handle-mouse-mode-changed (_mode _enabled)
+  "Handle mouse mode change event by refreshing cached mouse state."
+  (when vtermrs--term
+    (setq vtermrs--mouse-mode (vtermrs--get-mouse-mode vtermrs--term))))
 
 (defun vtermrs--handle-notification (title body)
   "Handle desktop notification with TITLE and BODY."

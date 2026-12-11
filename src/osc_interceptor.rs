@@ -902,7 +902,7 @@ impl OscInterceptor {
             1006 => self.mouse_mode.sgr = enable,
             1015 => self.mouse_mode.urxvt = enable,
             1016 => self.mouse_mode.pixel = enable,
-            _ => {}
+            _ => return,
         }
 
         if let Some(ref sender) = self.event_sender {
@@ -4093,6 +4093,19 @@ mod tests {
             }
             _ => panic!("Expected MouseModeChanged"),
         }
+    }
+
+    #[test]
+    fn test_non_mouse_dec_modes_do_not_emit_mouse_event() {
+        let (mut interceptor, rx) = make_interceptor_with_sender();
+        // DECCKM (?1h), DECAWM (?7h), DECTCEM (?25l), AltScreen (?1049h), BracketedPaste (?2004h)
+        let input = b"\x1b[?1h\x1b[?7h\x1b[?25l\x1b[?1049h\x1b[?2004h\x1b[?2004l\x1b[?1l";
+        let output = interceptor.process(input);
+        assert_eq!(output, input);
+        assert!(
+            rx.try_recv().is_err(),
+            "non-mouse DEC modes must not emit MouseModeChanged"
+        );
     }
 
     #[test]
