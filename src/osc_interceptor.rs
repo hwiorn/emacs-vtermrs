@@ -973,6 +973,27 @@ impl OscInterceptor {
                 self.handle_unscroll();
                 true
             }
+            // Clamp huge repeat/scroll/edit counts (> 4096) before forwarding to backends
+            // to prevent multi-second CPU freezes (e.g., wezterm spinning 14s on CSI 999999999 b).
+            (
+                b'b' | b'S' | b'T' | b'L' | b'M' | b'I' | b'Z' | b'X' | b'@' | b'P',
+                false,
+                false,
+                false,
+            ) if self.csi_intermediate.is_empty()
+                && self.csi_params.iter().any(|&p| p > 4096) =>
+            {
+                let mut clamped = Vec::with_capacity(16);
+                for (idx, &p) in self.csi_params.iter().enumerate() {
+                    if idx > 0 {
+                        clamped.push(b';');
+                    }
+                    let v = p.min(4096);
+                    clamped.extend_from_slice(v.to_string().as_bytes());
+                }
+                self.csi_raw = clamped;
+                false
+            }
             _ => false,
         }
     }
@@ -2853,7 +2874,9 @@ impl OscInterceptor {
                     let mut param_idx = 0;
                     while i < data.len() && param_idx < 4 {
                         if data[i].is_ascii_digit() {
-                            params[param_idx] = params[param_idx] * 10 + (data[i] - b'0') as u32;
+                            params[param_idx] = params[param_idx]
+                                .saturating_mul(10)
+                                .saturating_add((data[i] - b'0') as u32);
                             i += 1;
                         } else if data[i] == b';' {
                             param_idx += 1;
@@ -2863,16 +2886,23 @@ impl OscInterceptor {
                         }
                     }
                     if param_idx >= 2 {
-                        width = params[2];
-                        height = params[3];
-                        pixels.resize((width * height * 4) as usize, 0);
+                        // Cap Sixel dimensions to prevent OOM bombs (max 4096x4096)
+                        const MAX_SIXEL_DIM: u32 = 4096;
+                        width = params[2].min(MAX_SIXEL_DIM);
+                        height = params[3].min(MAX_SIXEL_DIM);
+                        let byte_len = (width as usize)
+                            .saturating_mul(height as usize)
+                            .saturating_mul(4);
+                        pixels.resize(byte_len, 0);
                     }
                 }
                 b'#' => {
                     i += 1;
                     let mut color_num = 0u32;
                     while i < data.len() && data[i].is_ascii_digit() {
-                        color_num = color_num * 10 + (data[i] - b'0') as u32;
+                        color_num = color_num
+                            .saturating_mul(10)
+                            .saturating_add((data[i] - b'0') as u32);
                         i += 1;
                     }
                     if i < data.len() && data[i] == b';' {
@@ -2881,8 +2911,9 @@ impl OscInterceptor {
                         let mut param_idx = 0;
                         while i < data.len() && param_idx < 5 {
                             if data[i].is_ascii_digit() {
-                                params[param_idx] =
-                                    params[param_idx] * 10 + (data[i] - b'0') as u32;
+                                params[param_idx] = params[param_idx]
+                                    .saturating_mul(10)
+                                    .saturating_add((data[i] - b'0') as u32);
                                 i += 1;
                             } else if data[i] == b';' {
                                 param_idx += 1;
@@ -2905,13 +2936,17 @@ impl OscInterceptor {
                     i += 1;
                     let mut repeat = 0u32;
                     while i < data.len() && data[i].is_ascii_digit() {
-                        repeat = repeat * 10 + (data[i] - b'0') as u32;
+                        repeat = repeat
+                            .saturating_mul(10)
+                            .saturating_add((data[i] - b'0') as u32);
                         i += 1;
                     }
                     if i < data.len() && data[i] >= 0x3F && data[i] <= 0x7E {
                         let sixel = data[i] - 0x3F;
                         i += 1;
-                        for _ in 0..repeat {
+                        // Cap repeat count to remaining image width (max 4096) to prevent CPU freeze bombs
+                        let capped_repeat = repeat.min(width.saturating_sub(x)).min(4096);
+                        for _ in 0..capped_repeat {
                             self.draw_sixel_column(
                                 &mut pixels,
                                 width,
@@ -3105,26 +3140,25 @@ impl OscInterceptor {
 }
 
 fn url_decode(input: &str) -> String {
-    let mut result = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
 
-    while let Some(c) = chars.next() {
-        if c == '%' {
-            let hex: String = chars.by_ref().take(2).collect();
-            if hex.len() == 2 {
-                if let Some(byte) = hex_to_u8(&hex) {
-                    result.push(byte as char);
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Some(byte) = hex_to_u8(hex) {
+                    out.push(byte);
+                    i += 3;
                     continue;
                 }
             }
-            result.push('%');
-            result.push_str(&hex);
-        } else {
-            result.push(c);
         }
+        out.push(bytes[i]);
+        i += 1;
     }
 
-    result
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn osc_3008_unescape(input: &str) -> String {

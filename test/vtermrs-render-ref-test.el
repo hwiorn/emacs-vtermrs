@@ -3796,5 +3796,269 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
                 (should (member "\014" sent)))
             (delete-process vtermrs--process)))))))
 
+;;; 189. vtermrs--indexed-color-to-hex Bounds Safety & Exact Boundary Hex
+(ert-deftest vtermrs-ref-indexed-color-to-hex-bounds ()
+  "Ref test: vtermrs--indexed-color-to-hex handles 0..255 accurately and returns nil for invalid indices."
+  (should (equal (vtermrs--indexed-color-to-hex 0) "#000000"))
+  (should (equal (vtermrs--indexed-color-to-hex 15) "#ffffff"))
+  (should (equal (vtermrs--indexed-color-to-hex 16) "#000000"))
+  (should (equal (vtermrs--indexed-color-to-hex 196) "#ff0000"))
+  (should (equal (vtermrs--indexed-color-to-hex 231) "#ffffff"))
+  (should (equal (vtermrs--indexed-color-to-hex 232) "#080808"))
+  (should (equal (vtermrs--indexed-color-to-hex 255) "#eeeeee"))
+  (should (null (vtermrs--indexed-color-to-hex nil)))
+  (should (null (vtermrs--indexed-color-to-hex -1)))
+  (should (null (vtermrs--indexed-color-to-hex 256)))
+  (should (null (vtermrs--indexed-color-to-hex 999))))
+
+;;; 190. OSC 7 Percent-Encoded Korean Directory Sets default-directory With Trailing Slash
+(ert-deftest vtermrs-ref-osc7-percent-encoded-korean-default-directory ()
+  "Ref test: OSC 7 percent-encoded UTF-8 Korean path decodes and sets default-directory with trailing /."
+  (require 'url-util)
+  (let* ((vtermrs-backend 'libvtermrs)
+         (tmp-dir (make-temp-file "vtermrs-한글-" t))
+         (encoded (url-hexify-string (encode-coding-string tmp-dir 'utf-8))))
+    (unwind-protect
+        (with-temp-buffer
+          (let ((vtermrs--term (vtermrs--new 4 40 50 nil nil nil nil nil)))
+            (vtermrs--write-input
+             vtermrs--term
+             (format "\033]7;file://localhost%s\007"
+                     (replace-regexp-in-string "%2[fF]" "/" encoded)))
+            (vtermrs--handle-events (vtermrs--poll-events vtermrs--term))
+            (should (equal default-directory (file-name-as-directory tmp-dir)))))
+      (delete-directory tmp-dir t))))
+
+;;; 191. OSC 2 Window Title Updates Buffer-Local vtermrs--title
+(ert-deftest vtermrs-ref-osc2-updates-buffer-local-title ()
+  "Ref test: OSC 2 Korean title updates buffer-local vtermrs--title via vtermrs--handle-events."
+  (let ((vtermrs-backend 'libvtermrs))
+    (with-temp-buffer
+      (let ((vtermrs--term (vtermrs--new 4 40 50 nil nil nil nil nil)))
+        (vtermrs--write-input vtermrs--term "\033]2;프로젝트-한글-타이틀\007")
+        (vtermrs--handle-events (vtermrs--poll-events vtermrs--term))
+        (should (equal vtermrs--title "프로젝트-한글-타이틀"))))))
+
+;;; 192. vtermrs--parse-binary-frame Resilience on nil, Empty, and Corrupted Non-UTF8 Bytes
+(ert-deftest vtermrs-ref-parse-binary-frame-corrupt-input-resilience ()
+  "Ref test: vtermrs--parse-binary-frame returns nil cleanly on nil, empty, and non-UTF8 garbage bytes."
+  (should (null (vtermrs--parse-binary-frame nil)))
+  (should (null (vtermrs--parse-binary-frame "")))
+  (should (null (vtermrs--parse-binary-frame (unibyte-string #xFF #xFE #x00 #x01 #x80 #x9C)))))
+
+;;; 193. DECOM (?6h) Clamps CUP 99;1H to Bottom Margin While ?6l Allows Full Screen
+(ert-deftest vtermrs-ref-decom-cup-clamps-to-bottom-margin ()
+  "Ref test (vttest/esctest2): With DECOM on, CUP 99;1H clamps at DECSTBM bottom margin."
+  (dolist (b vtermrs-ref--backends)
+    (let* ((res (vtermrs-ref--render-stream
+                 b 6 20
+                 (list "\033[2;4r\033[?6h\033[99;1HCLAMP\033[?6l\033[6;1HLAST")))
+           (rows (plist-get res :rows)))
+      (should (equal (nth 3 rows) "CLAMP"))
+      (should (equal (nth 5 rows) "LAST")))))
+
+;;; 194. EL 2 (CSI 2 K) With BCE Fills Entire Row Without Moving Cursor
+(ert-deftest vtermrs-ref-el2-bce-full-row-preserves-cursor-col ()
+  "Ref test: CSI 2 K with RGB background fills full row with BCE and preserves cursor column."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 20 50 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input
+           term
+           "\033[1;1HABCDEFGHIJ\033[1;5H\033[48;2;30;60;90m\033[2KX\033[0m")
+          (vtermrs--redraw term)
+          (goto-char (point-min))
+          (let ((line (string-trim-right (buffer-substring-no-properties
+                                          (point-min) (line-end-position)))))
+            ;; Cursor stayed at col 5 (0-based 4) so 'X' lands after 4 spaces
+            (should (equal line "    X")))
+          ;; Col 0 has BCE background #1e3c5a
+          (should (equal (downcase (or (plist-get (vtermrs-ref--face-at (point-min)) :background) ""))
+                         "#1e3c5a")))))))
+
+;;; 195. RIS (ESC c) Restores DECAWM Auto-Wrap ON and Resets DECOM & Margins
+(ert-deftest vtermrs-ref-ris-restores-decawm-and-decom ()
+  "Ref test: ESC c restores DECAWM (auto-wrap ON), DECOM OFF, and full-screen scroll margins."
+  (dolist (b vtermrs-ref--backends)
+    (let* ((res (vtermrs-ref--render-stream
+                 b 4 10
+                 (list "\033[?7l\033[2;3r\033[?6h\033[1;31mDIRTY\033c1234567890WRAP")))
+           (rows (plist-get res :rows)))
+      (should (equal (nth 0 rows) "1234567890"))
+      (should (equal (nth 1 rows) "WRAP")))))
+
+;;; 196. SGR 38;5;N & 48;5;N 256-Color Midpoints (Cube & Grayscale) Across All 4 Backends
+(ert-deftest vtermrs-ref-256color-fg-and-bg-midpoints ()
+  "Ref test: 256-color fg/bg midpoints (idx 39=#00afff, idx 208=#ff8700, idx 244=#808080) match."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input
+           term
+           "\033[1;1H\033[38;5;39;48;5;244mMID1\033[38;5;208;49mMID2\033[0m")
+          (vtermrs--redraw term)
+          (goto-char (point-min))
+          (should (search-forward "MID1" nil t))
+          (let ((f (vtermrs-ref--face-at (match-beginning 0))))
+            (should (equal (downcase (or (plist-get f :foreground) "")) "#00afff"))
+            (should (equal (downcase (or (plist-get f :background) "")) "#808080")))
+          (should (search-forward "MID2" nil t))
+          (let ((f (vtermrs-ref--face-at (match-beginning 0))))
+            (should (equal (downcase (or (plist-get f :foreground) "")) "#ff8700"))
+            (should (null (plist-get f :background)))))))))
+
+;;; 197. Diff & Char-Diff Renderers Survive Shrink Resize + Colored Korean Redraw
+(ert-deftest vtermrs-ref-diff-and-char-diff-resize-korean ()
+  "Ref test: redraw-diff and redraw-char-diff recover cleanly from 20x60 -> 6x20 shrink with Korean."
+  (dolist (fn (list #'vtermrs--redraw-diff #'vtermrs--redraw-char-diff))
+    (dolist (b vtermrs-ref--backends)
+      (let ((vtermrs-backend b))
+        (with-temp-buffer
+          (let ((term (vtermrs--new 20 60 100 nil nil nil nil nil))
+                (inhibit-read-only t))
+            (vtermrs--write-input term "\033[1;1H\033[38;2;255;0;0m큰화면한글\033[0m")
+            (funcall fn term)
+            (vtermrs--set-size term 6 20)
+            (vtermrs--write-input term "\033[2J\033[1;1H\033[38;2;0;255;0m축소완료\033[0m")
+            (funcall fn term)
+            (goto-char (point-min))
+            (should (search-forward "축소완료" nil t))
+            (should (equal (downcase (or (plist-get (vtermrs-ref--face-at (match-beginning 0)) :foreground) ""))
+                           "#00ff00"))))))))
+
+;;; 198. SGR 4:0 (Colon Underline Off) Clears Curly Underline While Keeping RGB Foreground
+(ert-deftest vtermrs-ref-sgr4-colon-0-clears-curly-underline ()
+  "Ref test: SGR 4:0 turns off curly underline without clearing active RGB foreground color."
+  (dolist (b '(libvtermrs ghostty wezterm))
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input term "\033[1;1H\033[38;2;255;128;0;4:3mON\033[4:0mOFF\033[0m")
+          (vtermrs--redraw term)
+          (goto-char (point-min))
+          (should (search-forward "ON" nil t))
+          (should (plist-get (vtermrs-ref--face-at (match-beginning 0)) :underline))
+          (should (search-forward "OFF" nil t))
+          (let ((f (vtermrs-ref--face-at (match-beginning 0))))
+            (should-not (plist-get f :underline))
+            (should (equal (downcase (or (plist-get f :foreground) "")) "#ff8000"))))))))
+
+;;; 199. Mixed CJK + Combining + Emoji Partial Overwrite Preserves Following Colored Segment
+(ert-deftest vtermrs-ref-mixed-cjk-combining-emoji-overwrite-face ()
+  "Ref test: Overwriting a line containing Korean + Thai + Emoji keeps trailing RGB face exact."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 50 50 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input term "\033[1;1H한글 สวัสดี 🚀 \033[38;2;100;150;255mTAIL\033[0m")
+          (vtermrs--redraw term)
+          (vtermrs--write-input term "\033[1;1H\033[2K새한글 नमस्ते 🎉 \033[38;2;255;100;200mNEW\033[0m")
+          (vtermrs--redraw term)
+          (should (equal (char-before (point)) ?W))
+          (goto-char (point-min))
+          (should (search-forward "NEW" nil t))
+          (should (equal (downcase (or (plist-get (vtermrs-ref--face-at (match-beginning 0)) :foreground) ""))
+                         "#ff64c8")))))))
+
+;;; 200. Milestone #200: Full End-to-End 4-Backend Lifecycle Torture
+(ert-deftest vtermrs-ref-200-full-lifecycle-4backend-torture ()
+  "Ref test #200: Multilingual output -> scrollback -> alt-screen+resize -> partial damage -> CSI 3J -> regrowth."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 6 50 200 nil nil nil nil nil))
+              (inhibit-read-only t))
+          ;; Phase 1: Multilingual scrollback growth
+          (vtermrs--write-input
+           term
+           (concat "\033[1;38;2;255;100;50m한글 مرحبا नमस्ते สวัสดี 🚀\033[0m\r\n"
+                   (mapconcat (lambda (i) (format "L-%02d" i)) (number-sequence 1 15) "\r\n")))
+          (vtermrs--redraw term)
+          (should (string-match-p "한글 مرحبا नमस्ते สวัสดี" (buffer-string)))
+          ;; Phase 2: Alt-screen + resize + exit
+          (vtermrs--write-input term "\033[?1049h\033[HALT-SCREEN")
+          (vtermrs--redraw term)
+          (vtermrs--set-size term 8 60)
+          (vtermrs--write-input term "\033[?1049l")
+          (vtermrs--redraw term)
+          (should-not (string-match-p "ALT-SCREEN" (buffer-string)))
+          ;; Phase 3: CSI 3J clear + regrowth + exact cursor point & RGB
+          (vtermrs--write-input term "\033[2J\033[3J\033[1;1H\033[38;2;0;255;128m마일스톤200-OK\033[0m")
+          (vtermrs--redraw term)
+          (should (equal (char-before (point)) ?K))
+          (should-not (string-match-p "L-01" (buffer-string)))
+          (goto-char (point-min))
+          (should (search-forward "마일스톤200-OK" nil t))
+          (should (equal (downcase (or (plist-get (vtermrs-ref--face-at (match-beginning 0)) :foreground) ""))
+                         "#00ff80")))))))
+
+;;; 201. Freeze Defense: REP (CSI Ps b) Before Any Char or After RIS Never Infinite-Loops
+(ert-deftest vtermrs-ref-freeze-defense-rep-zero-width-no-hang ()
+  "Ref test: CSI 10 b / CSI 999999999 b with no prior char or after RIS finishes instantly."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b)
+          (t0 (float-time)))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input term "\033[10b\033c\033[999999999bREP_SAFE_OK")
+          (vtermrs--redraw term)
+          (should (< (- (float-time) t0) 1.0))
+          (should (string-match-p "REP_SAFE_OK" (buffer-string))))))))
+
+;;; 202. Freeze Defense: Sixel Dimension & Repeat Bomb (!999999999~) Finishes Instantly Without OOM
+(ert-deftest vtermrs-ref-freeze-defense-sixel-repeat-and-oom-bomb ()
+  "Ref test: Malicious Sixel 99999x99999 + !999999999~ finishes quickly without OOM or CPU hang."
+  (let ((vtermrs-backend 'libvtermrs)
+        (t0 (float-time)))
+    (with-temp-buffer
+      (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil))
+            (inhibit-read-only t))
+        (vtermrs--write-input
+         term
+         "\033P0;0;0q\"1;1;99999;99999!999999999~-\033\\\033[1;1HSIXEL_SAFE_OK")
+        (vtermrs--redraw term)
+        (should (< (- (float-time) t0) 1.0))
+        (should (string-match-p "SIXEL_SAFE_OK" (buffer-string)))))))
+
+;;; 203. Freeze Defense: Huge CSI Count Torture (SU/SD/IL/DL/CHT/CBT/ECH 999999999)
+(ert-deftest vtermrs-ref-freeze-defense-huge-csi-counts ()
+  "Ref test: Billion-scale CSI counts for SU/SD/IL/DL/CHT/CBT/ECH complete instantly on all 4 backends."
+  (let ((bomb "\033[999999999S\033[999999999T\033[999999999L\033[999999999M\033[999999999I\033[999999999Z\033[999999999X\033[1;1HCSI_BOMB_OK"))
+    (dolist (b vtermrs-ref--backends)
+      (let ((vtermrs-backend b)
+            (t0 (float-time)))
+        (with-temp-buffer
+          (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil))
+                (inhibit-read-only t))
+            (vtermrs--write-input term bomb)
+            (vtermrs--redraw term)
+            (should (< (- (float-time) t0) 1.0))
+            (should (string-match-p "CSI_BOMB_OK" (buffer-string)))))))))
+
+;;; 204. Freeze Defense: Frame-Coalescing Timer Storm Keeps Single Timer (Zero Timer Leak)
+(ert-deftest vtermrs-ref-freeze-defense-coalescing-timer-storm ()
+  "Ref test: 500 rapid vtermrs--schedule-render calls coalesce into a single active timer."
+  (let ((vtermrs-backend 'libvtermrs)
+        (vtermrs-enable-frame-coalescing t))
+    (with-temp-buffer
+      (let ((vtermrs--term (vtermrs--new 4 40 50 nil nil nil nil nil)))
+        (unwind-protect
+            (progn
+              (vtermrs--schedule-render)
+              (let ((first-timer vtermrs--render-timer))
+                (should (timerp first-timer))
+                (dotimes (_ 500)
+                  (vtermrs--schedule-render))
+                ;; Must reuse the exact same timer object, never spawning 500 timers
+                (should (eq vtermrs--render-timer first-timer))))
+          (vtermrs--cancel-render-timer))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

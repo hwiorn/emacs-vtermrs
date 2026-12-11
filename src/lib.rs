@@ -695,7 +695,7 @@ fn insert_strings<'a>(env: &'a Env, objects: Value<'a>) -> Result<Value<'a>> {
     Ok(env.intern("nil")?)
 }
 
-#[defun(name = "vtermrs--parse-binary-frame")]
+#[defun]
 fn parse_binary_frame<'a>(env: &'a Env, data: Value<'a>) -> Result<Value<'a>> {
     use crate::frame_protocol::ArchivedBinaryFrameData;
     use rkyv::rend::{u16_le, u64_le};

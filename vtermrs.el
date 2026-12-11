@@ -2352,29 +2352,30 @@ Handles both old format (type/Rgb/Indexed) and new compact format (t/R/I)."
       (_ nil))))
 
 (defun vtermrs--indexed-color-to-hex (index)
-  "Convert terminal color INDEX to hex color string."
-  (cond
-   ;; Standard 16 colors
-   ((< index 8)
-    (nth index '("#000000" "#cd0000" "#00cd00" "#cdcd00"
-                 "#0000ee" "#cd00cd" "#00cdcd" "#e5e5e5")))
-   ((< index 16)
-    (nth (- index 8) '("#7f7f7f" "#ff0000" "#00ff00" "#ffff00"
-                       "#5c5cff" "#ff00ff" "#00ffff" "#ffffff")))
-   ;; 216 color cube (16-231)
-   ((< index 232)
-    (let* ((n (- index 16))
-           (b (% n 6))
-           (g (% (/ n 6) 6))
-           (r (/ n 36)))
-      (format "#%02x%02x%02x"
-              (if (= r 0) 0 (+ 55 (* r 40)))
-              (if (= g 0) 0 (+ 55 (* g 40)))
-              (if (= b 0) 0 (+ 55 (* b 40))))))
-   ;; Grayscale (232-255)
-   (t
-    (let ((gray (+ 8 (* (- index 232) 10))))
-      (format "#%02x%02x%02x" gray gray gray)))))
+  "Convert terminal color INDEX (0..255) to hex color string, or nil if out of range."
+  (when (and (integerp index) (>= index 0) (< index 256))
+    (cond
+     ;; Standard 16 colors
+     ((< index 8)
+      (nth index '("#000000" "#cd0000" "#00cd00" "#cdcd00"
+                   "#0000ee" "#cd00cd" "#00cdcd" "#e5e5e5")))
+     ((< index 16)
+      (nth (- index 8) '("#7f7f7f" "#ff0000" "#00ff00" "#ffff00"
+                         "#5c5cff" "#ff00ff" "#00ffff" "#ffffff")))
+     ;; 216 color cube (16-231)
+     ((< index 232)
+      (let* ((n (- index 16))
+             (b (% n 6))
+             (g (% (/ n 6) 6))
+             (r (/ n 36)))
+        (format "#%02x%02x%02x"
+                (if (= r 0) 0 (+ 55 (* r 40)))
+                (if (= g 0) 0 (+ 55 (* g 40)))
+                (if (= b 0) 0 (+ 55 (* b 40))))))
+     ;; Grayscale (232-255)
+     (t
+      (let ((gray (+ 8 (* (- index 232) 10))))
+        (format "#%02x%02x%02x" gray gray gray))))))
 
 (defun vtermrs--server-cell-to-face (cell)
   "Convert server CELL to Emacs face properties.
@@ -3082,6 +3083,7 @@ as required by Emacs `default-directory'."
 (defun vtermrs--handle-window-title-changed (title)
   "Handle window title change to TITLE (OSC 2)."
   (when title
+    (setq vtermrs--title title)
     (rename-buffer (format "*vtermrs: %s*" title) t)))
 
 (defvar-local vtermrs--color-palette (make-vector 256 nil)
