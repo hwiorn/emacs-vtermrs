@@ -2285,7 +2285,56 @@ impl BatchRenderer {
                         i += 1;
                     }
                 }
-                ":underline" | ":strike-through" | ":inverse-video" => {
+                ":underline" => {
+                    if i + 1 < parts.len() && parts[i + 1] == "t" {
+                        props.push(env.intern(":underline")?);
+                        props.push(env.intern("t")?);
+                        i += 2;
+                    } else if i + 1 < parts.len() && parts[i + 1].starts_with('(') {
+                        // Parse plist form: (:color "#RRGGBB" :style wave) / (:style wave) / (:color "#RRGGBB")
+                        let mut ul_props: Vec<Value> = Vec::new();
+                        let mut j = i + 1;
+                        while j < parts.len() {
+                            let tok = parts[j];
+                            let clean = tok.trim_start_matches('(').trim_end_matches(')');
+                            let ends_group = tok.ends_with(')');
+                            if clean == ":color" && j + 1 < parts.len() {
+                                let next_tok = parts[j + 1];
+                                let val = next_tok
+                                    .trim_end_matches(')')
+                                    .trim_matches('"');
+                                ul_props.push(env.intern(":color")?);
+                                ul_props.push(val.into_lisp(env)?);
+                                j += 2;
+                                if next_tok.ends_with(')') {
+                                    break;
+                                }
+                            } else if clean == ":style" && j + 1 < parts.len() {
+                                let next_tok = parts[j + 1];
+                                let sym = next_tok.trim_end_matches(')');
+                                ul_props.push(env.intern(":style")?);
+                                ul_props.push(env.intern(sym)?);
+                                j += 2;
+                                if next_tok.ends_with(')') {
+                                    break;
+                                }
+                            } else {
+                                j += 1;
+                                if ends_group {
+                                    break;
+                                }
+                            }
+                        }
+                        if !ul_props.is_empty() {
+                            props.push(env.intern(":underline")?);
+                            props.push(env.call("list", &ul_props)?);
+                        }
+                        i = j;
+                    } else {
+                        i += 1;
+                    }
+                }
+                ":strike-through" | ":inverse-video" => {
                     if i + 1 < parts.len() && parts[i + 1] == "t" {
                         props.push(env.intern(parts[i])?);
                         props.push(env.intern("t")?);

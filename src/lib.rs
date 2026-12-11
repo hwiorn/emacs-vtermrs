@@ -304,7 +304,7 @@ fn new<'a>(
     env: &'a Env,
     rows: i64,
     cols: i64,
-    _max_scrollback: i64,
+    max_scrollback: i64,
     _disable_bold: Value<'a>,
     _disable_underline: Value<'a>,
     _disable_inverse: Value<'a>,
@@ -313,6 +313,7 @@ fn new<'a>(
 ) -> Result<Value<'a>> {
     let rows = rows as u16;
     let cols = cols as u16;
+    let max_scrollback = max_scrollback.max(0) as usize;
 
     // Call vtermrs--effective-backend to get the validated backend
     // Falls back to direct symbol-value if the function doesn't exist yet
@@ -343,7 +344,7 @@ fn new<'a>(
         "ghostty" => {
             let mut backend = GhosttyBackend::new(rows, cols)?;
             backend.set_default_colors(fg_color, bg_color);
-            let term = Term::new(backend, rows, cols)?;
+            let term = Term::with_scrollback(backend, rows, cols, max_scrollback)?;
             TermHandleEnum::Ghostty(Arc::new(RwLock::new(term)))
         }
         #[cfg(not(feature = "backend-ghostty"))]
@@ -356,7 +357,7 @@ fn new<'a>(
         "wezterm" => {
             let mut backend = WeztermBackend::new(rows, cols)?;
             backend.set_default_colors(fg_color, bg_color);
-            let term = Term::new(backend, rows, cols)?;
+            let term = Term::with_scrollback(backend, rows, cols, max_scrollback)?;
             TermHandleEnum::Wezterm(Arc::new(RwLock::new(term)))
         }
         #[cfg(not(feature = "backend-wezterm"))]
@@ -369,7 +370,7 @@ fn new<'a>(
         "libvtermrs" => {
             let mut backend = LibvtermrsBackend::new(rows, cols)?;
             backend.set_default_colors(fg_color, bg_color);
-            let term = Term::new(backend, rows, cols)?;
+            let term = Term::with_scrollback(backend, rows, cols, max_scrollback)?;
             TermHandleEnum::Libvtermrs(Arc::new(RwLock::new(term)))
         }
         #[cfg(not(feature = "backend-libvtermrs"))]
@@ -382,7 +383,7 @@ fn new<'a>(
         "alacritty" => {
             let mut backend = AlacrittyBackend::new(rows, cols)?;
             backend.set_default_colors(fg_color, bg_color);
-            let term = Term::new(backend, rows, cols)?;
+            let term = Term::with_scrollback(backend, rows, cols, max_scrollback)?;
             TermHandleEnum::Alacritty(Arc::new(RwLock::new(term)))
         }
         #[cfg(not(feature = "backend-alacritty"))]
@@ -394,7 +395,7 @@ fn new<'a>(
         #[cfg(feature = "backend-libvterm")]
         "libvterm" => {
             let backend = LibvtermBackend::new(rows, cols)?;
-            let term = Term::new(backend, rows, cols)?;
+            let term = Term::with_scrollback(backend, rows, cols, max_scrollback)?;
             TermHandleEnum::Libvterm(Arc::new(RwLock::new(term)))
         }
         other => {
@@ -951,34 +952,43 @@ fn send_string<'a>(env: &'a Env, term_handle: Value<'a>, input: String) -> Resul
 }
 
 #[defun]
-fn write_input<'a>(env: &'a Env, term_handle: Value<'a>, input: String) -> Result<Value<'a>> {
+fn write_input<'a>(env: &'a Env, term_handle: Value<'a>, input: Value<'a>) -> Result<Value<'a>> {
+    let bytes = match input.clone_string_contents() {
+        Ok(b) => b,
+        Err(_) => {
+            // Fallback for multibyte Emacs strings containing raw-byte characters
+            // (#x3FFF80..#x3FFFFF), e.g., when a utf-8-unix PTY receives non-UTF-8 bytes.
+            let encoded = env.call("encode-coding-string", [input, env.intern("utf-8")?])?;
+            encoded.clone_string_contents()?
+        }
+    };
     let ptr = term_handle.get_user_ptr()?;
     let handle_enum = unsafe { &*(ptr as *mut TermHandleEnum) };
 
     match handle_enum {
         TermHandleEnum::Libvterm(handle) => {
             let term = handle.read();
-            term.write_input(input.as_bytes())?;
+            term.write_input(&bytes)?;
         }
         #[cfg(feature = "backend-ghostty")]
         TermHandleEnum::Ghostty(handle) => {
             let term = handle.read();
-            term.write_input(input.as_bytes())?;
+            term.write_input(&bytes)?;
         }
         #[cfg(feature = "backend-wezterm")]
         TermHandleEnum::Wezterm(handle) => {
             let term = handle.read();
-            term.write_input(input.as_bytes())?;
+            term.write_input(&bytes)?;
         }
         #[cfg(feature = "backend-libvtermrs")]
         TermHandleEnum::Libvtermrs(handle) => {
             let term = handle.read();
-            term.write_input(input.as_bytes())?;
+            term.write_input(&bytes)?;
         }
         #[cfg(feature = "backend-alacritty")]
         TermHandleEnum::Alacritty(handle) => {
             let term = handle.read();
-            term.write_input(input.as_bytes())?;
+            term.write_input(&bytes)?;
         }
     }
 

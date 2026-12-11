@@ -2413,7 +2413,7 @@ Handles both old format (char) and new compact format (c), skipping width-0 cont
         (current-face nil)
         (cells-list (if (vectorp row-cells) (append row-cells nil) row-cells)))
     (dolist (cell cells-list)
-      (let ((width (or (cdr (assoc 'w cell)) 1)))
+      (let ((width (or (cdr (assoc 'w cell)) (cdr (assoc 'width cell)) 1)))
         (unless (= width 0)
           (let ((char (or (cdr (assoc 'c cell)) (cdr (assoc 'char cell))))
                 (face (vtermrs--server-cell-to-face cell)))

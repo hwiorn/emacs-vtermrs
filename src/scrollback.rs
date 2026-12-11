@@ -386,7 +386,6 @@ pub struct RingScrollback {
 
 impl RingScrollback {
     pub fn new(capacity: usize) -> Self {
-        let capacity = capacity.max(1);
         let initial_hot_cap = capacity.min(HOT_TIER_LINES + COLD_BLOCK_SIZE);
         Self {
             hot: VecDeque::with_capacity(initial_hot_cap),
@@ -400,6 +399,9 @@ impl RingScrollback {
     }
 
     pub fn push(&mut self, line: ScrollbackLine) {
+        if self.capacity == 0 {
+            return;
+        }
         self.hot.push_back(line);
 
         // Spill oldest COLD_BLOCK_SIZE lines from hot tier to zstd-compressed cold tier.
