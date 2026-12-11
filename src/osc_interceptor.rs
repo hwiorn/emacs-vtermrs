@@ -1206,6 +1206,11 @@ impl OscInterceptor {
                 self.handle_osc_complete();
                 self.state = ParserState::Ground;
             }
+            0x18 | 0x1A => {
+                // ECMA-48 CAN/SUB immediately aborts an in-progress OSC sequence
+                self.osc_payload.clear();
+                self.state = ParserState::Ground;
+            }
             0x1B => {
                 self.state = ParserState::OscEscape;
             }
@@ -2390,6 +2395,11 @@ impl OscInterceptor {
     fn handle_apc_payload(&mut self, byte: u8) {
         match byte {
             0x1B => self.state = ParserState::ApcEscape,
+            0x18 | 0x1A => {
+                // ECMA-48 CAN/SUB immediately aborts an in-progress APC sequence
+                self.apc_payload.clear();
+                self.state = ParserState::Ground;
+            }
             0x07 => {
                 self.handle_apc_complete();
                 self.state = ParserState::Ground;
@@ -2770,6 +2780,11 @@ impl OscInterceptor {
     fn handle_dcs_payload(&mut self, byte: u8) {
         match byte {
             0x1B => self.state = ParserState::DcsEscape,
+            0x18 | 0x1A => {
+                // ECMA-48 CAN/SUB immediately aborts an in-progress DCS sequence
+                self.dcs_payload.clear();
+                self.state = ParserState::Ground;
+            }
             0x9C if !Self::is_utf8_continuation_in(&self.dcs_payload) => {
                 self.handle_dcs_complete();
                 self.state = ParserState::Ground;

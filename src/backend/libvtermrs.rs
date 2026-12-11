@@ -124,6 +124,7 @@ impl LibvtermrsBackend {
             && cell.fg.is_default_fg()
             && cell.bg.is_default_bg()
             && !cell.attrs.bold()
+            && !cell.attrs.small()
             && !cell.attrs.italic()
             && cell.attrs.underline() == 0
             && !cell.attrs.blink()
@@ -402,10 +403,11 @@ fn scrollback_line_to_libvtermrs_cells(line: &ScrollbackLine, out: &mut [VTermSc
             cell.chars[j] = src.chars[j] as u32;
         }
         cell.width = src.width as std::os::raw::c_char;
-        cell.fg = color_to_libvtermrs(&src.fg);
-        cell.bg = color_to_libvtermrs(&src.bg);
+        cell.fg = color_to_libvtermrs(&src.fg, true);
+        cell.bg = color_to_libvtermrs(&src.bg, false);
         let mut attrs = VTermScreenCellAttrs::default();
         attrs.set_bold(src.attrs.contains(CellAttrs::BOLD));
+        attrs.set_small(src.attrs.contains(CellAttrs::DIM));
         attrs.set_italic(src.attrs.contains(CellAttrs::ITALIC));
         attrs.set_underline(src.underline_style.to_sgr_param() as u8);
         attrs.set_blink(src.attrs.contains(CellAttrs::BLINK));
@@ -416,14 +418,24 @@ fn scrollback_line_to_libvtermrs_cells(line: &ScrollbackLine, out: &mut [VTermSc
     }
     for cell in &mut out[copy_len..cols] {
         *cell = VTermScreenCell::default();
+        cell.fg.set_default_fg();
+        cell.bg.set_default_bg();
         cell.width = 1;
     }
 }
 
 #[cfg(feature = "backend-libvtermrs")]
-fn color_to_libvtermrs(color: &Color) -> VTermColor {
+fn color_to_libvtermrs(color: &Color, is_fg: bool) -> VTermColor {
     match color {
-        Color::Default => VTermColor::default(),
+        Color::Default => {
+            let mut c = VTermColor::default();
+            if is_fg {
+                c.set_default_fg();
+            } else {
+                c.set_default_bg();
+            }
+            c
+        }
         Color::Indexed(idx) => VTermColor::indexed(*idx),
         Color::Rgb(r, g, b) => VTermColor::rgb(*r, *g, *b),
     }

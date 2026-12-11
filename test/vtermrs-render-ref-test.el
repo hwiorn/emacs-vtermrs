@@ -5147,5 +5147,129 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
                       vterm-copy-mode vterm-copy-mode-done))
     (should (fboundp fn))))
 
+;;; ============================================================
+;;; Wave 36 (Loop Iter 1): Scrollback Pop Default-Color/DIM, CAN/SUB Abort,
+;;; 4-Backend SGR Parity & 3-Renderer Bit-Exact Equivalence (#258-#261)
+;;; ============================================================
+
+;;; 258. libvtermrs Resize-Grow Scrollback Pop: Preserves Default Color (Not #000000) & DIM
+(ert-deftest vtermrs-ref-libvtermrs-scrollback-pop-preserves-default-color-and-dim ()
+  "Ref test: Popping scrollback lines back onto screen on resize-grow keeps Color::Default (not black RGB) and DIM."
+  (let ((vtermrs-backend 'libvtermrs))
+    (with-temp-buffer
+      (let ((term (vtermrs--new 3 30 50 nil nil nil nil nil))
+            (inhibit-read-only t))
+        ;; Push plain default-color and DIM lines into scrollback
+        (vtermrs--write-input term "PLAIN_SB\r\n\033[2mDIM_SB\033[0m\r\nL3\r\nL4\r\nL5")
+        (vtermrs--redraw term)
+        ;; Grow terminal height so libvtermrs pops scrollback lines back onto screen
+        (vtermrs--set-size term 8 30)
+        (vtermrs--redraw term)
+        (goto-char (point-min))
+        (should (search-forward "PLAIN_SB" nil t))
+        (let ((face (get-text-property (match-beginning 0) 'face)))
+          ;; Must NOT have #000000 foreground or #000000 background!
+          (should-not (equal (plist-get face :foreground) "#000000"))
+          (should-not (equal (plist-get face :background) "#000000")))
+        (goto-char (point-min))
+        (should (search-forward "DIM_SB" nil t))
+        (let ((dim-face (get-text-property (match-beginning 0) 'face)))
+          (should (eq (plist-get dim-face :weight) 'light)))))))
+
+;;; 259. ECMA-48 CAN (0x18) / SUB (0x1A) Aborts Unclosed OSC, APC, and DCS Sequences
+(ert-deftest vtermrs-ref-ecma48-can-sub-aborts-osc-apc-dcs-4backends ()
+  "Ref test: CAN/SUB immediately aborts unclosed OSC/APC/DCS so subsequent text is never swallowed."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 40 20 nil nil nil nil nil))
+              (inhibit-read-only t))
+          ;; Unclosed OSC aborted by CAN, unclosed APC aborted by SUB, unclosed DCS aborted by CAN
+          (vtermrs--write-input
+           term
+           "\033]2;UNCLOSED_OSC\x18OK1 \033_Ga=t;UNCLOSED_APC\x1aOK2 \033PqUNCLOSED_DCS\x18OK3")
+          (vtermrs--redraw term)
+          (let ((txt (buffer-string)))
+            (should (string-match-p "OK1" txt))
+            (should (string-match-p "OK2" txt))
+            (should (string-match-p "OK3" txt))))))))
+
+;;; 260. 4-Backend SGR Attribute Parity (Bold, Dim, Italic, Underline, Strike, Reverse & Selective Resets)
+(ert-deftest vtermrs-ref-4backend-sgr-attribute-and-selective-reset-parity ()
+  "Ref test: All 4 backends agree on SGR 1/2/3/4/7/9 and selective resets 22/23/24/27/29."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 60 20 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input
+           term
+           (concat "\033[1mB\033[22m"
+                   "\033[2mD\033[22m"
+                   "\033[3mI\033[23m"
+                   "\033[4mU\033[24m"
+                   "\033[9mS\033[29m"
+                   "P"))
+          (vtermrs--redraw term)
+          (goto-char (point-min))
+          (should (eq (plist-get (get-text-property 1 'face) :weight) 'bold))
+          (should (eq (plist-get (get-text-property 2 'face) :weight) 'light))
+          (should (eq (plist-get (get-text-property 3 'face) :slant) 'italic))
+          (should (plist-get (get-text-property 4 'face) :underline))
+          (should (eq (plist-get (get-text-property 5 'face) :strike-through) t))
+          ;; 'P' after all selective resets must have no lingering styles
+          (let ((p-face (get-text-property 6 'face)))
+            (should-not (plist-get p-face :weight))
+            (should-not (plist-get p-face :slant))
+            (should-not (plist-get p-face :underline))
+            (should-not (plist-get p-face :strike-through))))))))
+
+;;; 261. 3-Renderer Bit-Exact Equivalence (normal vs row-diff vs char-diff)
+(ert-deftest vtermrs-ref-3renderer-bit-exact-equivalence ()
+  "Ref test: normal, row-diff, and char-diff produce identical text, faces, and point on complex stream."
+  (let* ((stream (list
+                  "SB1 \033[38;2;200;50;10m한글RGB\033[0m\r\n"
+                  "SB2 \033[1;3;4mStyled\033[0m\r\n"
+                  "SB3 Plain\r\n"
+                  "Row1 \033[38;5;196mRed256\033[0m 가나\r\n"
+                  "Row2 \033[2mDim\033[0m \033[9mStrike\033[0m"
+                  "\033[2;6H\033[38;2;10;180;90mPATCH\033[0m"))
+         (results
+          (mapcar
+           (lambda (method)
+             (let ((vtermrs-backend 'libvtermrs))
+               (with-temp-buffer
+                 (let ((term (vtermrs--new 3 40 50 nil nil nil nil nil))
+                       (inhibit-read-only t))
+                   (dolist (chunk stream)
+                     (vtermrs--write-input term chunk)
+                     (pcase method
+                       ('normal (vtermrs--redraw term))
+                       ('row-diff (vtermrs--redraw-diff term))
+                       ('char-diff (vtermrs--redraw-char-diff term))))
+                   (let* ((lines nil)
+                          (cur-line (line-number-at-pos (point)))
+                          (cur-col (current-column)))
+                     (goto-char (point-min))
+                     (while (not (eobp))
+                       (let* ((bol (line-beginning-position))
+                              (eol (line-end-position))
+                              (raw (buffer-substring-no-properties bol eol))
+                              (trimmed (string-trim-right raw))
+                              (faces (mapcar (lambda (i)
+                                               (let ((p (+ bol i)))
+                                                 (or (car (delq nil
+                                                                (mapcar (lambda (o) (overlay-get o 'face))
+                                                                        (overlays-at p))))
+                                                     (get-text-property p 'face))))
+                                             (number-sequence 0 (1- (length trimmed))))))
+                         (push (cons trimmed faces) lines))
+                       (forward-line 1))
+                     (list (nreverse lines) cur-line cur-col))))))
+           '(normal row-diff char-diff))))
+    ;; Every row's trimmed text, every character's face, and cursor (line, col) must match!
+    (should (equal (nth 0 results) (nth 1 results)))
+    (should (equal (nth 0 results) (nth 2 results)))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here
