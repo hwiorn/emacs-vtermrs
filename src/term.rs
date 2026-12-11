@@ -111,6 +111,7 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
             match ev {
                 TermEvent::ScrollbackPush(_)
                 | TermEvent::ScrollbackPushBatch(_)
+                | TermEvent::ScrollbackClear
                 | TermEvent::AltScreenChanged(_)
                 | TermEvent::Damage { .. } => render_q.push(ev),
                 other => proto_q.push(other),

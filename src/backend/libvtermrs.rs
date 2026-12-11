@@ -161,6 +161,9 @@ impl LibvtermrsBackend {
         if cell.attrs.bold() {
             attrs.insert(CellAttrs::BOLD);
         }
+        if cell.attrs.small() {
+            attrs.insert(CellAttrs::DIM);
+        }
         if cell.attrs.italic() {
             attrs.insert(CellAttrs::ITALIC);
         }

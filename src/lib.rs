@@ -992,6 +992,7 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
 ) -> Result<Value<'a>> {
     let events = term.drain_render_events();
     let mut scrollback_count = 0i64;
+    let mut scrollback_cleared = false;
     let mut alt_screen_change: Option<bool> = None;
 
     for event in events {
@@ -1007,6 +1008,11 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
                 }
                 scrollback_count += batch_len as i64;
             }
+            crate::event::TermEvent::ScrollbackClear => {
+                term.scrollback.write().clear();
+                scrollback_count = 0;
+                scrollback_cleared = true;
+            }
             crate::event::TermEvent::AltScreenChanged(active) => alt_screen_change = Some(active),
             _ => {}
         }
@@ -1018,7 +1024,7 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
 
     let mut backend = term.backend.write();
     let height = backend.get_rows() as i64;
-    let needs_render = backend.is_invalidated() || force_redraw;
+    let needs_render = backend.is_invalidated() || force_redraw || scrollback_cleared;
 
     if needs_render {
         let mut damage = backend.get_damage();
@@ -2127,6 +2133,7 @@ fn do_redraw_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
 ) -> Result<Value<'a>> {
     let events = term.drain_render_events();
     let mut scrollback_count = 0i64;
+    let mut scrollback_cleared = false;
     let mut alt_screen_change: Option<bool> = None;
 
     for event in events {
@@ -2142,6 +2149,11 @@ fn do_redraw_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
                 }
                 scrollback_count += batch_len as i64;
             }
+            crate::event::TermEvent::ScrollbackClear => {
+                term.scrollback.write().clear();
+                scrollback_count = 0;
+                scrollback_cleared = true;
+            }
             crate::event::TermEvent::AltScreenChanged(active) => alt_screen_change = Some(active),
             _ => {}
         }
@@ -2153,7 +2165,7 @@ fn do_redraw_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
 
     let mut backend = term.backend.write();
     let height = backend.get_rows() as i64;
-    let needs_render = backend.is_invalidated();
+    let needs_render = backend.is_invalidated() || scrollback_cleared;
 
     if needs_render {
         let damage = backend.get_damage();
@@ -2222,6 +2234,7 @@ fn do_redraw_char_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
 ) -> Result<Value<'a>> {
     let events = term.drain_render_events();
     let mut scrollback_count = 0i64;
+    let mut scrollback_cleared = false;
     let mut alt_screen_change: Option<bool> = None;
 
     for event in events {
@@ -2237,6 +2250,11 @@ fn do_redraw_char_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
                 }
                 scrollback_count += batch_len as i64;
             }
+            crate::event::TermEvent::ScrollbackClear => {
+                term.scrollback.write().clear();
+                scrollback_count = 0;
+                scrollback_cleared = true;
+            }
             crate::event::TermEvent::AltScreenChanged(active) => alt_screen_change = Some(active),
             _ => {}
         }
@@ -2248,7 +2266,7 @@ fn do_redraw_char_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
 
     let mut backend = term.backend.write();
     let height = backend.get_rows() as i64;
-    let needs_render = backend.is_invalidated();
+    let needs_render = backend.is_invalidated() || scrollback_cleared;
 
     if needs_render {
         let damage = backend.get_damage();

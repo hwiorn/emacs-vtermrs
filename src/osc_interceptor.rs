@@ -922,6 +922,13 @@ impl OscInterceptor {
                 self.handle_kitty_keyboard_pop();
                 true
             }
+            // CSI 3 J - Erase saved scrollback lines (xterm / `clear` command)
+            (b'J', false, false, false) if self.csi_params.contains(&3) => {
+                if let Some(ref sender) = self.event_sender {
+                    sender.send(TermEvent::ScrollbackClear);
+                }
+                false
+            }
             // CSI 22 J - Move screen to scrollback (kitty extension)
             (b'J', false, false, false) if self.csi_params.first() == Some(&22) => {
                 self.handle_move_screen_to_scrollback();

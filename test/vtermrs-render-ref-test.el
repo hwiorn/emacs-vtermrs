@@ -1075,5 +1075,264 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
             (should-not (eq (plist-get f :weight) 'bold))
             (should-not (equal (downcase (or (plist-get f :foreground) "")) "#ff0000"))))))))
 
+;;; 53. SGR 7 (Reverse Video) With Default Foreground/Background
+(ert-deftest vtermrs-ref-sgr7-reverse-default-colors ()
+  "Ref test: SGR 7 with default fg/bg sets :inverse-video t on both full rebuild and partial redraw."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 40 100 nil nil nil nil nil))
+              (inhibit-read-only t))
+          ;; Full rebuild frame
+          (vtermrs--write-input term "\033[1;1H\033[7mREV1\033[27mNORM1")
+          (vtermrs--redraw term)
+          (goto-char (point-min))
+          (should (search-forward "REV1" nil t))
+          (should (eq (plist-get (vtermrs-ref--face-at (match-beginning 0)) :inverse-video) t))
+          (should (search-forward "NORM1" nil t))
+          (should-not (plist-get (vtermrs-ref--face-at (match-beginning 0)) :inverse-video))
+          ;; Partial damage frame
+          (vtermrs--write-input term "\033[2;1H\033[7mREV2\033[27mNORM2")
+          (vtermrs--redraw term)
+          (goto-char (point-min))
+          (should (search-forward "REV2" nil t))
+          (should (eq (plist-get (vtermrs-ref--face-at (match-beginning 0)) :inverse-video) t))
+          (should (search-forward "NORM2" nil t))
+          (should-not (plist-get (vtermrs-ref--face-at (match-beginning 0)) :inverse-video)))))))
+
+;;; 54. DECAWM (Auto-Wrap Mode Off ?7l / On ?7h)
+(ert-deftest vtermrs-ref-decawm-no-wrap ()
+  "Ref test: CSI ?7l clamps output at last column without wrapping; ?7h restores wrap."
+  (dolist (b vtermrs-ref--backends)
+    (let* ((res (vtermrs-ref--render-stream
+                 b 4 10
+                 (list "\033[?7l\033[1;1H123456789ABCDE"
+                       "\033[?7h\033[3;1H1234567890XY")))
+           (rows (plist-get res :rows)))
+      (should (equal (nth 0 rows) "123456789E"))
+      (should (equal (nth 1 rows) ""))
+      (should (equal (nth 2 rows) "1234567890"))
+      (should (equal (nth 3 rows) "XY")))))
+
+;;; 55. IRM (Insert Mode CSI 4h / Replace Mode CSI 4l)
+(ert-deftest vtermrs-ref-irm-insert-mode ()
+  "Ref test: CSI 4h inserts characters shifting existing text right; CSI 4l restores replace."
+  (dolist (b vtermrs-ref--backends)
+    (let* ((res (vtermrs-ref--render-stream
+                 b 4 20
+                 (list "\033[1;1HABCDE"
+                       "\033[1;2H\033[4hXY\033[4l"
+                       "Z")))
+           (row0 (nth 0 (plist-get res :rows))))
+      (should (equal row0 "AXYZCDE")))))
+
+;;; 56. DECSC/DECRC (ESC 7 / ESC 8) Saves & Restores Both Cursor Position AND SGR Attributes
+(ert-deftest vtermrs-ref-decsc-decrc-cursor-and-sgr ()
+  "Ref test: ESC 7 / ESC 8 restores both cursor coordinates and active SGR fg/bold attributes."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 6 40 100 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input
+           term
+           (concat "\033[1;1H\033[1;38;2;255;0;0mAA"
+                   "\0337"                   ; Save cursor (row 1, col 3) + bold red
+                   "\033[3;5H\033[0mPLAIN"   ; Move to row 3 col 5, reset attrs
+                   "\0338"                   ; Restore cursor (row 1, col 3) + bold red
+                   "BB\033[0m"))
+          (vtermrs--redraw term)
+          (goto-char (point-min))
+          (should (equal (string-trim-right (buffer-substring-no-properties
+                                             (line-beginning-position) (line-end-position)))
+                         "AABB"))
+          (should (search-forward "BB" nil t))
+          (let ((f (vtermrs-ref--face-at (match-beginning 0))))
+            (should (eq (plist-get f :weight) 'bold))
+            (should (equal (downcase (or (plist-get f :foreground) "")) "#ff0000"))))))))
+
+;;; 57. RI (ESC M Reverse Index) at Top Margin of DECSTBM Scroll Region
+(ert-deftest vtermrs-ref-ri-at-decstbm-top ()
+  "Ref test: ESC M at top margin scrolls DECSTBM region down 1 without touching header/footer."
+  (let ((stream (list
+                 "\033[1;1HHEAD\r\nR1\r\nR2\r\nR3\r\nR4\r\nFOOT"
+                 "\033[2;5r"
+                 "\033[2;1H\033M"
+                 "NEW")))
+    (dolist (b vtermrs-ref--backends)
+      (let* ((res (vtermrs-ref--render-stream b 6 20 stream))
+             (rows (plist-get res :rows)))
+        (should (equal (nth 0 rows) "HEAD"))
+        (should (equal (nth 1 rows) "NEW"))
+        (should (equal (nth 2 rows) "R1"))
+        (should (equal (nth 3 rows) "R2"))
+        (should (equal (nth 4 rows) "R3"))
+        (should (equal (nth 5 rows) "FOOT"))))))
+
+;;; 58. IND (ESC D) and NEL (ESC E) Inside DECSTBM Scroll Region
+(ert-deftest vtermrs-ref-ind-nel-inside-decstbm ()
+  "Ref test: ESC D (IND) preserves column and ESC E (NEL) resets to col 1, scrolling DECSTBM."
+  (let ((stream (list
+                 "\033[1;1HHEAD\r\nR1\r\nR2\r\nR3\r\nR4\r\nFOOT"
+                 "\033[2;5r"
+                 "\033[5;4H\033DX"    ; IND at bottom margin col 4 -> scrolls up, writes X at row 5 col 4
+                 "\033EY")))        ; NEL at bottom margin -> scrolls up, writes Y at row 5 col 1
+    (dolist (b vtermrs-ref--backends)
+      (let* ((res (vtermrs-ref--render-stream b 6 20 stream))
+             (rows (plist-get res :rows)))
+        (should (equal (nth 0 rows) "HEAD"))
+        (should (equal (nth 1 rows) "R3"))
+        (should (equal (nth 2 rows) "R4"))
+        (should (equal (nth 3 rows) "   X"))
+        (should (equal (nth 4 rows) "Y"))
+        (should (equal (nth 5 rows) "FOOT"))))))
+
+;;; 59. CNL (CSI E), CPL (CSI F), CHA (CSI G), VPA (CSI d)
+(ert-deftest vtermrs-ref-cnl-cpl-cha-vpa ()
+  "Ref test: CSI E/F/G/d cursor positioning primitives match across all 4 backends."
+  (dolist (b vtermrs-ref--backends)
+    (let* ((res (vtermrs-ref--render-stream
+                 b 5 20
+                 (list "\033[1;5HA"
+                       "\033[2EB"     ; Row 3 col 1 -> B
+                       "\033[1FC"     ; Row 2 col 1 -> C
+                       "\033[6GD"     ; Row 2 col 6 -> D
+                       "\033[4dE")))  ; Row 4 col 7 (kept col after D) -> E
+           (rows (plist-get res :rows)))
+      (should (equal (nth 0 rows) "    A"))
+      (should (equal (nth 1 rows) "C    D"))
+      (should (equal (nth 2 rows) "B"))
+      (should (equal (nth 3 rows) "      E")))))
+
+;;; 60. CSI 3 J (Erase Scrollback) + CSI 2 J (Clear Screen)
+(ert-deftest vtermrs-ref-csi-3j-erase-scrollback ()
+  "Ref test: CSI 3 J + CSI 2 J clears both scrollback history and visible screen."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 6 40 200 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input
+           term
+           (mapconcat (lambda (i) (format "OLD-SB-%02d" i)) (number-sequence 1 20) "\r\n"))
+          (vtermrs--redraw term)
+          (should (string-match-p "OLD-SB-01" (buffer-string)))
+          (vtermrs--write-input term "\033[3J\033[2J\033[HFRESH")
+          (vtermrs--redraw term)
+          (let ((txt (buffer-string)))
+            (should-not (string-match-p "OLD-SB-01" txt))
+            (should (string-match-p "FRESH" txt))))))))
+
+;;; 61. OSC 8 Hyperlink Does Not Leak Bytes or Shift Surrounding RGB Faces
+(ert-deftest vtermrs-ref-osc8-hyperlink-clean-faces ()
+  "Ref test: OSC 8 hyperlink sequences do not leak URL text or corrupt surrounding RGB faces."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 50 100 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input
+           term
+           "\033[1;1H\033[38;2;255;0;0mPRE \033]8;;https://example.com\033\\LINK\033]8;;\033\\ \033[38;2;0;255;0mPOST\033[0m")
+          (vtermrs--redraw term)
+          (goto-char (point-min))
+          (let ((line (string-trim-right (buffer-substring-no-properties
+                                          (line-beginning-position) (line-end-position)))))
+            (should (equal line "PRE LINK POST")))
+          (should (search-forward "PRE" nil t))
+          (should (equal (downcase (or (plist-get (vtermrs-ref--face-at (match-beginning 0)) :foreground) "")) "#ff0000"))
+          (should (search-forward "POST" nil t))
+          (should (equal (downcase (or (plist-get (vtermrs-ref--face-at (match-beginning 0)) :foreground) "")) "#00ff00")))))))
+
+;;; 62. OSC 2 Window Title (UTF-8 Korean) Does Not Leak Into Screen Buffer
+(ert-deftest vtermrs-ref-osc2-title-no-leak ()
+  "Ref test: OSC 2 title with Korean UTF-8 does not leak characters into the rendered screen."
+  (dolist (b vtermrs-ref--backends)
+    (let* ((res (vtermrs-ref--render-stream
+                 b 4 40
+                 (list "\033[1;1H\033]2;터미널 타이틀\007VISIBLE")))
+           (row0 (nth 0 (plist-get res :rows))))
+      (should (equal row0 "VISIBLE")))))
+
+;;; 63. DECSTR (CSI ! p — Soft Terminal Reset)
+(ert-deftest vtermrs-ref-decstr-soft-reset ()
+  "Ref test: CSI ! p resets SGR attributes and DECSTBM scroll margins cleanly."
+  ;; Note: alacritty_terminal 0.25 does not implement DECSTR (CSI ! p).
+  (dolist (b '(libvtermrs ghostty wezterm))
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 6 30 100 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input
+           term
+           "\033[1;31m\033[2;4r\033[!p\033[1;1HSOFT")
+          (vtermrs--redraw term)
+          (goto-char (point-min))
+          (should (search-forward "SOFT" nil t))
+          (let ((f (vtermrs-ref--face-at (match-beginning 0))))
+            (should-not (eq (plist-get f :weight) 'bold))
+            (should-not (equal (downcase (or (plist-get f :foreground) "")) "#ff0000"))))))))
+
+;;; 64. SGR 2 (Dim) -> SGR 1 (Bold) -> SGR 22 (Normal) Transitions
+(ert-deftest vtermrs-ref-sgr-dim-bold-normal-transitions ()
+  "Ref test: SGR 2 -> SGR 1 -> SGR 22 transitions work cleanly on full rebuild and partial redraw."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 40 100 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input term "\033[1;1H\033[2mDIM\033[1mBLD\033[22mNRM\033[0m")
+          (vtermrs--redraw term)
+          (goto-char (point-min))
+          (should (search-forward "DIM" nil t))
+          (should (eq (plist-get (vtermrs-ref--face-at (match-beginning 0)) :weight) 'light))
+          (should (search-forward "BLD" nil t))
+          (should (eq (plist-get (vtermrs-ref--face-at (match-beginning 0)) :weight) 'bold))
+          (should (search-forward "NRM" nil t))
+          (should-not (plist-get (vtermrs-ref--face-at (match-beginning 0)) :weight)))))))
+
+;;; 65. Multi-Chunk Incremental Partial Damage Over Colored CJK Lines
+(ert-deftest vtermrs-ref-multichunk-partial-damage-cjk ()
+  "Ref test: Repeated incremental updates across colored CJK rows preserve exact text and RGB faces."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 6 40 100 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input
+           term
+           "\033[1;1H가나다\r\n라마바\r\n사아자\r\n차카타\r\n파하A\r\n끝")
+          (vtermrs--redraw term)
+          (vtermrs--write-input term "\033[2;1H\033[2K\033[38;2;255;0;0m수정2행\033[0m")
+          (vtermrs--redraw term)
+          (vtermrs--write-input term "\033[4;1H\033[2K\033[38;2;0;255;0m수정4행\033[0m")
+          (vtermrs--redraw term)
+          (vtermrs--write-input term "\033[6;1H\033[2K\033[38;2;0;128;255m수정6행\033[0m")
+          (vtermrs--redraw term)
+          (goto-char (point-min))
+          (should (search-forward "가나다" nil t))
+          (should (search-forward "수정2행" nil t))
+          (should (equal (downcase (or (plist-get (vtermrs-ref--face-at (match-beginning 0)) :foreground) "")) "#ff0000"))
+          (should (search-forward "사아자" nil t))
+          (should (search-forward "수정4행" nil t))
+          (should (equal (downcase (or (plist-get (vtermrs-ref--face-at (match-beginning 0)) :foreground) "")) "#00ff00"))
+          (should (search-forward "파하A" nil t))
+          (should (search-forward "수정6행" nil t))
+          (should (equal (downcase (or (plist-get (vtermrs-ref--face-at (match-beginning 0)) :foreground) "")) "#0080ff")))))))
+
+;;; 66. Emacs Point Cursor Placement After CJK Wide Characters
+(ert-deftest vtermrs-ref-cursor-point-after-cjk ()
+  "Ref test: After writing '가나A', Emacs point lands right after 'A' (char offset 3, not col 5)."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 30 100 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input term "\033[1;1H가나A")
+          (vtermrs--redraw term)
+          ;; Buffer starts at point-min (1): '가' at 1, '나' at 2, 'A' at 3, cursor at 4.
+          (should (= (point) (+ (point-min) 3)))
+          (should (equal (char-before (point)) ?A)))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here
