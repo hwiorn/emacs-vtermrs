@@ -5771,5 +5771,82 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
         (should (equal (string-trim-right (car (split-string (buffer-string) "\n"))) "DONE"))
         (should (= (length (overlays-in (point-min) (point-max))) 0))))))
 
+;;; ============================================================
+;;; Wave 43 (Goal Matrix Lock): 4x3 Height-Shrink, 4x3 Underline Styles & 4x2 CSI 3 J (#283-#285)
+;;; ============================================================
+
+;;; 283. 4-Backend x 3-Renderer Height Shrink (10 -> 4) With Scrollback Exact Line Count
+(ert-deftest vtermrs-ref-4x3-height-shrink-with-scrollback-exact-lines ()
+  "Ref test: Shrinking height 10->4 with scrollback yields exact (scrollback + 4) lines across all 4x3 combos."
+  (dolist (b vtermrs-ref--backends)
+    (dolist (m '(normal row-diff char-diff))
+      (let ((vtermrs-backend b))
+        (with-temp-buffer
+          (let ((term (vtermrs--new 10 30 50 nil nil nil nil nil))
+                (inhibit-read-only t))
+            (vtermrs--write-input
+             term
+             (concat (mapconcat (lambda (i) (format "R%02d\r\n" i))
+                                (number-sequence 1 25) "")
+                     "LAST_ROW"))
+            (pcase m
+              ('normal (vtermrs--redraw term))
+              ('row-diff (vtermrs--redraw-diff term))
+              ('char-diff (vtermrs--redraw-char-diff term)))
+            (vtermrs--set-size term 4 30)
+            (pcase m
+              ('normal (vtermrs--redraw term))
+              ('row-diff (vtermrs--redraw-diff term))
+              ('char-diff (vtermrs--redraw-char-diff term)))
+            (let ((sb-after (vtermrs--get-scrollback-len term))
+                  (buf-lines (length (split-string (buffer-string) "\n"))))
+              (should (= buf-lines (+ sb-after 4))))))))))
+
+;;; 284. 4-Backend x 3-Renderer SGR 4:1..5 Underline Styles & CSI s/u (SCOSC/SCORC) Parity
+(ert-deftest vtermrs-ref-4x3-underline-styles-and-scosc-scorc-parity ()
+  "Ref test: All 4 backends x 3 renderers render SGR 4:1..5 underline styles and CSI s/u identically."
+  (dolist (b vtermrs-ref--backends)
+    (dolist (m '(normal row-diff char-diff))
+      (let ((vtermrs-backend b))
+        (with-temp-buffer
+          (let ((term (vtermrs--new 4 30 20 nil nil nil nil nil))
+                (inhibit-read-only t))
+            (vtermrs--write-input
+             term
+             "\033[4:1m1\033[4:2m2\033[4:3m3\033[4:4m4\033[4:5m5\033[0m\r\n\033[2;5H\033[s\033[3;1H\033[uX")
+            (pcase m
+              ('normal (vtermrs--redraw term))
+              ('row-diff (vtermrs--redraw-diff term))
+              ('char-diff (vtermrs--redraw-char-diff term)))
+            (should (eq (plist-get (vtermrs-ref--face-at 1) :underline) t))
+            (should (equal (plist-get (vtermrs-ref--face-at 2) :underline) '(:style double-line)))
+            (should (equal (plist-get (vtermrs-ref--face-at 3) :underline) '(:style wave)))
+            (should (equal (plist-get (vtermrs-ref--face-at 4) :underline) '(:style dots)))
+            (should (equal (plist-get (vtermrs-ref--face-at 5) :underline) '(:style dashes)))
+            (let ((rows (split-string (buffer-string) "\n")))
+              (should (equal (string-trim-right (nth 1 rows)) "    X")))))))))
+
+;;; 285. 4-Backend x Diff Renderers: CSI 3 J Clears Scrollback & Preserves Live Screen
+(ert-deftest vtermrs-ref-4backend-csi-3j-clear-scrollback-diff-renderers ()
+  "Ref test: CSI 3 J removes scrollback lines while keeping live screen in row-diff and char-diff across 4 backends."
+  (dolist (b vtermrs-ref--backends)
+    (dolist (diff-fn '(vtermrs--redraw-diff vtermrs--redraw-char-diff))
+      (let ((vtermrs-backend b))
+        (with-temp-buffer
+          (let ((term (vtermrs--new 4 30 50 nil nil nil nil nil))
+                (inhibit-read-only t))
+            (vtermrs--write-input
+             term
+             (concat (mapconcat (lambda (i) (format "OLD_%02d\r\n" i))
+                                (number-sequence 1 20) "")
+                     "KEEP_LIVE"))
+            (funcall diff-fn term)
+            (should (string-match-p "OLD_01" (buffer-string)))
+            (vtermrs--write-input term "\033[3J")
+            (funcall diff-fn term)
+            (let ((txt (buffer-string)))
+              (should-not (string-match-p "OLD_01" txt))
+              (should (string-match-p "KEEP_LIVE" txt)))))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here
