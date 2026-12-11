@@ -937,7 +937,7 @@ Returns non-nil if successful."
   (let ((win (get-buffer-window (current-buffer))))
     (when win
       (cons (line-number-at-pos (window-start win))
-            (line-number-at-pos (window-end win t))))))
+            (line-number-at-pos (window-end win nil))))))
 
 (defun vtermrs--load-scrollback-chunk (n)
   "Load previous N lines from Rust scrollback into buffer start."
@@ -949,7 +949,8 @@ Returns non-nil if successful."
              (lines (append vec nil)))
         (when lines
           (save-excursion
-            (let ((inhibit-read-only t))
+            (let ((inhibit-read-only t)
+                  (inhibit-modification-hooks t))
               (goto-char (point-min))
               (dolist (entry lines)
                 (let* ((text (aref entry 0))
@@ -978,7 +979,8 @@ Returns non-nil if successful."
   "Trim N lines from buffer start to enforce max buffer size."
   (when (> n 0)
     (save-excursion
-      (let ((inhibit-read-only t))
+      (let ((inhibit-read-only t)
+            (inhibit-modification-hooks t))
         (goto-char (point-min))
         (forward-line n)
         (let ((del-start (point-min))
@@ -1018,7 +1020,8 @@ Returns non-nil if successful."
              (buffer-live-p (current-buffer)))
     (setq vtermrs--render-pending nil
           vtermrs--last-render-time (float-time))
-    (let ((inhibit-read-only t))
+    (let ((inhibit-read-only t)
+          (inhibit-modification-hooks t))
       ;; Poll and handle intercepted events (clipboard, mouse mode, etc.)
       (let ((events (vtermrs--poll-events vtermrs--term)))
         (vtermrs--handle-events events))
@@ -1047,8 +1050,7 @@ Returns non-nil if successful."
                            (lambda ()
                              (when (buffer-live-p buf)
                                (with-current-buffer buf
-                                 (vtermrs--do-render))))))))))
-  (vtermrs--schedule-virtual-scroll))
+                                 (vtermrs--do-render)))))))))))
 
 
 (defun vtermrs--cancel-render-timer ()
@@ -1058,23 +1060,34 @@ Returns non-nil if successful."
     (setq vtermrs--render-timer nil)))
 
 (defun vtermrs--maybe-trigger-virtual-scroll ()
-  "Trigger lazy load or trim around window position."
+  "Trigger lazy load or trim around window position.
+Fast-paths out in O(1) when neither lazy-load nor trimming is possible,
+and never calls `(window-end win t)' to avoid forcing C redisplay stalls."
   (when (and vtermrs--term (not vtermrs--render-pending))
-    (let* ((win (get-buffer-window (current-buffer)))
-           (start-line (when win (line-number-at-pos (window-start win))))
-           (end-line (when win (line-number-at-pos (window-end win t))))
-           (total-lines (count-lines (point-min) (point-max))))
-      (when (and start-line end-line)
-        (let ((need-load (and (> vtermrs--sb-window-start 0)
-                              (<= start-line (max 1 vtermrs--sb-scroll-guard))))
-              (need-trim (and (> end-line (- total-lines vtermrs--sb-scroll-guard))
-                              (> total-lines vtermrs--sb-max-buffer-lines))))
-          (cond
-           (need-load (setq vtermrs--sb-pending-op `(:action load :arg ,vtermrs--sb-chunk-size)))
-           (need-trim (setq vtermrs--sb-pending-op
-                            `(:action trim :arg ,(- total-lines vtermrs--sb-max-buffer-lines)))))
-          (when vtermrs--sb-pending-op
-            (vtermrs--schedule-virtual-scroll)))))))
+    (let ((can-load (> vtermrs--sb-window-start 0))
+          ;; Each line contains at least 1 newline character, so buffer-size <=
+          ;; max-lines implies total-lines <= max-lines in O(1).
+          (maybe-trim (> (- (point-max) (point-min)) vtermrs--sb-max-buffer-lines)))
+      (when (or can-load maybe-trim)
+        (let ((win (get-buffer-window (current-buffer))))
+          (when win
+            (let* ((need-load (and can-load
+                                   (<= (line-number-at-pos (window-start win))
+                                       (max 1 vtermrs--sb-scroll-guard))))
+                   (total-lines (when (and (not need-load) maybe-trim)
+                                  (count-lines (point-min) (point-max))))
+                   (need-trim (and total-lines
+                                   (> total-lines vtermrs--sb-max-buffer-lines)
+                                   (> (line-number-at-pos (window-end win nil))
+                                      (- total-lines vtermrs--sb-scroll-guard)))))
+              (cond
+               (need-load
+                (setq vtermrs--sb-pending-op `(:action load :arg ,vtermrs--sb-chunk-size)))
+               (need-trim
+                (setq vtermrs--sb-pending-op
+                      `(:action trim :arg ,(- total-lines vtermrs--sb-max-buffer-lines)))))
+              (when vtermrs--sb-pending-op
+                (vtermrs--schedule-virtual-scroll)))))))))
 
 ;;; ============================================================
 ;;; Process Filter
@@ -1097,7 +1110,8 @@ Returns non-nil if successful."
     (when (buffer-live-p buf)
       (with-current-buffer buf
         (when vtermrs--term
-          (let ((inhibit-read-only t))
+          (let ((inhibit-read-only t)
+                (inhibit-modification-hooks t))
             (vtermrs--update-activity-time)
             (vtermrs--write-input vtermrs--term input)
             (if (and (boundp 'vtermrs-enable-frame-coalescing)
@@ -2842,7 +2856,8 @@ This bypasses server detection and always uses the Rust module directly."
           (when (and vtermrs--process (process-live-p vtermrs--process))
             (set-process-window-size vtermrs--process height width)
             (vtermrs--set-size vtermrs--term height width)
-            (let ((inhibit-read-only t))
+            (let ((inhibit-read-only t)
+                  (inhibit-modification-hooks t))
               (vtermrs--redraw-diff vtermrs--term))))))))
 
 (defun vtermrs--window-size-change (frame)

@@ -2605,6 +2605,14 @@ impl OscInterceptor {
         let id = image.image_id.unwrap_or(0);
 
         if image.more_data {
+            // Cap concurrent in-flight chunked transfers to prevent OOM if a
+            // stream sends unbounded incomplete m=1 chunks with distinct IDs.
+            const MAX_INFLIGHT_KITTY_CHUNKS: usize = 64;
+            if !self.kitty_image_chunks.contains_key(&id)
+                && self.kitty_image_chunks.len() >= MAX_INFLIGHT_KITTY_CHUNKS
+            {
+                return true;
+            }
             // Preserve first-chunk metadata (action, format, width, height, placement)
             // because Kitty continuation chunks (m=1/m=0) omit header keys.
             self.kitty_image_meta

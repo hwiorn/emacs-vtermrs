@@ -109,21 +109,70 @@ impl<B: BackendExt + Send + Sync + 'static> Term<B> {
 
     /// Partition newly arrived channel events into render vs protocol queues so
     /// `poll_events` and `redraw` never destroy each other's events.
+    /// Coalesces redundant high-frequency events (Bell, WindowTitleChanged,
+    /// DirectoryChanged, CursorShapeChanged, Damage) and enforces a hard cap on
+    /// queued protocol events to prevent event-flood freezes or OOM.
     fn partition_channel_events(&self) {
+        const MAX_PENDING_PROTOCOL_EVENTS: usize = 1024;
+        const MAX_PENDING_RENDER_EVENTS: usize = 4096;
+
         let raw = self.event_channel.drain();
         if raw.is_empty() {
             return;
         }
         let mut render_q = self.pending_render_events.lock();
         let mut proto_q = self.pending_protocol_events.lock();
+        let mut has_bell = proto_q.iter().any(|e| matches!(e, TermEvent::Bell));
         for ev in raw {
             match ev {
+                TermEvent::Damage { .. } => {
+                    // Coalesce consecutive Damage events so flood bursts don't bloat render_q
+                    if !matches!(render_q.last(), Some(TermEvent::Damage { .. }))
+                        && render_q.len() < MAX_PENDING_RENDER_EVENTS
+                    {
+                        render_q.push(ev);
+                    }
+                }
                 TermEvent::ScrollbackPush(_)
                 | TermEvent::ScrollbackPushBatch(_)
                 | TermEvent::ScrollbackClear
-                | TermEvent::AltScreenChanged(_)
-                | TermEvent::Damage { .. } => render_q.push(ev),
-                other => proto_q.push(other),
+                | TermEvent::AltScreenChanged(_) => {
+                    if render_q.len() < MAX_PENDING_RENDER_EVENTS {
+                        render_q.push(ev);
+                    }
+                }
+                TermEvent::Bell => {
+                    if !has_bell && proto_q.len() < MAX_PENDING_PROTOCOL_EVENTS {
+                        has_bell = true;
+                        proto_q.push(ev);
+                    }
+                }
+                TermEvent::WindowTitleChanged(_) => {
+                    if matches!(proto_q.last(), Some(TermEvent::WindowTitleChanged(_))) {
+                        *proto_q.last_mut().unwrap() = ev;
+                    } else if proto_q.len() < MAX_PENDING_PROTOCOL_EVENTS {
+                        proto_q.push(ev);
+                    }
+                }
+                TermEvent::DirectoryChanged(_) => {
+                    if matches!(proto_q.last(), Some(TermEvent::DirectoryChanged(_))) {
+                        *proto_q.last_mut().unwrap() = ev;
+                    } else if proto_q.len() < MAX_PENDING_PROTOCOL_EVENTS {
+                        proto_q.push(ev);
+                    }
+                }
+                TermEvent::CursorShapeChanged(_) => {
+                    if matches!(proto_q.last(), Some(TermEvent::CursorShapeChanged(_))) {
+                        *proto_q.last_mut().unwrap() = ev;
+                    } else if proto_q.len() < MAX_PENDING_PROTOCOL_EVENTS {
+                        proto_q.push(ev);
+                    }
+                }
+                other => {
+                    if proto_q.len() < MAX_PENDING_PROTOCOL_EVENTS {
+                        proto_q.push(other);
+                    }
+                }
             }
         }
     }

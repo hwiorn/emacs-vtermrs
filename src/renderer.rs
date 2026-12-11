@@ -2397,6 +2397,26 @@ impl BatchRenderer {
             return Vec::new();
         }
 
+        // Guard against O((N+M)*D) Myers diff stalls on very long lines.
+        const MAX_CHAR_DIFF_BYTES: usize = 1024;
+        if old.len() > MAX_CHAR_DIFF_BYTES || new.len() > MAX_CHAR_DIFF_BYTES {
+            let mut ops = Vec::with_capacity(2);
+            let old_chars = old.chars().count();
+            if old_chars > 0 {
+                ops.push(TextOp::Delete {
+                    start: 0,
+                    end: old_chars,
+                });
+            }
+            if !new.is_empty() {
+                ops.push(TextOp::Insert {
+                    offset: old_chars,
+                    text: new.to_string(),
+                });
+            }
+            return ops;
+        }
+
         let diff = TextDiff::from_chars(old, new);
         let mut ops = Vec::new();
         let mut old_pos = 0usize;

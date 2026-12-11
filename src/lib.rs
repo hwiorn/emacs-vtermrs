@@ -1335,13 +1335,17 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
     }
 
     let mut has_damage = false;
+    let mut rang_bell = false;
     let mut result_events: Vec<Value<'a>> = Vec::new();
 
     for event in &events {
         match event {
             TermEvent::Damage { .. } => has_damage = true,
             TermEvent::Bell => {
-                env.call("ding", [])?;
+                if !rang_bell {
+                    rang_bell = true;
+                    env.call("ding", [])?;
+                }
             }
             TermEvent::ProcessExited(code) => {
                 env.call("run-hooks", [env.intern("vtermrs-exit-functions")?])?;

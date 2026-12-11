@@ -4060,5 +4060,114 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
                 (should (eq vtermrs--render-timer first-timer))))
           (vtermrs--cancel-render-timer))))))
 
+;;; ============================================================
+;;; Wave 23: Deep Freeze / Deadlock / Event-Flood Defenses (#205-#209)
+;;; ============================================================
+
+;;; 205. Freeze Defense: BEL & OSC 2/7 Event Flood Coalescing
+(ert-deftest vtermrs-ref-freeze-defense-event-flood-coalescing ()
+  "Ref test: 3000 BEL + 1500 OSC 2 titles + 1500 OSC 7 dirs coalesce without freezing."
+  (let ((vtermrs-backend 'libvtermrs)
+        (ding-count 0)
+        (t0 (float-time)))
+    (cl-letf (((symbol-function 'ding)
+               (lambda (&rest _) (setq ding-count (1+ ding-count)))))
+      (with-temp-buffer
+        (let* ((term (vtermrs--new 4 40 50 nil nil nil nil nil))
+               (bells (make-string 3000 ?\a))
+               (titles (mapconcat (lambda (i) (format "\033]2;TITLE_%d\a" i))
+                                  (number-sequence 1 1500) ""))
+               (dirs (mapconcat (lambda (i) (format "\033]7;file://localhost/tmp/d%d\a" i))
+                                (number-sequence 1 1500) "")))
+          (vtermrs--write-input term (concat bells titles dirs "FLOOD_OK"))
+          (let ((events (vtermrs--poll-events term)))
+            (should (< (- (float-time) t0) 1.0))
+            ;; Bell flood coalesced to at most 1 ding
+            (should (<= ding-count 1))
+            ;; Events coalesced and bounded well below the 6000 raw events
+            (should (< (length events) 50))
+            ;; Final title and directory preserved
+            (should (cl-some (lambda (ev)
+                               (and (eq (car ev) 'directory-changed)
+                                    (equal (cadr ev) "/tmp/d1500")))
+                             events))
+            (let ((vtermrs--title nil))
+              (vtermrs--handle-events events)
+              (should (equal vtermrs--title "TITLE_1500")))))))))
+
+;;; 206. Freeze Defense: Unbounded Incomplete Kitty Chunked Transfer Flood (m=1)
+(ert-deftest vtermrs-ref-freeze-defense-kitty-incomplete-chunk-flood ()
+  "Ref test: 500 distinct incomplete Kitty m=1 transfers are capped without OOM or hang."
+  (let ((vtermrs-backend 'libvtermrs)
+        (t0 (float-time)))
+    (with-temp-buffer
+      (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil))
+            (inhibit-read-only t)
+            (payload (mapconcat
+                      (lambda (i)
+                        (format "\033_Ga=t,f=24,s=1,v=1,i=%d,m=1;AAAA\033\\" i))
+                      (number-sequence 1 500) "")))
+        (vtermrs--write-input term (concat payload "KITTY_CAP_OK"))
+        (vtermrs--redraw term)
+        (should (< (- (float-time) t0) 1.0))
+        (should (string-match-p "KITTY_CAP_OK" (buffer-string)))))))
+
+;;; 207. Freeze Defense: char-diff Ultra-Long Line Rewrite Avoids O(N*D) Myers Stall
+(ert-deftest vtermrs-ref-freeze-defense-char-diff-long-line-stall ()
+  "Ref test: Repeated full rewrites of 500-col CJK/ASCII lines in char-diff stay fast and accurate."
+  (let ((vtermrs-backend 'libvtermrs)
+        (t0 (float-time))
+        (line1 (apply #'concat (make-list 250 "가a")))
+        (line2 (apply #'concat (make-list 250 "나b"))))
+    (with-temp-buffer
+      (let ((term (vtermrs--new 4 500 50 nil nil nil nil nil))
+            (inhibit-read-only t))
+        (dotimes (_ 10)
+          (vtermrs--write-input term (concat "\033[1;1H" line1))
+          (vtermrs--redraw-char-diff term)
+          (vtermrs--write-input term (concat "\033[1;1H" line2))
+          (vtermrs--redraw-char-diff term))
+        (should (< (- (float-time) t0) 1.5))
+        (should (string-prefix-p "나b나b나b" (buffer-string)))))))
+
+;;; 208. Freeze Defense: Virtual Scrollback O(1) Fast-Path Does Not Force Redisplay
+(ert-deftest vtermrs-ref-freeze-defense-virtual-scroll-fast-path ()
+  "Ref test: vtermrs--maybe-trigger-virtual-scroll exits in O(1) without calling window-end t."
+  (let ((vtermrs-backend 'libvtermrs)
+        (forced-window-end nil))
+    (with-temp-buffer
+      (let ((vtermrs--term (vtermrs--new 4 40 50 nil nil nil nil nil))
+            (vtermrs--sb-window-start 0)
+            (vtermrs--sb-max-buffer-lines 2000)
+            (vtermrs--sb-pending-op nil)
+            (vtermrs--render-pending nil)
+            (inhibit-read-only t))
+        (vtermrs--write-input vtermrs--term "FAST_PATH_OK")
+        (vtermrs--redraw vtermrs--term)
+        (cl-letf (((symbol-function 'window-end)
+                   (lambda (_win &optional update)
+                     (when update (setq forced-window-end t))
+                     (point-max))))
+          (vtermrs--maybe-trigger-virtual-scroll)
+          (should-not forced-window-end)
+          (should-not vtermrs--sb-pending-op))))))
+
+;;; 209. Freeze Defense: Render Suppresses after-change-functions Re-Entrancy
+(ert-deftest vtermrs-ref-freeze-defense-inhibit-modification-hooks ()
+  "Ref test: vtermrs--do-render binds inhibit-modification-hooks so after-change hooks never re-enter."
+  (let ((vtermrs-backend 'libvtermrs)
+        (hook-fired nil))
+    (with-temp-buffer
+      (let ((vtermrs--term (vtermrs--new 4 40 50 nil nil nil nil nil))
+            (vtermrs--render-pending t)
+            (vtermrs-render-method 'row-diff)
+            (vtermrs-copy-mode nil)
+            (after-change-functions
+             (list (lambda (_beg _end _len) (setq hook-fired t)))))
+        (vtermrs--write-input vtermrs--term "NO_REENTRY_OK")
+        (vtermrs--do-render)
+        (should-not hook-fired)
+        (should (string-match-p "NO_REENTRY_OK" (buffer-string)))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here
