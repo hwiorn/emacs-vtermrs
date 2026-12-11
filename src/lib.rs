@@ -275,7 +275,7 @@ fn init(env: &Env) -> Result<()> {
                 unsafe {
                     intern(
                         env,
-                        b"vtermrs--redraw-force\0".as_ptr() as *const std::os::raw::c_char,
+                        b"vtermrs--redraw\0".as_ptr() as *const std::os::raw::c_char,
                     )
                 };
             let mut redraw_args = [args_slice[0]];

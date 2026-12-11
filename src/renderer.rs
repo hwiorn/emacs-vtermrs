@@ -88,6 +88,7 @@ pub struct BatchRenderer {
     prev_rows: Vec<Option<RowHash>>,
     sb_window_start: usize,
     sb_window_limit: usize,
+    needs_full_rebuild: bool,
 }
 
 /// Build byte position mappings for NFC normalization.
@@ -231,6 +232,7 @@ impl BatchRenderer {
             prev_rows: Vec::new(),
             sb_window_start: 0,
             sb_window_limit: 0,
+            needs_full_rebuild: false,
         }
     }
 
@@ -241,6 +243,7 @@ impl BatchRenderer {
     pub fn handle_resize(&mut self, new_height: i64) {
         if self.initialized {
             self.linenum = self.sb_current + new_height;
+            self.needs_full_rebuild = true;
         }
     }
 
@@ -251,9 +254,11 @@ impl BatchRenderer {
             self.sb_current = 0;
             self.sb_pending = 0;
             self.linenum = height;
+            self.needs_full_rebuild = true;
         } else if !active && self.alt_screen {
             self.sb_current = self.saved_sb_current;
             self.linenum = self.sb_current + height;
+            self.needs_full_rebuild = true;
         }
         self.alt_screen = active;
         changed
@@ -266,6 +271,7 @@ impl BatchRenderer {
     pub fn clear_scrollback(&mut self) {
         self.sb_current = 0;
         self.sb_pending = 0;
+        self.needs_full_rebuild = true;
     }
 
     fn row_to_linenr(&self, row: i32) -> i64 {
@@ -412,13 +418,14 @@ impl BatchRenderer {
             damage.is_full_redraw || (damage.start_row == 0 && damage.end_row >= height as u16);
 
         if self.alt_screen {
-            if is_full {
+            if is_full || self.needs_full_rebuild {
                 self.apply_prerendered_frame(env, backend)?;
+                self.needs_full_rebuild = false;
             } else {
                 self.refresh_damaged_rows_text_property(env, backend, damage, cols)?;
             }
-        } else if is_full {
-            // Normal screen full redraw: use overlay (includes scrollback)
+        } else if self.needs_full_rebuild || self.sb_current != scrollback.len() as i64 {
+            // Structural rebuild only (initial scrollback, alt-screen exit, resize, or clear).
             let sb_len = scrollback.len();
 
             env.call("erase-buffer", [])?;
@@ -445,6 +452,7 @@ impl BatchRenderer {
             self.sb_pending = 0;
             self.sb_window_start = 0;
             self.sb_window_limit = sb_len;
+            self.needs_full_rebuild = false;
 
             let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
             if win.is_not_nil() {
@@ -454,8 +462,18 @@ impl BatchRenderer {
                 env.call("set-window-start", [win, screen_start_pos])?;
             }
         } else {
-            // Normal screen partial update: use text-property (4x faster)
-            self.refresh_damaged_rows_text_property(env, backend, damage, cols)?;
+            // Normal screen update: update damaged visible rows in-place without erasing buffer
+            // or touching scrollback (eliminates flicker on Enter / scrolling / full-screen updates).
+            let effective_damage = if is_full {
+                DamageRegion {
+                    start_row: 0,
+                    end_row: height as u16,
+                    is_full_redraw: true,
+                }
+            } else {
+                damage.clone()
+            };
+            self.refresh_damaged_rows_text_property(env, backend, &effective_damage, cols)?;
         }
 
         Ok(())

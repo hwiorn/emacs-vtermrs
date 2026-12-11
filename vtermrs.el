@@ -517,6 +517,11 @@ Downloads and installs the server if not found."
   :type 'string
   :group 'vtermrs)
 
+(defcustom vtermrs-term-environment-variable "xterm-256color"
+  "Value of the TERM environment variable passed to shell processes."
+  :type 'string
+  :group 'vtermrs)
+
 (defcustom vtermrs-max-scrollback 1000
   "Maximum number of scrollback lines."
   :type 'integer
@@ -1382,6 +1387,7 @@ These keys will not be sent to the terminal."
   "Major mode for vtermrs terminal emulator."
   :group 'vtermrs
   (vtermrs--load-module)
+  (font-lock-mode -1)
   (buffer-disable-undo)
   (setq buffer-read-only t)
   (setq-local scroll-conservatively 101)
@@ -1789,7 +1795,10 @@ Returns parsed JSON response or nil on error."
               (accept-process-output proc 5)
               (goto-char (point-min))
               (when (> (buffer-size) 0)
-                (json-read)))
+                (let ((json-object-type 'alist)
+                      (json-array-type 'list)
+                      (json-key-type 'symbol))
+                  (json-read))))
           (delete-process proc))))))
 
 (defalias 'vtermrs--session-send 'vtermrs--session-server-send-message)
@@ -1805,10 +1814,13 @@ Returns t if the Unix socket exists."
       (let* ((response (vtermrs--session-server-send-message '((type . "List"))))
              (sessions (cdr (assoc 'sessions response))))
         (mapcar (lambda (session)
-                  (list :id (cdr (assoc 'id session))
-                        :shell (cdr (assoc 'shell session))
-                        :cwd (cdr (assoc 'cwd session))
-                        :title (cdr (assoc 'title session))
+                  (list :id (or (cdr (assoc 'id session)) "")
+                        :shell (or (cdr (assoc 'shell session)) "")
+                        :cwd (or (cdr (assoc 'cwd session)) "")
+                        :title (or (cdr (assoc 'title session))
+                                   (cdr (assoc 'name session))
+                                   "")
+                        :attached-clients (or (cdr (assoc 'attached_clients session)) 0)
                         :alive (eq (cdr (assoc 'alive session)) t)))
                 sessions))
     (error
@@ -2083,10 +2095,13 @@ SESSION-NAME optionally specifies which session to attach to."
       (let* ((response (vtermrs--tramp-server-send-message '((type . "List"))))
              (sessions (cdr (assoc 'sessions response))))
         (mapcar (lambda (session)
-                  (list :id (cdr (assoc 'id session))
-                        :shell (cdr (assoc 'shell session))
-                        :cwd (cdr (assoc 'cwd session))
-                        :title (cdr (assoc 'title session))
+                  (list :id (or (cdr (assoc 'id session)) "")
+                        :shell (or (cdr (assoc 'shell session)) "")
+                        :cwd (or (cdr (assoc 'cwd session)) "")
+                        :title (or (cdr (assoc 'title session))
+                                   (cdr (assoc 'name session))
+                                   "")
+                        :attached-clients (or (cdr (assoc 'attached_clients session)) 0)
                         :alive (eq (cdr (assoc 'alive session)) t)))
                 sessions))
     (error
@@ -2483,16 +2498,16 @@ DATA can be a string or a list of bytes."
 ;;; Session List UI
 ;;; ============================================================
 
+;;;###autoload
 (defun vtermrs-list-sessions ()
   "Show available sessions in a buffer."
   (interactive)
-  (if (not vtermrs-enable-session-management)
-      (user-error "Session management not enabled. Set `vtermrs-enable-session-management' to t")
-    
+  (if (and (not vtermrs-enable-session-management)
+           (not (vtermrs--session-server-running-p)))
+      (user-error "Session management not enabled and no vtermrs server running")
     (let ((sessions (vtermrs--session-server-list-sessions)))
       (if (null sessions)
           (message "No sessions available")
-        
         (with-current-buffer (get-buffer-create "*vtermrs-sessions*")
           (vtermrs-session-list-mode)
           (setq tabulated-list-entries
@@ -2502,14 +2517,15 @@ DATA can be a string or a list of bytes."
 
 (defun vtermrs--session-to-entry (session)
   "Convert SESSION plist to tabulated-list entry."
-  (list (plist-get session :id)
-        (vector
-         (plist-get session :id)
-         (or (plist-get session :shell) "")
-         (or (plist-get session :cwd) "")
-         (or (plist-get session :title) "")
-         (if (plist-get session :alive) "alive" "dead")
-         (number-to-string (or (plist-get session :attached-clients) 0)))))
+  (let ((id (or (plist-get session :id) "")))
+    (list id
+          (vector
+           id
+           (or (plist-get session :shell) "")
+           (or (plist-get session :cwd) "")
+           (or (plist-get session :title) "")
+           (if (plist-get session :alive) "alive" "dead")
+           (number-to-string (or (plist-get session :attached-clients) 0))))))
 
 (defun vtermrs-session-attach ()
   "Attach to session at point."
@@ -2524,7 +2540,7 @@ DATA can be a string or a list of bytes."
   (let ((session-id (tabulated-list-get-id)))
     (when (and session-id
                (yes-or-no-p (format "Kill session %s? " session-id)))
-      (vtermrs--server-kill-session session-id)
+      (vtermrs--session-server-kill-session session-id)
       (vtermrs-list-sessions))))
 
 (define-derived-mode vtermrs-session-list-mode tabulated-list-mode "VTermRS Sessions"
@@ -2590,6 +2606,30 @@ DATA can be a string or a list of bytes."
         (let ((inhibit-read-only t))
           (goto-char (point-max))
           (insert (format "\n\nProcess %s\n" event)))))))
+
+;;;###autoload
+(defun vtermrs-switch-backend (backend)
+  "Switch the active VT BACKEND for new vtermrs terminals.
+Interactively prompts from `auto' and all compiled backends."
+  (interactive
+   (let* ((available (when (fboundp 'vtermrs--available-backends)
+                       (vtermrs--available-backends)))
+          (choices (cons "auto" (mapcar #'symbol-name available)))
+          (current (if (symbolp vtermrs-backend)
+                       (symbol-name vtermrs-backend)
+                     (format "%s" vtermrs-backend)))
+          (picked (completing-read
+                   (format "Select vtermrs backend (current: %s): " current)
+                   choices nil t nil nil current)))
+     (list (intern picked))))
+  (let ((sym (if (symbolp backend) backend (intern backend))))
+    (setq vtermrs-backend sym)
+    (let ((effective (if (fboundp 'vtermrs--effective-backend)
+                         (vtermrs--effective-backend)
+                       sym)))
+      (message "vtermrs: Switched backend to %s (effective: %s; applies to new terminals)"
+               sym effective)
+      sym)))
 
 ;;;###autoload
 (defun vtermrs (&optional arg)
@@ -2680,13 +2720,20 @@ This bypasses server detection and always uses the Rust module directly."
         ;; Set up async channel for Emacs 28+ (before starting shell process)
         (when (vtermrs--setup-async-channel)
           (message "vtermrs: Using async channel for event notification"))
-        (let ((proc (make-process
-                     :name "vtermrs"
-                     :buffer buf
-                     :command (list "/bin/sh" "-c" shell-command)
-                     :filter #'vtermrs--filter
-                     :sentinel #'vtermrs--sentinel
-                     :connection-type 'pty)))
+        (let* ((process-environment
+                (append (list (format "TERM=%s" vtermrs-term-environment-variable)
+                              "COLORTERM=truecolor"
+                              "INSIDE_EMACS=vterm"
+                              (format "LINES=%d" height)
+                              (format "COLUMNS=%d" width))
+                        process-environment))
+               (proc (make-process
+                      :name "vtermrs"
+                      :buffer buf
+                      :command (list "/bin/sh" "-c" shell-command)
+                      :filter #'vtermrs--filter
+                      :sentinel #'vtermrs--sentinel
+                      :connection-type 'pty)))
           (setq vtermrs--process proc)
           (set-process-query-on-exit-flag proc nil)
           (set-process-window-size proc height width))))

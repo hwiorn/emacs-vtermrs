@@ -2058,6 +2058,34 @@ This tests the elisp logic, not actual redisplay behavior."
         (should (= resize-calls 1))
         (should (= redraw-calls 1))))))
 
+(ert-deftest vtermrs-switch-backend-updates-setting ()
+  "Test that `vtermrs-switch-backend' switches `vtermrs-backend' cleanly."
+  (should (commandp 'vtermrs-switch-backend))
+  (let ((orig vtermrs-backend))
+    (unwind-protect
+        (progn
+          (should (eq (vtermrs-switch-backend 'ghostty) 'ghostty))
+          (should (eq vtermrs-backend 'ghostty))
+          (should (eq (vtermrs-switch-backend "alacritty") 'alacritty))
+          (should (eq vtermrs-backend 'alacritty))
+          (should (eq (vtermrs-switch-backend 'auto) 'auto))
+          (should (eq vtermrs-backend 'auto)))
+      (setq vtermrs-backend orig))))
+
+(ert-deftest vtermrs-session-to-entry-populates-all-columns ()
+  "Test that `vtermrs--session-to-entry' formats non-empty columns including clients."
+  (let* ((entry (vtermrs--session-to-entry
+                 '(:id "sess-1" :shell "/bin/zsh" :cwd "/tmp"
+                       :title "dev" :alive t :attached-clients 2)))
+         (vec (cadr entry)))
+    (should (equal (car entry) "sess-1"))
+    (should (equal (aref vec 0) "sess-1"))
+    (should (equal (aref vec 1) "/bin/zsh"))
+    (should (equal (aref vec 2) "/tmp"))
+    (should (equal (aref vec 3) "dev"))
+    (should (equal (aref vec 4) "alive"))
+    (should (equal (aref vec 5) "2"))))
+
 (ert-deftest vtermrs-install-customization-options ()
   "Test installation customization options exist."
   (should (boundp 'vtermrs-install-dir))
