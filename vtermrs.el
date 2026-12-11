@@ -3412,8 +3412,8 @@ MARK is one of: prompt-start, prompt-end, command-start, command-finished.")
      (setq vtermrs--command-start-marker (point-marker)))
     ('command-finished
      (setq vtermrs--command-start-marker nil)  ; Clear marker when command finishes
-     (setq vtermrs--last-command-exit-code exit-code)
-     (when (and exit-code (not (zerop exit-code)))
+     (setq vtermrs--last-command-exit-code (and (integerp exit-code) exit-code))
+     (when (and (integerp exit-code) (not (zerop exit-code)))
        (message "vtermrs: Command exited with code %d" exit-code))))
   (run-hook-with-args 'vtermrs-shell-integration-hook mark exit-code))
 
@@ -3428,9 +3428,12 @@ TYPE is either 'start or 'end.")
 (defun vtermrs--handle-context-start (id type user hostname cwd cmdline)
   "Handle context start with ID, TYPE, USER, HOSTNAME, CWD, CMDLINE."
   (let ((ctx (list :id id :type type :user user :hostname hostname :cwd cwd :cmdline cmdline)))
+    ;; Cap stack depth to prevent unbounded growth on unclosed OSC 3008 contexts
+    (when (>= (length vtermrs--context-stack) 64)
+      (setq vtermrs--context-stack (seq-take vtermrs--context-stack 63)))
     (push ctx vtermrs--context-stack)
     (when cwd
-      (setq default-directory cwd))
+      (vtermrs--handle-directory-changed cwd))
     (run-hook-with-args 'vtermrs-context-hook 'start id ctx)))
 
 (defun vtermrs--handle-context-end (id exit-status exit-code)
@@ -3475,19 +3478,26 @@ Each function receives NAME and VALUE as arguments.")
     (make-directory dir t)))
 
 (defun vtermrs--parse-image-dimension (dim-str)
-  "Parse image dimension string DIM-STR.
-Returns pixel value or nil. Supports: N (pixels), Npx, N%, Nauto."
-  (when (and dim-str (not (string-empty-p dim-str)))
+  "Parse image dimension DIM-STR (string or integer).
+Returns clamped pixel value (1..4096) or nil. Supports: N, Npx, N%, auto."
+  (cond
+   ((integerp dim-str)
+    (when (> dim-str 0)
+      (min dim-str 4096)))
+   ((and (stringp dim-str) (not (string-empty-p dim-str)))
     (cond
      ((string-match "^\\([0-9]+\\)px$" dim-str)
-      (string-to-number (match-string 1 dim-str)))
+      (let ((px (string-to-number (match-string 1 dim-str))))
+        (when (> px 0) (min px 4096))))
      ((string-match "^\\([0-9]+\\)%$" dim-str)
-      (let ((pct (string-to-number (match-string 1 dim-str))))
-        (/ (* (window-body-width nil t) pct) 100)))
+      (let ((pct (min 100 (max 1 (string-to-number (match-string 1 dim-str))))))
+        (min 4096 (max 1 (/ (* (window-body-width nil t) pct) 100)))))
      ((string-match "^\\([0-9]+\\)$" dim-str)
-      (string-to-number dim-str))
+      (let ((px (string-to-number dim-str)))
+        (when (> px 0) (min px 4096))))
      ((string-equal dim-str "auto") nil)
-     (t nil))))
+     (t nil)))
+   (t nil)))
 
 (defun vtermrs--handle-inline-image (name source-type source-data width height preserve-aspect)
   "Handle inline image with NAME, SOURCE-TYPE, SOURCE-DATA, WIDTH, HEIGHT, PRESERVE-ASPECT.
@@ -3517,7 +3527,8 @@ SOURCE-TYPE is one of: \"inline\" (base64 data), \"file\" (file path),
                         (message "vtermrs: Image rejected: %s" source-data)
                         nil))))
           (when image
-            (let ((inhibit-read-only t))
+            (let ((inhibit-read-only t)
+                  (inhibit-modification-hooks t))
               (goto-char (point-max))
               (insert-image image (or name "[image]"))
               (insert "\n")

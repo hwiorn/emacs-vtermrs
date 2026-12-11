@@ -4954,5 +4954,83 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
     (should (equal vtermrs--title ""))
     (should (string-prefix-p "*vtermrs*" (buffer-name)))))
 
+;;; ============================================================
+;;; Wave 33: OSC 3008 Context Stack/CWD, OSC 133 Exit Code & Image Dimension Guards (#246-#249)
+;;; ============================================================
+
+;;; 246. OSC 3008 Context CWD: Trailing Slash Normalized & Non-Existent Dir Ignored
+(ert-deftest vtermrs-ref-osc3008-context-cwd-normalized-and-stack-capped ()
+  "Ref test: OSC 3008 context normalizes existing CWD with trailing slash, ignores bogus CWD, and caps stack."
+  (with-temp-buffer
+    (let ((default-directory "/tmp/")
+          (vtermrs--context-stack nil))
+      ;; Non-existent path must NOT corrupt default-directory
+      (vtermrs--handle-context-start "c1" "cmd" "u" "h" "/nonexistent_vtermrs_xyz_dir" "ls")
+      (should (equal default-directory "/tmp/"))
+      ;; Existing path without trailing slash gets trailing slash normalized
+      (vtermrs--handle-context-start "c2" "cmd" "u" "h" "/tmp" "ls")
+      (should (string-suffix-p "/" default-directory))
+      ;; Unclosed context stack is capped at 64 entries
+      (dotimes (i 100)
+        (vtermrs--handle-context-start (format "id-%d" i) "cmd" "u" "h" nil "cmd"))
+      (should (<= (length vtermrs--context-stack) 64)))))
+
+;;; 247. OSC 133 Shell Integration: Non-Integer Exit Code Handled Safely
+(ert-deftest vtermrs-ref-osc133-non-integer-exit-code-safe ()
+  "Ref test: vtermrs--handle-shell-integration ignores malformed non-integer exit codes without error."
+  (with-temp-buffer
+    (let ((vtermrs--last-command-exit-code nil)
+          (vtermrs--command-start-marker (point-marker)))
+      (vtermrs--handle-shell-integration 'command-finished "not-a-number")
+      (should (null vtermrs--last-command-exit-code))
+      (should (null vtermrs--command-start-marker))
+      (vtermrs--handle-shell-integration 'command-finished 42)
+      (should (= vtermrs--last-command-exit-code 42)))))
+
+;;; 248. Image Dimension Parser: Clamping, Integer Input & Invalid Input Safety
+(ert-deftest vtermrs-ref-parse-image-dimension-clamping-and-types ()
+  "Ref test: vtermrs--parse-image-dimension handles integers, clamps huge px/%, and rejects invalid inputs."
+  (should (= (vtermrs--parse-image-dimension "320px") 320))
+  (should (= (vtermrs--parse-image-dimension "999999px") 4096))
+  (should (= (vtermrs--parse-image-dimension 999999) 4096))
+  (should (= (vtermrs--parse-image-dimension 256) 256))
+  (should (null (vtermrs--parse-image-dimension 0)))
+  (should (null (vtermrs--parse-image-dimension "auto")))
+  (should (null (vtermrs--parse-image-dimension nil)))
+  (should (null (vtermrs--parse-image-dimension 'invalid)))
+  (let ((pct-val (vtermrs--parse-image-dimension "9999%")))
+    (should (integerp pct-val))
+    (should (<= pct-val 4096))))
+
+;;; 249. Milestone #250-Ready: Full Multi-Protocol Session Stress (OSC 2/4/7/8/10/52/104/110/133/3008)
+(ert-deftest vtermrs-ref-multi-protocol-combined-session-resilience ()
+  "Ref test: Interleaved OSC 2/4/7/8/10/52/104/110/133 + CJK + RGB text renders cleanly in one burst."
+  (let ((vtermrs-backend 'libvtermrs)
+        (vtermrs-enable-osc52-clipboard t)
+        (kill-ring '("OLD")))
+    (with-temp-buffer
+      (let ((vtermrs--term (vtermrs--new 6 50 50 nil nil nil nil nil))
+            (vtermrs--render-pending t)
+            (vtermrs-render-method 'row-diff)
+            (vtermrs-copy-mode nil)
+            (default-directory "/"))
+        (vtermrs--write-input
+         vtermrs--term
+         (concat "\033]2;통합테스트\a"
+                 "\033]7;file://localhost/tmp\a"
+                 "\033]4;199;rgb:12/34/56\a"
+                 "\033]10;#abcdef\a"
+                 "\033]52;c;" (base64-encode-string (encode-coding-string "멀티프로토콜" 'utf-8) t) "\a"
+                 "\033]133;A\a\033[38;2;10;200;100m한글_OK\033[0m\033]133;D;0\a"
+                 "\033]104;199\a\033]110\a"))
+        (vtermrs--do-render)
+        (should (equal vtermrs--title "통합테스트"))
+        (should (equal (file-truename default-directory) (file-truename "/tmp/")))
+        (should (null (aref vtermrs--custom-palette 199)))
+        (should (null vtermrs--foreground-color))
+        (should (equal (car kill-ring) "멀티프로토콜"))
+        (should (= vtermrs--last-command-exit-code 0))
+        (should (string-match-p "한글_OK" (buffer-string)))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here
