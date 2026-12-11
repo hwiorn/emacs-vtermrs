@@ -6255,5 +6255,55 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
             (should (string-match-p "AFTER_OK" active-screen))
             (should-not (string-match-p "L1" active-screen))))))))
 
+;;; 304. Scroll-to-Bottom on Input After Scrolling Up in Scrollback
+(ert-deftest vtermrs-ref-scroll-to-bottom-on-input-after-scroll-up ()
+  "Ref test: Pressing Return/key after scrolling up snaps selected-window back to live cursor."
+  (let ((vtermrs-backend 'libvtermrs)
+        (vtermrs-render-method 'normal)
+        (vtermrs-scroll-to-bottom-on-input t)
+        (vtermrs-enable-frame-coalescing nil)
+        (buf (generate-new-buffer " *vtermrs-ref-scroll-input*")))
+    (unwind-protect
+        (save-window-excursion
+          (switch-to-buffer buf)
+          (vtermrs-mode)
+          (let ((term (vtermrs--new 6 40 200 nil nil nil nil nil))
+                (win (selected-window)))
+            (setq vtermrs--term term)
+            ;; Generate plenty of scrollback + live prompt at bottom
+            (let ((inhibit-read-only t))
+              (dotimes (i 60)
+                (vtermrs--write-input term (format "HIST_LINE_%02d\r\n" i)))
+              (vtermrs--write-input term "PROMPT> ")
+              (vtermrs--update term))
+            (setq vtermrs--render-pending t)
+            (vtermrs--do-render)
+            (let ((bottom-pt vtermrs--last-cursor-point))
+              (should (integerp bottom-pt))
+              (should (> bottom-pt 400))
+              ;; Simulate user scrolling up into scrollback
+              (set-window-start win (point-min) t)
+              (set-window-point win (point-min))
+              (should (= (window-point win) (point-min)))
+              ;; Pressing Return must snap selected-window back to live bottom cursor
+              (vtermrs-send-return)
+              (should (= (window-point win) bottom-pt))
+              ;; Subsequent render with new output keeps selected-window at the new cursor
+              (let ((inhibit-read-only t))
+                (vtermrs--write-input term "\r\nNEXT_PROMPT> ")
+                (vtermrs--update term))
+              (setq vtermrs--render-pending t)
+              (vtermrs--do-render)
+              (should (= (window-point win) vtermrs--last-cursor-point))
+              (should (> (window-point win) bottom-pt))
+              ;; With vtermrs-scroll-to-bottom-on-input = nil, scrolling up is preserved
+              (let ((vtermrs-scroll-to-bottom-on-input nil))
+                (set-window-start win (point-min) t)
+                (set-window-point win (point-min))
+                (vtermrs-send-return)
+                (should (= (window-point win) (point-min)))))))
+      (when (buffer-live-p buf)
+        (kill-buffer buf)))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

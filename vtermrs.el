@@ -547,6 +547,13 @@ Downloads and installs the server if not found."
   :type 'integer
   :group 'vtermrs)
 
+(defcustom vtermrs-scroll-to-bottom-on-input t
+  "When non-nil, scroll back to the live cursor on keyboard input.
+Ensures pressing Return or typing after scrolling up in scrollback
+returns the viewport to the active prompt."
+  :type 'boolean
+  :group 'vtermrs)
+
 (defcustom vtermrs-frame-rate 144
   "Maximum frame rate for terminal rendering.
 Higher values give smoother updates but use more CPU.
@@ -798,6 +805,12 @@ A cons cell (MIN . MAX) specifying the range of ports to try."
 (defvar-local vtermrs--last-render-time 0
   "Time of last render.")
 
+(defvar-local vtermrs--scroll-to-bottom-pending nil
+  "Non-nil when the next render must snap the selected window to the cursor.")
+
+(defvar-local vtermrs--last-cursor-point nil
+  "Buffer position of the live terminal cursor from the previous render.")
+
 (defvar vtermrs--buffer-counter 0
   "Counter for unique buffer names.")
 
@@ -1031,6 +1044,53 @@ Returns non-nil if successful."
   "Handle window scroll to trigger lazy load/trim."
   (vtermrs--maybe-trigger-virtual-scroll))
 
+(defun vtermrs--window-at-bottom-p (win)
+  "Return non-nil if WIN is currently following the live cursor/bottom."
+  (when (window-live-p win)
+    (let ((wpt (window-point win))
+          (last-line-beg (save-excursion
+                           (goto-char (point-max))
+                           (line-beginning-position))))
+      (or (and (integerp vtermrs--last-cursor-point)
+               (= wpt vtermrs--last-cursor-point))
+          (>= wpt last-line-beg)
+          (>= (window-end win) (point-max))))))
+
+(defun vtermrs--scroll-to-bottom ()
+  "Scroll windows displaying the current vtermrs buffer back to the live cursor."
+  (unless (bound-and-true-p vtermrs-copy-mode)
+    (setq vtermrs--scroll-to-bottom-pending t)
+    (let ((target (if (and (integerp vtermrs--last-cursor-point)
+                           (>= vtermrs--last-cursor-point (point-min))
+                           (<= vtermrs--last-cursor-point (point-max)))
+                      vtermrs--last-cursor-point
+                    (point-max))))
+      (goto-char target)
+      (dolist (win (get-buffer-window-list (current-buffer) nil t))
+        (set-window-point win target)
+        (when (and (eq win (selected-window))
+                   (not (pos-visible-in-window-p target win)))
+          (ignore-errors
+            (with-selected-window win
+              (recenter -1))))))))
+
+(defun vtermrs--sync-windows-to-cursor (pt &optional selected-was-at-bottom)
+  "Sync windows displaying the current vtermrs buffer to cursor position PT.
+Moves `selected-window' to PT when `vtermrs--scroll-to-bottom-pending' or
+SELECTED-WAS-AT-BOTTOM is non-nil; preserves scrolled-up viewports otherwise."
+  (let ((force-bottom vtermrs--scroll-to-bottom-pending))
+    (setq vtermrs--scroll-to-bottom-pending nil
+          vtermrs--last-cursor-point pt)
+    (dolist (win (get-buffer-window-list (current-buffer) nil t))
+      (if (eq win (selected-window))
+          (when (or force-bottom selected-was-at-bottom)
+            (set-window-point win pt)
+            (when (and force-bottom (not (pos-visible-in-window-p pt win)))
+              (ignore-errors
+                (with-selected-window win
+                  (recenter -1)))))
+        (set-window-point win pt)))))
+
 (defun vtermrs--do-render ()
   "Execute pending render."
   (setq vtermrs--render-timer nil)
@@ -1040,9 +1100,15 @@ Returns non-nil if successful."
              (buffer-live-p (current-buffer)))
     (setq vtermrs--render-pending nil
           vtermrs--last-render-time (float-time))
-    (let ((inhibit-read-only t)
-          (inhibit-modification-hooks t)
-          (render-result nil))
+    (let* ((inhibit-read-only t)
+           (inhibit-modification-hooks t)
+           (selected-win (let ((w (selected-window)))
+                           (and (window-live-p w)
+                                (eq (window-buffer w) (current-buffer))
+                                w)))
+           (selected-was-at-bottom (and selected-win
+                                        (vtermrs--window-at-bottom-p selected-win)))
+           (render-result nil))
       ;; Poll and handle intercepted events (clipboard, mouse mode, etc.)
       ;; Isolate hook errors so a failing user hook never aborts rendering.
       (condition-case err
@@ -1056,13 +1122,10 @@ Returns non-nil if successful."
               ('normal (vtermrs--redraw vtermrs--term))
               ('row-diff (vtermrs--redraw-diff vtermrs--term))
               ('char-diff (vtermrs--redraw-char-diff vtermrs--term))))
-      ;; Keep non-selected split windows synced to live cursor point so
-      ;; erase-buffer/resize never strands them at point-min or blank space.
+      ;; Sync windows to live cursor point (preserving intentionally scrolled-up
+      ;; selected viewports unless keyboard input requested scrolling to bottom).
       (unless (eq render-result 'sync-pending)
-        (let ((pt (point)))
-          (dolist (win (get-buffer-window-list (current-buffer) nil t))
-            (unless (eq win (selected-window))
-              (set-window-point win pt)))))
+        (vtermrs--sync-windows-to-cursor (point) selected-was-at-bottom))
       ;; If DEC 2026 synchronized output deferred rendering, schedule a bounded
       ;; retry so an unclosed CSI ? 2026 h can never freeze or blank the screen.
       (when (eq render-result 'sync-pending)
@@ -1284,6 +1347,8 @@ Returns t for live process objects and non-process test mocks, nil for exited pr
 (defun vtermrs-send-key (key &optional shift meta ctrl)
   "Send KEY to the terminal."
   (interactive "sKey: ")
+  (when vtermrs-scroll-to-bottom-on-input
+    (vtermrs--scroll-to-bottom))
   (if (bound-and-true-p vtermrs--server-mode)
       ;; Server mode: send key directly to server (no local VT processing)
       (let ((key-bytes (vtermrs--key-to-bytes key shift meta ctrl)))
@@ -1302,6 +1367,8 @@ Returns t for live process objects and non-process test mocks, nil for exited pr
 
 (defun vtermrs-send-string (string)
   "Send STRING to the terminal."
+  (when vtermrs-scroll-to-bottom-on-input
+    (vtermrs--scroll-to-bottom))
   (if (bound-and-true-p vtermrs--server-mode)
       (vtermrs--server-send-input string)
     (when (vtermrs--process-live-p)
@@ -1541,6 +1608,7 @@ With prefix ARG, also clear the scrollback buffer."
         (setq-local cursor-type (or vtermrs--cursor-shape 'box))
         (use-local-map vtermrs-copy-mode-map))
     (use-local-map vtermrs-mode-map)
+    (setq vtermrs--scroll-to-bottom-pending t)
     (when (and vtermrs--term (buffer-live-p (current-buffer)))
       (setq vtermrs--render-pending t)
       (vtermrs--do-render))))
@@ -2584,7 +2652,7 @@ continuation cells and normalizing empty cell strings to space."
   "Render FRAME data and process EVENTS from server.
 Supports diff-based updates: only changed rows are sent."
   (when frame
-    (let ((rows (or (cdr (assoc 'r frame)) (cdr (assoc 'rows frame))))
+    (let* ((rows (or (cdr (assoc 'r frame)) (cdr (assoc 'rows frame))))
           (cursor-row (or (cdr (assoc 'cr frame)) (cdr (assoc 'cursor_row frame))))
           (cursor-col (or (cdr (assoc 'cc frame)) (cdr (assoc 'cursor_col frame))))
           (cursor-visible (or (cdr (assoc 'cv frame)) (cdr (assoc 'cursor_visible frame))))
@@ -2592,6 +2660,12 @@ Supports diff-based updates: only changed rows are sent."
           (num-rows (or (cdr (assoc 'nr frame)) (cdr (assoc 'num_rows frame))))
           (num-cols (or (cdr (assoc 'nc frame)) (cdr (assoc 'num_cols frame))))
           (is-full-frame (cdr (assoc 'full frame)))
+          (selected-win (let ((w (selected-window)))
+                          (and (window-live-p w)
+                               (eq (window-buffer w) (current-buffer))
+                               w)))
+          (selected-was-at-bottom (and selected-win
+                                       (vtermrs--window-at-bottom-p selected-win)))
           (inhibit-read-only t)
           (inhibit-modification-hooks t))
       (when title
@@ -2668,7 +2742,8 @@ Supports diff-based updates: only changed rows are sent."
                    cursor-visible (not (eq cursor-visible :json-false)))
           (goto-char (point-min))
           (forward-line cursor-row)
-          (move-to-column cursor-col t)))))
+          (move-to-column cursor-col t)
+          (vtermrs--sync-windows-to-cursor (point) selected-was-at-bottom)))))
   (when events
     (let ((rang-bell nil))
       (dolist (event (if (vectorp events) (append events nil) events))

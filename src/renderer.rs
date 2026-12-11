@@ -360,14 +360,25 @@ impl BatchRenderer {
         let mut user_scrolled_up = false;
         let mut saved_point: i64 = 1;
         if self.initialized && !self.alt_screen && self.sb_current > 0 {
-            let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
-            if win.is_not_nil() {
-                saved_point = env.call("point", [])?.into_rust()?;
-                let win_start: i64 = env.call("window-start", [win])?.into_rust()?;
-                self.goto_line(env, self.sb_current + 1)?;
-                let screen_start_before: i64 = env.call("point", [])?.into_rust()?;
-                user_scrolled_up = win_start < screen_start_before;
-                env.call("goto-char", [saved_point.into_lisp(env)?])?;
+            let scroll_pending = env
+                .call(
+                    "bound-and-true-p",
+                    [env.intern("vtermrs--scroll-to-bottom-pending")?],
+                )
+                .map(|v| v.is_not_nil())
+                .unwrap_or(false);
+            if !scroll_pending {
+                let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
+                if win.is_not_nil() {
+                    saved_point = env.call("point", [])?.into_rust()?;
+                    let win_start: i64 = env.call("window-start", [win])?.into_rust()?;
+                    let win_pt: i64 = env.call("window-point", [win])?.into_rust()?;
+                    self.goto_line(env, self.sb_current + 1)?;
+                    let screen_start_before: i64 = env.call("point", [])?.into_rust()?;
+                    user_scrolled_up =
+                        win_start < screen_start_before && win_pt < screen_start_before;
+                    env.call("goto-char", [saved_point.into_lisp(env)?])?;
+                }
             }
         }
 
