@@ -2675,7 +2675,8 @@ This bypasses server detection and always uses the Rust module directly."
                                   stty-iutf8 height width shell)))
       (message "vtermrs: Creating terminal %dx%d (Direct mode)" width height)
       (let ((term (vtermrs--new height width vtermrs-max-scrollback nil nil nil nil nil)))
-        (setq vtermrs--term term)
+        (setq vtermrs--term term
+              vtermrs--last-size (cons height width))
         ;; Set up async channel for Emacs 28+ (before starting shell process)
         (when (vtermrs--setup-async-channel)
           (message "vtermrs: Using async channel for event notification"))
@@ -2691,21 +2692,27 @@ This bypasses server detection and always uses the Rust module directly."
           (set-process-window-size proc height width))))
     buf))
 
+(defvar-local vtermrs--last-size nil
+  "Last `(height . width)' applied to this terminal buffer.")
+
 (defun vtermrs--resize-to-window ()
-  "Resize terminal to current window size."
+  "Resize terminal to current window size if dimensions actually changed."
   (when (or vtermrs--term (bound-and-true-p vtermrs--server-mode))
-    (let ((height (max (window-body-height) 1))
-          (width (max (window-body-width) 1)))
-      (if (bound-and-true-p vtermrs--server-mode)
-          (progn
-            (when vtermrs--term
-              (vtermrs--set-size vtermrs--term height width))
-            (vtermrs--server-send-resize height width))
-        (when (and vtermrs--process (process-live-p vtermrs--process))
-          (set-process-window-size vtermrs--process height width)
-          (vtermrs--set-size vtermrs--term height width)
-          (let ((inhibit-read-only t))
-            (vtermrs--redraw-force vtermrs--term)))))))
+    (let* ((height (max (window-body-height) 1))
+           (width (max (window-body-width) 1))
+           (new-size (cons height width)))
+      (unless (equal new-size vtermrs--last-size)
+        (setq vtermrs--last-size new-size)
+        (if (bound-and-true-p vtermrs--server-mode)
+            (progn
+              (when vtermrs--term
+                (vtermrs--set-size vtermrs--term height width))
+              (vtermrs--server-send-resize height width))
+          (when (and vtermrs--process (process-live-p vtermrs--process))
+            (set-process-window-size vtermrs--process height width)
+            (vtermrs--set-size vtermrs--term height width)
+            (let ((inhibit-read-only t))
+              (vtermrs--redraw-diff vtermrs--term))))))))
 
 (defun vtermrs--window-size-change (frame)
   "Handle window size changes in FRAME."

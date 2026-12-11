@@ -2032,6 +2032,32 @@ This tests the elisp logic, not actual redisplay behavior."
       (delete-directory tmp-mod-dir t)
       (delete-directory tmp-srv-dir t))))
 
+(ert-deftest vtermrs-resize-to-window-skips-unchanged-size ()
+  "Calling `vtermrs--resize-to-window' repeatedly with unchanged dimensions must be a no-op."
+  (with-temp-buffer
+    (let ((vtermrs--term 'dummy-term)
+          (vtermrs--process 'dummy-proc)
+          (vtermrs--last-size nil)
+          (resize-calls 0)
+          (redraw-calls 0))
+      (cl-letf (((symbol-function 'window-body-height) (lambda (&optional _w) 24))
+                ((symbol-function 'window-body-width) (lambda (&optional _w) 80))
+                ((symbol-function 'process-live-p) (lambda (_p) t))
+                ((symbol-function 'set-process-window-size) (lambda (_p _h _w) nil))
+                ((symbol-function 'vtermrs--set-size)
+                 (lambda (_term _h _w) (cl-incf resize-calls)))
+                ((symbol-function 'vtermrs--redraw-diff)
+                 (lambda (_term) (cl-incf redraw-calls))))
+        ;; First call applies initial size
+        (vtermrs--resize-to-window)
+        (should (= resize-calls 1))
+        (should (= redraw-calls 1))
+        ;; Repeated calls with same (24 . 80) must NOT send SIGWINCH or redraw
+        (vtermrs--resize-to-window)
+        (vtermrs--resize-to-window)
+        (should (= resize-calls 1))
+        (should (= redraw-calls 1))))))
+
 (ert-deftest vtermrs-install-customization-options ()
   "Test installation customization options exist."
   (should (boundp 'vtermrs-install-dir))
