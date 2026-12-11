@@ -6082,5 +6082,63 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
           (should-not (string-match-p "SB_01" (buffer-string)))
           (should (string-match-p "PROMPT\\$" (buffer-string))))))))
 
+;;; ============================================================
+;;; Wave 46 (Milestone 300 Ref Tests): TRAMP Tunnel Cleanup, 4-Backend DSR/CPR/DA2
+;;; & Buffer-Disable-Undo Memory-Leak Guard (#298-#300)
+;;; ============================================================
+
+;;; 298. Resource Cleanup: vtermrs--cleanup Closes Live TRAMP SSH Tunnel Process
+(ert-deftest vtermrs-ref-cleanup-closes-tramp-ssh-tunnel ()
+  "Ref test: vtermrs--cleanup closes vtermrs--tramp-tunnel-process so ssh tunnels never leak."
+  (with-temp-buffer
+    (let* ((vtermrs-enable-session-management nil)
+           (vtermrs--session-id nil)
+           (vtermrs--process nil)
+           (vtermrs--pipe-process nil)
+           (vtermrs--server-process nil)
+           (vtermrs--render-timer nil)
+           (vtermrs--sb-debounce-timer nil)
+           (vtermrs--kitty-images (make-hash-table :test 'equal))
+           (tunnel (make-pipe-process :name "vtermrs-test-tramp-tunnel" :buffer (current-buffer)))
+           (vtermrs--tramp-tunnel-process tunnel))
+      (should (process-live-p tunnel))
+      (vtermrs--cleanup)
+      (should-not (process-live-p tunnel))
+      (should (null vtermrs--tramp-tunnel-process)))))
+
+;;; 299. 4-Backend DSR (CSI 5 n), CPR (CSI 6 n) & DA2 (CSI > c) Conformance
+(ert-deftest vtermrs-ref-4backend-dsr5-cpr6-da2-conformance ()
+  "Ref test: All 4 backends reply with \\e[0n, \\e[3;7R, and \\e[>...c to DSR 5n, CPR 6n, and DA2."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b)
+          (captured ""))
+      (cl-letf (((symbol-function 'vtermrs--flush-output)
+                 (lambda (s) (setq captured (concat captured s)))))
+        (with-temp-buffer
+          (let ((term (vtermrs--new 6 40 20 nil nil nil nil nil)))
+            (vtermrs--write-input term "\033[5n\033[3;7H\033[6n\033[>c")
+            (vtermrs--update term)
+            (should (string-match-p "\e\\[0n" captured))
+            (should (string-match-p "\e\\[3;7R" captured))
+            (should (string-match-p "\e\\[>[0-9;]+c" captured))))))))
+
+;;; 300. Milestone #300 Ref Test: vtermrs-mode Disables Undo & Isolates Per-Buffer State
+(ert-deftest vtermrs-ref-300-milestone-mode-undo-disabled-and-state-isolated ()
+  "Milestone #300 test: vtermrs-mode disables buffer-undo-list and allocates isolated per-buffer tables."
+  (let ((b1 (generate-new-buffer " *vtermrs-m300-1*"))
+        (b2 (generate-new-buffer " *vtermrs-m300-2*")))
+    (unwind-protect
+        (progn
+          (with-current-buffer b1 (vtermrs-mode))
+          (with-current-buffer b2 (vtermrs-mode))
+          (with-current-buffer b1
+            (should (eq buffer-undo-list t))
+            (should (eq bidi-paragraph-direction 'left-to-right))
+            (should (hash-table-p vtermrs--kitty-images))
+            (should-not (eq vtermrs--kitty-images
+                            (buffer-local-value 'vtermrs--kitty-images b2)))))
+      (kill-buffer b1)
+      (kill-buffer b2))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

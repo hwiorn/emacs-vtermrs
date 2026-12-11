@@ -2785,6 +2785,10 @@ DATA can be a string or a list of bytes."
     (delete-process vtermrs--server-process)
     (setq vtermrs--server-process nil))
 
+  ;; Close any live TRAMP SSH tunnel process to prevent orphaned ssh processes
+  (when (fboundp 'vtermrs--tramp-stop-tunnel)
+    (vtermrs--tramp-stop-tunnel))
+
   (cond
    ;; Session management mode: detach instead of kill
    ((and vtermrs-enable-session-management vtermrs--session-id)
