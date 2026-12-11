@@ -1041,11 +1041,16 @@ impl Server {
         let mut attached_session: Option<String> = None;
         let mut client_mode = ClientMode::Raw;
 
+        const MAX_CLIENT_LINE_BYTES: u64 = 16 * 1024 * 1024;
         loop {
             line.clear();
-            match reader.read_line(&mut line) {
+            match (&mut reader).take(MAX_CLIENT_LINE_BYTES).read_line(&mut line) {
                 Ok(0) => {
                     eprintln!("[vtermrs] Client disconnected: {}", peer_id);
+                    break;
+                }
+                Ok(n) if n as u64 >= MAX_CLIENT_LINE_BYTES && !line.ends_with('\n') => {
+                    eprintln!("[vtermrs] Oversized client message (>16MB), closing: {}", peer_id);
                     break;
                 }
                 Ok(_) => {

@@ -2742,6 +2742,15 @@ impl BatchRenderer {
                 let line_end: i64 = env.call("line-end-position", [])?.into_rust()?;
                 if line_end > line_start {
                     env.call(
+                        "remove-overlays",
+                        [
+                            line_start.into_lisp(env)?,
+                            line_end.into_lisp(env)?,
+                            env.intern("vtermrs")?,
+                            true.into_lisp(env)?,
+                        ],
+                    )?;
+                    env.call(
                         "delete-region",
                         [line_start.into_lisp(env)?, line_end.into_lisp(env)?],
                     )?;
@@ -2773,33 +2782,35 @@ impl BatchRenderer {
                 }
             }
 
-            for op in &char_diff.overlay_ops {
-                match op {
-                    OverlayOp::Remove { start, end } => {
-                        let span_start = line_start + *start as i64;
-                        let span_end = line_start + *end as i64;
-                        env.call(
-                            "remove-overlays",
+            // Re-apply authoritative face spans for this modified line after text_ops.
+            // Incremental delete/insert stretches or shifts existing Emacs overlays when
+            // line length changes (e.g., CJK <-> ASCII), so clearing 'vtermrs overlays on
+            // this line and applying `new_hash.spans` eliminates stretched/ghost colors.
+            env.call("goto-char", [line_start.into_lisp(env)?])?;
+            let new_line_end: i64 = env.call("line-end-position", [])?.into_rust()?;
+            let vtermrs_sym = env.intern("vtermrs")?;
+            let face_sym = env.intern("face")?;
+            env.call(
+                "remove-overlays",
+                [
+                    line_start.into_lisp(env)?,
+                    new_line_end.into_lisp(env)?,
+                    vtermrs_sym,
+                    true.into_lisp(env)?,
+                ],
+            )?;
+            for (start, end, face) in &new_hash.spans {
+                if !face.is_empty() && end > start {
+                    let span_start = line_start + *start as i64;
+                    let span_end = line_start + *end as i64;
+                    let face_val = self.parse_face_string(env, face)?;
+                    if face_val.is_not_nil() {
+                        let overlay = env.call(
+                            "make-overlay",
                             [span_start.into_lisp(env)?, span_end.into_lisp(env)?],
                         )?;
-                    }
-                    OverlayOp::Add { start, end, face } => {
-                        if !face.is_empty() {
-                            let span_start = line_start + *start as i64;
-                            let span_end = line_start + *end as i64;
-                            let face_val = self.parse_face_string(env, face)?;
-                            if face_val.is_not_nil() {
-                                let overlay = env.call(
-                                    "make-overlay",
-                                    [span_start.into_lisp(env)?, span_end.into_lisp(env)?],
-                                )?;
-                                env.call("overlay-put", [overlay, env.intern("face")?, face_val])?;
-                                env.call(
-                                    "overlay-put",
-                                    [overlay, env.intern("vtermrs")?, true.into_lisp(env)?],
-                                )?;
-                            }
-                        }
+                        env.call("overlay-put", [overlay, face_sym, face_val])?;
+                        env.call("overlay-put", [overlay, vtermrs_sym, true.into_lisp(env)?])?;
                     }
                 }
             }

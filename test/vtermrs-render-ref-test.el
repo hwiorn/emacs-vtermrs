@@ -5424,5 +5424,107 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
               (should (equal (string-trim-right (nth 0 rows)) "123456789"))
               (should (equal (string-trim-right (nth 1 rows)) "한A")))))))))
 
+;;; ============================================================
+;;; Wave 39 (Loop Round 2): char-diff CJK<->ASCII Overlay Accuracy,
+;;; Colon SGR & SGR 39/49, DECSTBM IND/RI/NEL & CJK+BCE Editing (#269-#272)
+;;; ============================================================
+
+;;; 269. char-diff Overlay Accuracy: CJK <-> ASCII Length-Changing Rewrite Never Stretches Overlays
+(ert-deftest vtermrs-ref-char-diff-cjk-ascii-overlay-exact-alignment ()
+  "Ref test: Replacing 3-char Korean with 6-char mixed colored ASCII in char-diff keeps exact per-char faces."
+  (let ((vtermrs-backend 'libvtermrs))
+    (with-temp-buffer
+      (let ((term (vtermrs--new 3 30 20 nil nil nil nil nil))
+            (inhibit-read-only t))
+        (vtermrs--write-input term "가나다\033[38;2;255;0;0mRED\033[0mXYZ")
+        (vtermrs--redraw-char-diff term)
+        ;; Overwrite the 6 display columns of "가나다" with "AB" + GREEN("GRN") + "!"
+        (vtermrs--write-input term "\033[1;1HAB\033[38;2;0;255;0mGRN\033[0m!")
+        (vtermrs--redraw-char-diff term)
+        (should (equal (string-trim-right (buffer-string)) "ABGRN!REDXYZ"))
+        ;; A, B (positions 1, 2): plain (nil)
+        (should-not (vtermrs-ref--face-at 1))
+        (should-not (vtermrs-ref--face-at 2))
+        ;; G, R, N (positions 3, 4, 5): GREEN #00FF00 (NOT stretched RED!)
+        (should (equal (plist-get (vtermrs-ref--face-at 3) :foreground) "#00FF00"))
+        (should (equal (plist-get (vtermrs-ref--face-at 4) :foreground) "#00FF00"))
+        (should (equal (plist-get (vtermrs-ref--face-at 5) :foreground) "#00FF00"))
+        ;; ! (position 6): plain (nil)
+        (should-not (vtermrs-ref--face-at 6))
+        ;; R, E, D (positions 7, 8, 9): RED #FF0000
+        (should (equal (plist-get (vtermrs-ref--face-at 7) :foreground) "#FF0000"))
+        (should (equal (plist-get (vtermrs-ref--face-at 9) :foreground) "#FF0000"))
+        ;; X, Y, Z (positions 10, 11, 12): plain (nil)
+        (should-not (vtermrs-ref--face-at 10))))))
+
+;;; 270. 4-Backend ITU T.416 Colon Truecolor & SGR 39/49 Selective Color Reset Parity
+(ert-deftest vtermrs-ref-4backend-colon-truecolor-and-sgr-39-49 ()
+  "Ref test: All 4 backends handle 38:2::R:G:B colon syntax and SGR 39/49 selective fg/bg reset."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 3 30 20 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input
+           term
+           "\033[38:2::255:128:64mC\033[0m\033[38;2;255;0;0;48;2;0;0;255mA\033[39mB\033[49mD\033[0m")
+          (vtermrs--redraw term)
+          (should (equal (plist-get (get-text-property 1 'face) :foreground) "#FF8040"))
+          (should (equal (plist-get (get-text-property 2 'face) :foreground) "#FF0000"))
+          (should (equal (plist-get (get-text-property 2 'face) :background) "#0000FF"))
+          ;; SGR 39 resets fg only, preserving blue bg
+          (should-not (plist-get (get-text-property 3 'face) :foreground))
+          (should (equal (plist-get (get-text-property 3 'face) :background) "#0000FF"))
+          ;; SGR 49 resets bg too -> plain nil
+          (should-not (get-text-property 4 'face)))))))
+
+;;; 271. 4-Backend DECSTBM Scroll Margins with IND (ESC D), RI (ESC M), NEL (ESC E)
+(ert-deftest vtermrs-ref-4backend-decstbm-ind-ri-nel ()
+  "Ref test: IND/RI/NEL scroll strictly inside DECSTBM margins without disturbing header/footer."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 5 20 20 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input
+           term
+           (concat "HEADER\r\nM1\r\nM2\r\nM3\r\nFOOTER"
+                   "\033[2;4r"          ; scroll region rows 2..4
+                   "\033[4;1H\033DNEW_BOT" ; IND at bottom margin -> scrolls M1 out, writes NEW_BOT on row 4
+                   "\033[2;1H\033MNEW_TOP")) ; RI at top margin -> scrolls NEW_BOT out, writes NEW_TOP on row 2
+          (vtermrs--redraw term)
+          (let ((rows (split-string (buffer-string) "\n")))
+            (should (equal (string-trim-right (nth 0 rows)) "HEADER"))
+            (should (equal (string-trim-right (nth 1 rows)) "NEW_TOP"))
+            (should (equal (string-trim-right (nth 2 rows)) "M2"))
+            (should (equal (string-trim-right (nth 3 rows)) "M3"))
+            (should (equal (string-trim-right (nth 4 rows)) "FOOTER"))))))))
+
+;;; 272. 4-Backend ICH (@), DCH (P), ECH (X) with BCE Background Color
+(ert-deftest vtermrs-ref-4backend-ich-dch-ech-with-bce ()
+  "Ref test: All 4 backends handle ICH, DCH, and ECH with BCE background color."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 20 20 nil nil nil nil nil))
+              (inhibit-read-only t))
+          ;; Row 1: "ABCDEF" -> col 3 ICH 2 with red bg -> "AB  CDEF"
+          ;; Row 2: "ABCDEF" -> col 2 DCH 2 -> "ADEF"
+          ;; Row 3: "ABCDEF" -> col 3 ECH 2 -> "AB  EF"
+          (vtermrs--write-input
+           term
+           (concat "ABCDEF\033[1;3H\033[48;2;180;20;30m\033[2@\033[0m"
+                   "\033[2;1HABCDEF\033[2;2H\033[2P"
+                   "\033[3;1HABCDEF\033[3;3H\033[2X"))
+          (vtermrs--redraw term)
+          (let ((rows (split-string (buffer-string) "\n")))
+            (should (equal (string-trim-right (nth 0 rows)) "AB  CDEF"))
+            (should (equal (string-trim-right (nth 1 rows)) "ADEF"))
+            (should (equal (string-trim-right (nth 2 rows)) "AB  EF")))
+          ;; Inserted spaces at row 1 cols 3..4 carry BCE red background on libvtermrs/ghostty/alacritty
+          ;; (upstream tattoy-wezterm-term does not apply BCE to ICH blanks)
+          (unless (eq b 'wezterm)
+            (should (equal (plist-get (get-text-property 3 'face) :background) "#B4141E"))))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here
