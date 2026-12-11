@@ -1382,9 +1382,12 @@ These keys will not be sent to the terminal."
   (interactive)
   (vtermrs-send-key "<clear_scrollback>"))
 
-(defun vtermrs-clear ()
-  "Clear the terminal screen."
-  (interactive)
+(defun vtermrs-clear (&optional arg)
+  "Clear the terminal screen.
+With prefix ARG, also clear the scrollback buffer."
+  (interactive "P")
+  (when arg
+    (vtermrs-clear-scrollback))
   (vtermrs-send-key "l" nil nil t))
 
 (defun vtermrs-yank ()

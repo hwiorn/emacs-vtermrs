@@ -268,7 +268,7 @@ impl From<Color> for SerializableColor {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 struct SerializableCell {
     #[serde(rename = "c")]
-    char: char, // Single char instead of String to reduce allocations
+    char: String, // Full NFC-normalized grapheme cluster (preserves combining marks)
     #[serde(rename = "f")]
     fg: SerializableColor,
     #[serde(rename = "b")]
@@ -281,8 +281,26 @@ struct SerializableCell {
 
 impl From<Cell> for SerializableCell {
     fn from(cell: Cell) -> Self {
+        use unicode_normalization::UnicodeNormalization;
+        let text = if cell.char_count == 0 {
+            " ".to_string()
+        } else if cell.char_count == 1 {
+            let ch = cell.chars[0];
+            if ch == '\0' {
+                " ".to_string()
+            } else {
+                ch.to_string()
+            }
+        } else {
+            cell.chars[..cell.char_count as usize]
+                .iter()
+                .copied()
+                .filter(|&c| c != '\0')
+                .nfc()
+                .collect()
+        };
         Self {
-            char: cell.char(),
+            char: text,
             fg: cell.fg.into(),
             bg: cell.bg.into(),
             attrs: cell.attrs.into(),
@@ -296,8 +314,9 @@ fn hash_row(cells: &[SerializableCell]) -> u64 {
 
     let mut buf = Vec::with_capacity(cells.len() * 16);
     for cell in cells {
-        let c = cell.char as u32;
-        buf.extend_from_slice(&c.to_le_bytes());
+        let bytes = cell.char.as_bytes();
+        buf.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+        buf.extend_from_slice(bytes);
         buf.push(cell.width);
         match &cell.fg {
             SerializableColor::Default => buf.push(0),
@@ -1259,7 +1278,7 @@ impl Server {
             } => {
                 let mut sessions = self.sessions.write();
                 if let Some(session) = sessions.get_mut(&session_id) {
-                    session.resize(rows, cols)?;
+                    session.resize(rows.max(1), cols.max(2))?;
                     Ok(ServerMessage::Ok)
                 } else {
                     Ok(ServerMessage::Error {

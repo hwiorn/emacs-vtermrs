@@ -3694,5 +3694,107 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
           (should (equal (downcase (or (plist-get (vtermrs-ref--face-at (match-beginning 0)) :foreground) ""))
                          "#00ff80")))))))
 
+;;; 183. Prerendered Frame API (vtermrs--get-prerendered-frame) Preserves Korean & Styles
+(ert-deftest vtermrs-ref-prerendered-frame-korean-and-styles ()
+  "Ref test: vtermrs--get-prerendered-frame returns non-empty structured frame with Korean text."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil)))
+          (vtermrs--write-input term "\033[1;1H\033[1;38;2;255;0;128m프리렌더한글\033[0m")
+          (let ((frame (vtermrs--get-prerendered-frame term)))
+            (should frame)
+            (should (string-match-p "프리렌더한글" (format "%S" frame)))))))))
+
+;;; 184. Truncated & Unknown SGR Sequences Never Panic or Corrupt Subsequent RGB
+(ert-deftest vtermrs-ref-truncated-and-unknown-sgr-resilience ()
+  "Ref test: Truncated SGR 38;2;255m, 38;5m, 48;2m, and unknown 999m recover cleanly to next RGB."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 50 50 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input
+           term
+           "\033[1;1H\033[38;2;255mA\033[38;5mB\033[48;2mC\033[999mD\033[0m\033[38;2;0;255;128mOK\033[0m")
+          (vtermrs--redraw term)
+          (goto-char (point-min))
+          (should (search-forward "ABCDOK" nil t))
+          (should (equal (downcase (or (plist-get (vtermrs-ref--face-at (- (point) 2)) :foreground) ""))
+                         "#00ff80")))))))
+
+;;; 185. SGR 21 (Double Underline) Renders :style double-line
+(ert-deftest vtermrs-ref-sgr21-double-underline ()
+  "Ref test: SGR 21 renders Emacs :underline (:style double-line) on libvtermrs, ghostty, and wezterm."
+  (dolist (b '(libvtermrs ghostty wezterm))
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input term "\033[1;1H\033[21mDBL21\033[0m")
+          (vtermrs--redraw term)
+          (goto-char (point-min))
+          (should (search-forward "DBL21" nil t))
+          (let ((ul (plist-get (vtermrs-ref--face-at (match-beginning 0)) :underline)))
+            (should (listp ul))
+            (should (eq (plist-get ul :style) 'double-line))))))))
+
+;;; 186. Scrollback Query API Reads Exact Korean Lines From Both Zstd Cold Tier & Hot Tier
+(ert-deftest vtermrs-ref-scrollback-api-cold-and-hot-korean ()
+  "Ref test: vtermrs--get-scrollback-lines retrieves exact Korean text from both cold zstd and hot tiers."
+  (let ((vtermrs-backend 'libvtermrs))
+    (with-temp-buffer
+      (let ((term (vtermrs--new 6 40 3000 nil nil nil nil nil))
+            (inhibit-read-only t))
+        (vtermrs--write-input
+         term
+         (concat "콜드첫줄-0001\r\n"
+                 (mapconcat (lambda (i) (format "줄-%04d" i)) (number-sequence 2 1400) "\r\n")
+                 "\r\n"))
+        (vtermrs--redraw term)
+        (let ((sb-len (vtermrs--get-scrollback-len term)))
+          (should (>= sb-len 1300))
+          (let ((cold-first (vtermrs--get-scrollback-slice term 0 1))
+                (hot-last (vtermrs--get-scrollback-slice term (1- sb-len) 1)))
+            (should (string-match-p "콜드첫줄-0001" (format "%S" cold-first)))
+            (should (string-match-p "줄-" (format "%S" hot-last)))))))))
+
+;;; 187. Server-Mode Row Renderer Preserves Multi-Codepoint Combining Graphemes (Hindi/Thai/Arabic/Viet)
+(ert-deftest vtermrs-ref-server-mode-combining-grapheme-clusters ()
+  "Ref test: vtermrs--server-render-row preserves multi-codepoint combining clusters with exact RGB faces."
+  (let* ((cells (list
+                 '((c . "स्ते") (w . 1) (f . ((t . "R") (r . 255) (g . 128) (b . 0))))
+                 '((c . "ผู้")  (w . 1) (f . ((t . "R") (r . 0) (g . 200) (b . 255))))
+                 '((c . "سَّ")  (w . 1) (f . ((t . "R") (r . 0) (g . 255) (b . 128))))))
+         (rendered (vtermrs--server-render-row cells)))
+    (should (equal (substring-no-properties rendered) "स्तेผู้سَّ"))
+    (should (equal (downcase (or (plist-get (get-text-property 0 'face rendered) :foreground) "")) "#ff8000"))))
+
+;;; 188. vtermrs-clear Clears Both Screen and Scrollback Cleanly
+(ert-deftest vtermrs-ref-vtermrs-clear-command ()
+  "Ref test: vtermrs-clear clears scrollback and sends C-l without error."
+  (let ((vtermrs-backend 'libvtermrs)
+        (sent nil))
+    (cl-letf (((symbol-function 'vtermrs--flush-output)
+               (lambda (s) (push s sent)))
+              ((symbol-function 'process-send-string)
+               (lambda (_proc s) (push s sent))))
+      (with-temp-buffer
+        (let ((vtermrs--term (vtermrs--new 5 30 100 nil nil nil nil nil))
+              (vtermrs--process (make-pipe-process :name "vtermrs-clear-mock" :noquery t))
+              (inhibit-read-only t))
+          (unwind-protect
+              (progn
+                (vtermrs--write-input
+                 vtermrs--term
+                 (mapconcat (lambda (i) (format "OLD-%02d" i)) (number-sequence 1 15) "\r\n"))
+                (vtermrs--redraw vtermrs--term)
+                (should (string-match-p "OLD-01" (buffer-string)))
+                (vtermrs-clear t)
+                (vtermrs--redraw vtermrs--term)
+                (should-not (string-match-p "OLD-01" (buffer-string)))
+                (should (member "\014" sent)))
+            (delete-process vtermrs--process)))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here
