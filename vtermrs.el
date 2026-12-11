@@ -2644,10 +2644,12 @@ Supports diff-based updates: only changed rows are sent."
                             (line-end (line-end-position)))
                         (delete-region line-start line-end)
                         (insert rendered)))))))))
-        (when (and cursor-row cursor-col cursor-visible (not (eq cursor-visible :json-false)))
+        (when (and (integerp cursor-row) (integerp cursor-col)
+                   (>= cursor-row 0) (>= cursor-col 0)
+                   cursor-visible (not (eq cursor-visible :json-false)))
           (goto-char (point-min))
           (forward-line cursor-row)
-          (move-to-column cursor-col)))))
+          (move-to-column cursor-col t)))))
   (when events
     (let ((rang-bell nil))
       (dolist (event (if (vectorp events) (append events nil) events))
@@ -3197,12 +3199,20 @@ Sends the clipboard content back to the terminal."
   (setq-local cursor-type (if visible vtermrs--cursor-shape nil)))
 
 (defun vtermrs--handle-notification (title body)
-  "Handle desktop notification with TITLE and BODY."
-  (if (fboundp 'notifications-notify)
-      (notifications-notify :title (or title "vtermrs")
-                            :body body
-                            :urgency 'normal)
-    (message "vtermrs notification: %s - %s" (or title "") body)))
+  "Handle desktop notification with TITLE and BODY.
+Falls back cleanly to `message' on macOS, headless, or non-D-Bus Emacs."
+  (let ((safe-title (if (stringp title) title "vtermrs"))
+        (safe-body (if (stringp body) body "")))
+    (if (and (display-graphic-p)
+             (featurep 'dbusbind)
+             (fboundp 'notifications-notify))
+        (condition-case nil
+            (notifications-notify :title safe-title
+                                  :body safe-body
+                                  :urgency 'normal)
+          (error
+           (message "vtermrs notification: %s - %s" safe-title safe-body)))
+      (message "vtermrs notification: %s - %s" safe-title safe-body))))
 
 (defun vtermrs--handle-directory-changed (dir)
   "Handle OSC 7 directory change to DIR.

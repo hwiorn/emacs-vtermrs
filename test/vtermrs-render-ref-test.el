@@ -5900,5 +5900,187 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
             ('char-diff (vtermrs--redraw-char-diff term)))
           (should (= (current-column) 6)))))))
 
+;;; ============================================================
+;;; Wave 45 (Milestone 500 ERT Tests): Server Cursor, Notification Fallback,
+;;; OSC 133/633/777, DECTCEM/DECSCUSR, ED 0/1/2, DECSC/DECRC & char-diff Wide Overwrite (#289-#297)
+;;; ============================================================
+
+;;; 289. Server Frame Cursor: Empty/Indented Line Pads to Exact Column
+(ert-deftest vtermrs-ref-server-frame-cursor-on-empty-row ()
+  "Ref test: vtermrs--server-render-frame places cursor at exact column on empty row."
+  (with-temp-buffer
+    (let ((vtermrs--server-row-cache nil)
+          (inhibit-read-only t))
+      (vtermrs--server-render-frame
+       `((full . t) (nr . 3) (nc . 20)
+         (cr . 1) (cc . 12) (cv . t)
+         (r . [((i . 0) (c . [((c . "H"))]))
+               ((i . 1) (c . []))
+               ((i . 2) (c . []))]))
+       nil)
+      (should (= (line-number-at-pos (point)) 2))
+      (should (= (current-column) 12)))))
+
+;;; 290. Notification Safety: Graceful Fallback Without D-Bus / Non-Graphic Display
+(ert-deftest vtermrs-ref-notification-graceful-fallback ()
+  "Ref test: vtermrs--handle-notification never signals dbus-error in batch/headless/macOS."
+  (let ((logged nil))
+    (cl-letf (((symbol-function 'message)
+               (lambda (fmt &rest args) (setq logged (apply #'format fmt args)))))
+      (vtermrs--handle-notification "Build" "Done")
+      (should (string-match-p "Build" logged))
+      (should (string-match-p "Done" logged)))))
+
+;;; 291. OSC 133 Parameterized & OSC 633 VS Code Shell Integration
+(ert-deftest vtermrs-ref-osc133-parameterized-and-osc633-shell-integration ()
+  "Ref test: Parameterized OSC 133 (A;aid=1, D;127;aid=1) and OSC 633 emit exact shell integration marks."
+  (let ((vtermrs-backend 'libvtermrs)
+        (marks nil))
+    (with-temp-buffer
+      (let ((term (vtermrs--new 4 30 20 nil nil nil nil nil))
+            (vtermrs-shell-integration-hook
+             (list (lambda (m &optional code) (push (cons m code) marks)))))
+        (vtermrs--write-input term "\033]133;A;aid=99;cl=m\a\033]133;D;127;aid=99\a\033]633;A\a\033]633;D;0\a")
+        (vtermrs--handle-events (vtermrs--poll-events term))
+        (setq marks (nreverse marks))
+        (should (equal (nth 0 marks) '(prompt-start . nil)))
+        (should (equal (nth 1 marks) '(command-finished . 127)))
+        (should (equal (nth 2 marks) '(prompt-start . nil)))
+        (should (equal (nth 3 marks) '(command-finished . 0)))))))
+
+;;; 292. OSC 777 Desktop Notification End-to-End Parsing
+(ert-deftest vtermrs-ref-osc777-notification-end-to-end ()
+  "Ref test: OSC 777;notify;Title;Body dispatches vtermrs--handle-notification cleanly."
+  (let ((vtermrs-backend 'libvtermrs)
+        (got nil))
+    (with-temp-buffer
+      (let ((term (vtermrs--new 4 30 20 nil nil nil nil nil)))
+        (cl-letf (((symbol-function 'vtermrs--handle-notification)
+                   (lambda (title body) (setq got (cons title body)))))
+          (vtermrs--write-input term "\033]777;notify;Alert;Task Finished\a")
+          (vtermrs--handle-events (vtermrs--poll-events term))
+          (should (equal got '("Alert" . "Task Finished"))))))))
+
+;;; 293. 4-Backend DECTCEM (?25l/?25h) Cursor Visibility & DECSCUSR Shape Sync
+(ert-deftest vtermrs-ref-4backend-dectcem-and-decscusr-sync ()
+  "Ref test: DECTCEM hides/shows cursor-type and DECSCUSR switches bar/underline/block shapes."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 30 20 nil nil nil nil nil))
+              (vtermrs--cursor-shape 'box)
+              (cursor-type 'box))
+          (vtermrs--write-input term "\033[6 q\033[?25l")
+          (vtermrs--handle-events (vtermrs--poll-events term))
+          (should (eq vtermrs--cursor-shape 'bar))
+          (should (null cursor-type))
+          (vtermrs--write-input term "\033[?25h")
+          (vtermrs--handle-events (vtermrs--poll-events term))
+          (should (eq cursor-type 'bar)))))))
+
+;;; 294. 4-Backend ED 0 / ED 1 / ED 2 (CSI 0/1/2 J) Erase Display Parity
+(ert-deftest vtermrs-ref-4backend-ed-0-1-2-erase-display-parity ()
+  "Ref test: All 4 backends agree on ED 0 (below), ED 1 (above), and ED 2 (entire screen)."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 10 20 nil nil nil nil nil))
+              (inhibit-read-only t))
+          ;; ED 0 from row 2 col 3: keeps row 0 and "BB" on row 1, clears rest
+          (vtermrs--write-input term "AAAA\r\nBBBB\r\nCCCC\r\nDDDD\033[2;3H\033[0J")
+          (vtermrs--redraw term)
+          (let ((rows (mapcar #'string-trim-right (split-string (buffer-string) "\n"))))
+            (should (equal (nth 0 rows) "AAAA"))
+            (should (equal (nth 1 rows) "BB"))
+            (should (equal (nth 2 rows) ""))
+            (should (equal (nth 3 rows) "")))
+          ;; ED 1 from row 3 col 2 on fresh screen: clears rows 0..1 and cols 0..1 of row 2
+          ;; (Use last 4 lines because modern backends push pre-ED2 lines into scrollback.)
+          (vtermrs--write-input term "\033[2J\033[HAAAA\r\nBBBB\r\nCCCC\r\nDDDD\033[3;2H\033[1J")
+          (vtermrs--redraw term)
+          (let* ((all-rows (mapcar #'string-trim-right (split-string (buffer-string) "\n")))
+                 (rows (last all-rows 4)))
+            (should (equal (nth 0 rows) ""))
+            (should (equal (nth 1 rows) ""))
+            (should (equal (nth 2 rows) "  CC"))
+            (should (equal (nth 3 rows) "DDDD"))))))))
+
+;;; 295. 4-Backend DECSC/DECRC (ESC 7 / ESC 8) Cursor + SGR Save/Restore Parity
+(ert-deftest vtermrs-ref-4backend-decsc-decrc-cursor-and-sgr ()
+  "Ref test: All 4 backends save and restore cursor position and SGR color across ESC 7 / ESC 8."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 20 20 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input
+           term
+           "\033[2;4H\033[38;2;255;100;0m\0337\033[1;1H\033[0mTOP\0338RESTORED")
+          (vtermrs--redraw term)
+          (let ((rows (mapcar #'string-trim-right (split-string (buffer-string) "\n"))))
+            (should (equal (nth 0 rows) "TOP"))
+            (should (equal (nth 1 rows) "   RESTORED")))
+          (goto-char (point-min))
+          (should (search-forward "RESTORED" nil t))
+          (should (equal (plist-get (get-text-property (match-beginning 0) 'face) :foreground)
+                         "#FF6400")))))))
+
+;;; 296. 4-Backend char-diff Wide Korean <-> Narrow ASCII Overwrite Symmetry
+(ert-deftest vtermrs-ref-4backend-char-diff-wide-narrow-overwrite-symmetry ()
+  "Ref test: Overwriting narrow ASCII with wide Korean and back in char-diff stays exact across 4 backends."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 3 20 20 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input term "12345678")
+          (vtermrs--redraw-char-diff term)
+          (vtermrs--write-input term "\033[1;3H한글")
+          (vtermrs--redraw-char-diff term)
+          (should (equal (string-trim-right (car (split-string (buffer-string) "\n"))) "12한글78"))
+          (vtermrs--write-input term "\033[1;3HABCD")
+          (vtermrs--redraw-char-diff term)
+          (should (equal (string-trim-right (car (split-string (buffer-string) "\n"))) "12ABCD78")))))))
+
+;;; 297. Milestone #500 Total ERT: End-to-End Multi-Step Styled TUI + Scrollback + Resize + Clear
+(ert-deftest vtermrs-ref-500-milestone-full-terminal-e2e ()
+  "Milestone #500 test: Combines scrollback, RGB, CJK, alt-screen, resize, cursor padding, and CSI 3 J."
+  (dolist (m '(normal row-diff char-diff))
+    (let ((vtermrs-backend 'libvtermrs))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 5 30 20 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input
+           term
+           (concat (mapconcat (lambda (i) (format "SB_%02d 한글\r\n" i))
+                              (number-sequence 1 12) "")
+                   "\033[38;2;0;200;100mPROMPT$ \033[0m"))
+          (pcase m
+            ('normal (vtermrs--redraw term))
+            ('row-diff (vtermrs--redraw-diff term))
+            ('char-diff (vtermrs--redraw-char-diff term)))
+          (should (= (current-column) 8))
+          ;; Enter alt-screen, resize, exit, then clear scrollback
+          (vtermrs--write-input term "\033[?1049h\033[2J\033[HALT_APP")
+          (pcase m
+            ('normal (vtermrs--redraw term))
+            ('row-diff (vtermrs--redraw-diff term))
+            ('char-diff (vtermrs--redraw-char-diff term)))
+          (vtermrs--set-size term 6 35)
+          (vtermrs--write-input term "\033[?1049l")
+          (pcase m
+            ('normal (vtermrs--redraw term))
+            ('row-diff (vtermrs--redraw-diff term))
+            ('char-diff (vtermrs--redraw-char-diff term)))
+          (should (string-match-p "SB_01 한글" (buffer-string)))
+          (should (string-match-p "PROMPT\\$" (buffer-string)))
+          (vtermrs--write-input term "\033[3J")
+          (pcase m
+            ('normal (vtermrs--redraw term))
+            ('row-diff (vtermrs--redraw-diff term))
+            ('char-diff (vtermrs--redraw-char-diff term)))
+          (should-not (string-match-p "SB_01" (buffer-string)))
+          (should (string-match-p "PROMPT\\$" (buffer-string))))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here
