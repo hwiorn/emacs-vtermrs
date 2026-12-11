@@ -491,6 +491,9 @@ impl BatchRenderer {
                 is_full_redraw: true,
             };
             self.refresh_damaged_screen_rows(env, backend, &full_screen_damage, height, cols)?;
+            // Invalidate diff row cache so subsequent row-diff/char-diff passes
+            // never diff against stale pre-scroll rows.
+            self.prev_rows.clear();
 
             if win.is_not_nil() && !user_scrolled_up {
                 let screen_start_line = self.sb_current + 1;

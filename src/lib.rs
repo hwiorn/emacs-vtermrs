@@ -1041,6 +1041,13 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
     term: &Term<B>,
     force_redraw: bool,
 ) -> Result<Value<'a>> {
+    // Check DEC 2026 synchronized output BEFORE draining render events so
+    // ScrollbackPush/ScrollbackClear/AltScreenChanged are never lost while
+    // rendering is deferred. Return `sync-pending` so Elisp schedules a retry.
+    if !force_redraw && term.is_sync_output_active() {
+        return env.intern("sync-pending");
+    }
+
     let events = term.drain_render_events();
     let mut scrollback_count = 0i64;
     let mut scrollback_cleared = false;
@@ -1067,10 +1074,6 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
             crate::event::TermEvent::AltScreenChanged(active) => alt_screen_change = Some(active),
             _ => {}
         }
-    }
-
-    if !force_redraw && term.is_sync_output_active() {
-        return env.intern("nil");
     }
 
     let mut backend = term.backend.write();
@@ -2221,6 +2224,10 @@ fn do_redraw_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
     env: &'a Env,
     term: &Term<B>,
 ) -> Result<Value<'a>> {
+    if term.is_sync_output_active() {
+        return env.intern("sync-pending");
+    }
+
     let events = term.drain_render_events();
     let mut scrollback_count = 0i64;
     let mut scrollback_cleared = false;
@@ -2247,10 +2254,6 @@ fn do_redraw_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
             crate::event::TermEvent::AltScreenChanged(active) => alt_screen_change = Some(active),
             _ => {}
         }
-    }
-
-    if term.is_sync_output_active() {
-        return env.intern("nil");
     }
 
     let mut backend = term.backend.write();
@@ -2335,6 +2338,10 @@ fn do_redraw_char_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
     env: &'a Env,
     term: &Term<B>,
 ) -> Result<Value<'a>> {
+    if term.is_sync_output_active() {
+        return env.intern("sync-pending");
+    }
+
     let events = term.drain_render_events();
     let mut scrollback_count = 0i64;
     let mut scrollback_cleared = false;
@@ -2361,10 +2368,6 @@ fn do_redraw_char_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
             crate::event::TermEvent::AltScreenChanged(active) => alt_screen_change = Some(active),
             _ => {}
         }
-    }
-
-    if term.is_sync_output_active() {
-        return env.intern("nil");
     }
 
     let mut backend = term.backend.write();

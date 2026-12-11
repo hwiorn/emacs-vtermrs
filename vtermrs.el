@@ -1020,15 +1020,33 @@ Returns non-nil if successful."
     (setq vtermrs--render-pending nil
           vtermrs--last-render-time (float-time))
     (let ((inhibit-read-only t)
-          (inhibit-modification-hooks t))
+          (inhibit-modification-hooks t)
+          (render-result nil))
       ;; Poll and handle intercepted events (clipboard, mouse mode, etc.)
-      (let ((events (vtermrs--poll-events vtermrs--term)))
-        (vtermrs--handle-events events))
+      ;; Isolate hook errors so a failing user hook never aborts rendering.
+      (condition-case err
+          (let ((events (vtermrs--poll-events vtermrs--term)))
+            (vtermrs--handle-events events))
+        (error
+         (message "vtermrs: Event handler error: %s" (error-message-string err))))
       ;; Render the terminal
-      (pcase vtermrs-render-method
-        ('normal (vtermrs--redraw vtermrs--term))
-        ('row-diff (vtermrs--redraw-diff vtermrs--term))
-        ('char-diff (vtermrs--redraw-char-diff vtermrs--term))))
+      (setq render-result
+            (pcase vtermrs-render-method
+              ('normal (vtermrs--redraw vtermrs--term))
+              ('row-diff (vtermrs--redraw-diff vtermrs--term))
+              ('char-diff (vtermrs--redraw-char-diff vtermrs--term))))
+      ;; If DEC 2026 synchronized output deferred rendering, schedule a bounded
+      ;; retry so an unclosed CSI ? 2026 h can never freeze or blank the screen.
+      (when (eq render-result 'sync-pending)
+        (setq vtermrs--render-pending t)
+        (unless vtermrs--render-timer
+          (let ((buf (current-buffer)))
+            (setq vtermrs--render-timer
+                  (run-at-time 0.05 nil
+                               (lambda ()
+                                 (when (buffer-live-p buf)
+                                   (with-current-buffer buf
+                                     (vtermrs--do-render))))))))))
     (vtermrs--maybe-trigger-virtual-scroll)))
 
 (defun vtermrs--schedule-render ()
@@ -2477,7 +2495,8 @@ Supports diff-based updates: only changed rows are sent."
           (num-rows (or (cdr (assoc 'nr frame)) (cdr (assoc 'num_rows frame))))
           (num-cols (or (cdr (assoc 'nc frame)) (cdr (assoc 'num_cols frame))))
           (is-full-frame (cdr (assoc 'full frame)))
-          (inhibit-read-only t))
+          (inhibit-read-only t)
+          (inhibit-modification-hooks t))
       (when title
         (rename-buffer (format "*vtermrs:%s*" title) t))
       (when rows
@@ -2500,13 +2519,21 @@ Supports diff-based updates: only changed rows are sent."
                     (when (< i (1- total-rows))
                       (insert "\n"))))))
           (let ((total-rows (or num-rows 24)))
-            (when (= (hash-table-count vtermrs--server-row-cache) 0)
+            (cond
+             ((= (hash-table-count vtermrs--server-row-cache) 0)
               (erase-buffer)
               (dotimes (i total-rows)
                 (puthash i (make-string (or num-cols 80) ?\s) vtermrs--server-row-cache)
                 (insert (make-string (or num-cols 80) ?\s))
                 (when (< i (1- total-rows))
                   (insert "\n"))))
+             ;; Recover full screen from cache if buffer was externally erased
+             ((= (point-min) (point-max))
+              (dotimes (i total-rows)
+                (insert (or (gethash i vtermrs--server-row-cache)
+                            (make-string (or num-cols 80) ?\s)))
+                (when (< i (1- total-rows))
+                  (insert "\n")))))
             (let ((rows-list (if (vectorp rows) (append rows nil) rows)))
               (dolist (row-data rows-list)
                 (let* ((row-idx (cdr (assoc 'i row-data)))

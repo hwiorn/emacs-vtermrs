@@ -4287,5 +4287,103 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
         (when (process-live-p proc)
           (delete-process proc))))))
 
+;;; ============================================================
+;;; Wave 25: DEC 2026 Sync-Pending Retry, Hook Isolation & Server Blank Recovery (#215-#218)
+;;; ============================================================
+
+;;; 215. Blank-Screen/Freeze Defense: DEC 2026 Returns sync-pending, Preserves Scrollback & Schedules Retry
+(ert-deftest vtermrs-ref-dec2026-sync-pending-retry-and-no-event-loss ()
+  "Ref test: Unclosed CSI ? 2026 h returns sync-pending, preserves scrollback, and schedules retry timer."
+  (let ((vtermrs-backend 'libvtermrs))
+    (with-temp-buffer
+      (let ((vtermrs--term (vtermrs--new 3 30 50 nil nil nil nil nil))
+            (vtermrs--render-pending t)
+            (vtermrs--render-timer nil)
+            (vtermrs-render-method 'row-diff)
+            (vtermrs-copy-mode nil))
+        (unwind-protect
+            (progn
+              ;; Start DEC 2026 synchronized output + push scrollback + screen text without closing
+              (vtermrs--write-input
+               vtermrs--term
+               "\033[?2026hSB_KEEP_1\r\nSB_KEEP_2\r\nSB_KEEP_3\r\nSYNC_FINAL_LINE")
+              ;; Directly verify redraw-diff returns 'sync-pending
+              (should (eq (vtermrs--redraw-diff vtermrs--term) 'sync-pending))
+              ;; vtermrs--do-render must schedule a bounded retry timer
+              (vtermrs--do-render)
+              (should vtermrs--render-timer)
+              (should vtermrs--render-pending)
+              (vtermrs--cancel-render-timer)
+              ;; Now close DEC 2026 -> scrollback & screen must both render intact (zero event loss!)
+              (vtermrs--write-input vtermrs--term "\033[?2026l")
+              (vtermrs--do-render)
+              (let ((txt (buffer-string)))
+                (should (string-match-p "SB_KEEP_1" txt))
+                (should (string-match-p "SYNC_FINAL_LINE" txt))))
+          (vtermrs--cancel-render-timer))))))
+
+;;; 216. Blank-Screen Defense: Failing Event Hook Never Aborts Rendering
+(ert-deftest vtermrs-ref-blank-screen-failing-event-hook-isolated ()
+  "Ref test: An error inside vtermrs--handle-events does not abort vtermrs--do-render."
+  (let ((vtermrs-backend 'libvtermrs))
+    (with-temp-buffer
+      (let ((vtermrs--term (vtermrs--new 4 40 50 nil nil nil nil nil))
+            (vtermrs--render-pending t)
+            (vtermrs-render-method 'row-diff)
+            (vtermrs-copy-mode nil))
+        (cl-letf (((symbol-function 'vtermrs--handle-events)
+                   (lambda (_events) (error "Simulated hook crash"))))
+          (vtermrs--write-input vtermrs--term "\033]2;BOOM\aRENDER_SURVIVED_OK")
+          (vtermrs--do-render)
+          (should (string-match-p "RENDER_SURVIVED_OK" (buffer-string))))))))
+
+;;; 217. Blank-Screen Defense: Server Diff Frame Recovers Externally Erased Buffer from Row Cache
+(ert-deftest vtermrs-ref-blank-screen-server-diff-frame-cache-recovery ()
+  "Ref test: vtermrs--server-render-frame rebuilds cached rows if buffer was erased before a diff frame."
+  (with-temp-buffer
+    (let ((vtermrs--server-row-cache nil)
+          (inhibit-read-only t))
+      ;; 1. Full 3-row frame
+      (vtermrs--server-render-frame
+       `((full . t) (nr . 3) (nc . 20)
+         (r . [((i . 0) (c . [((c . "R")) ((c . "0"))]))
+               ((i . 1) (c . [((c . "R")) ((c . "1"))]))
+               ((i . 2) (c . [((c . "R")) ((c . "2"))]))]))
+       nil)
+      (should (string-match-p "R0" (buffer-string)))
+      (should (string-match-p "R2" (buffer-string)))
+      ;; 2. Externally erase buffer
+      (erase-buffer)
+      (should (= (point-min) (point-max)))
+      ;; 3. Send diff frame updating ONLY row 1 -> rows 0 and 2 must recover from cache too!
+      (vtermrs--server-render-frame
+       `((full . :json-false) (nr . 3) (nc . 20)
+         (r . [((i . 1) (c . [((c . "X")) ((c . "1"))]))]))
+       nil)
+      (let ((txt (buffer-string)))
+        (should (string-match-p "R0" txt))
+        (should (string-match-p "X1" txt))
+        (should (string-match-p "R2" txt))))))
+
+;;; 218. Blank/Corruption Defense: char-diff Scrollback Push Invalidates Stale Row Cache
+(ert-deftest vtermrs-ref-char-diff-scrollback-push-no-stale-cache ()
+  "Ref test: char-diff produces exact screen content immediately after pushing scrollback lines."
+  (let ((vtermrs-backend 'libvtermrs))
+    (with-temp-buffer
+      (let ((term (vtermrs--new 4 30 50 nil nil nil nil nil))
+            (inhibit-read-only t))
+        (vtermrs--write-input term "A1\r\nA2\r\nA3\r\nA4")
+        (vtermrs--redraw-char-diff term)
+        ;; Scroll 3 lines into scrollback and write fresh visible rows
+        (vtermrs--write-input term "\r\nB1\r\nB2\r\nB3")
+        (vtermrs--redraw-char-diff term)
+        ;; Incremental update on top of post-scroll screen
+        (vtermrs--write-input term "\033[1;1HNEW_TOP_LINE")
+        (vtermrs--redraw-char-diff term)
+        (let ((txt (buffer-string)))
+          (should (string-match-p "A1" txt))
+          (should (string-match-p "NEW_TOP_LINE" txt))
+          (should (string-match-p "B3" txt)))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here
