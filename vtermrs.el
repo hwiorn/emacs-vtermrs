@@ -3171,7 +3171,12 @@ Sends the current color back to the terminal, falling back to Emacs's
 active default theme colors so applications like Vim detect dark/light mode."
   (when (and vtermrs--term vtermrs--process)
     (let ((color (pcase target
-                   ('palette (and index (aref vtermrs--color-palette index)))
+                   ('palette
+                    (when (and (integerp index) (>= index 0) (< index 256))
+                      (or (and (vectorp vtermrs--color-palette)
+                               (< index (length vtermrs--color-palette))
+                               (aref vtermrs--color-palette index))
+                          (vtermrs--indexed-color-to-hex index))))
                    ('foreground (or (vtermrs--color-to-hex vtermrs--foreground-color)
                                     (vtermrs--color-to-hex (face-foreground 'default nil t))
                                     "#C5C8C6"))

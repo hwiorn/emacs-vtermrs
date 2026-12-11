@@ -3597,5 +3597,102 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
                 (should (equal (car sent) " ")))
             (delete-process vtermrs--process)))))))
 
+;;; 177. OSC 10/11/12/4 Color Query Replies (16-bit rgb:RRRR/GGGG/BBBB + Out-of-Range Safety)
+(ert-deftest vtermrs-ref-osc-color-query-replies-and-bounds ()
+  "Ref test: OSC 10/11/12/4 reply with 16-bit rgb:RRRR/GGGG/BBBB; out-of-range OSC 4;999;? does not crash."
+  (let ((vtermrs-backend 'libvtermrs)
+        (replies nil))
+    (cl-letf (((symbol-function 'process-send-string)
+               (lambda (_proc s) (push s replies))))
+      (with-temp-buffer
+        (let ((vtermrs--term (vtermrs--new 4 40 50 nil nil nil nil nil))
+              (vtermrs--process 'mock-proc))
+          (vtermrs--write-input
+           vtermrs--term
+           "\033]10;?\007\033]11;?\007\033]12;?\007\033]4;1;?\007\033]4;999;?\007")
+          (vtermrs--handle-events (vtermrs--poll-events vtermrs--term))
+          (setq replies (nreverse replies))
+          (should (= (length replies) 4))
+          (should (string-match-p "\\`\e\\]10;rgb:[0-9a-f]\\{4\\}/[0-9a-f]\\{4\\}/[0-9a-f]\\{4\\}\e\\\\\\'" (nth 0 replies)))
+          (should (string-match-p "\\`\e\\]11;rgb:[0-9a-f]\\{4\\}/[0-9a-f]\\{4\\}/[0-9a-f]\\{4\\}\e\\\\\\'" (nth 1 replies)))
+          (should (string-match-p "\\`\e\\]12;rgb:[0-9a-f]\\{4\\}/[0-9a-f]\\{4\\}/[0-9a-f]\\{4\\}\e\\\\\\'" (nth 2 replies)))
+          (should (string-match-p "\\`\e\\]4;1;rgb:[0-9a-f]\\{4\\}/[0-9a-f]\\{4\\}/[0-9a-f]\\{4\\}\e\\\\\\'" (nth 3 replies))))))))
+
+;;; 178. OSC 52 Korean Clipboard Set Populates Emacs kill-ring
+(ert-deftest vtermrs-ref-osc52-korean-kill-ring-integration ()
+  "Ref test: Handling OSC 52 clipboard-set with Korean UTF-8 populates Emacs kill-ring."
+  (let ((vtermrs-backend 'libvtermrs)
+        (vtermrs-enable-osc52-clipboard t)
+        (b64 (base64-encode-string (encode-coding-string "한글복사테스트" 'utf-8) t)))
+    (with-temp-buffer
+      (let ((vtermrs--term (vtermrs--new 4 40 50 nil nil nil nil nil)))
+        (vtermrs--write-input vtermrs--term (format "\033]52;c;%s\007" b64))
+        (vtermrs--handle-events (vtermrs--poll-events vtermrs--term))
+        (should (equal (current-kill 0) "한글복사테스트"))))))
+
+;;; 179. 4-Backend Navigation & Function Key Conformance (Delete/Insert/Home/End/PgUp/PgDn/F1/F5/F12)
+(ert-deftest vtermrs-ref-4backend-nav-and-function-keys-conformance ()
+  "Ref test: Navigation and F-keys emit identical xterm escape sequences on all 4 backends."
+  (let ((cases '(("<delete>" "\e[3~")
+                 ("<insert>" "\e[2~")
+                 ("<home>"   "\e[H")
+                 ("<end>"    "\e[F")
+                 ("<prior>"  "\e[5~")
+                 ("<next>"   "\e[6~")
+                 ("<f1>"     "\eOP")
+                 ("<f5>"     "\e[15~")
+                 ("<f12>"    "\e[24~"))))
+    (dolist (b vtermrs-ref--backends)
+      (dolist (tc cases)
+        (let ((vtermrs-backend b)
+              (cap ""))
+          (cl-letf (((symbol-function 'vtermrs--flush-output)
+                     (lambda (s) (setq cap (concat cap s)))))
+            (with-temp-buffer
+              (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil)))
+                (vtermrs--update term (nth 0 tc) nil nil nil)
+                (should (equal cap (nth 1 tc)))))))))))
+
+;;; 180. vtermrs-compat Drop-In Aliases All Defined
+(ert-deftest vtermrs-ref-compat-layer-aliases-complete ()
+  "Ref test: vtermrs-compat exposes all essential vterm.el drop-in commands."
+  (require 'vtermrs-compat)
+  (dolist (sym '(vterm vterm-mode vterm-send-string vterm-send-return
+                 vterm-send-key vterm-yank vterm-copy-mode vterm-copy-mode-done
+                 vterm-clear vterm-clear-scrollback))
+    (should (fboundp sym))))
+
+;;; 181. Shrink Resize While Cursor at Bottom-Right Keeps Point Safely Clamped
+(ert-deftest vtermrs-ref-shrink-resize-cursor-clamped-safely ()
+  "Ref test: Moving cursor to (20,70) in 24x80 then shrinking to 5x10 never errors or leaves point out of range."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 24 80 100 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input term "\033[20;70HHERE")
+          (vtermrs--redraw term)
+          (vtermrs--set-size term 5 10)
+          (vtermrs--redraw term)
+          (should (>= (point) (point-min)))
+          (should (<= (point) (point-max))))))))
+
+;;; 182. SGR 8 (Conceal) / SGR 28 (Reveal) & SGR 5 (Blink) / SGR 25 (No Blink) Stability
+(ert-deftest vtermrs-ref-sgr-conceal-blink-transitions ()
+  "Ref test: SGR 8/28 and SGR 5/25 transitions preserve trailing text and RGB faces on all 4 backends."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input
+           term
+           "\033[1;1H\033[8mHID\033[28m\033[5mBLK\033[25m\033[38;2;0;255;128mVIS\033[0m")
+          (vtermrs--redraw term)
+          (goto-char (point-min))
+          (should (search-forward "VIS" nil t))
+          (should (equal (downcase (or (plist-get (vtermrs-ref--face-at (match-beginning 0)) :foreground) ""))
+                         "#00ff80")))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here
