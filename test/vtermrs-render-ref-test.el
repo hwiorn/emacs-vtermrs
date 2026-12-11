@@ -4169,5 +4169,123 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
         (should-not hook-fired)
         (should (string-match-p "NO_REENTRY_OK" (buffer-string)))))))
 
+;;; ============================================================
+;;; Wave 24: Blank-Screen Recovery & Deep Freeze Defenses (#210-#214)
+;;; ============================================================
+
+;;; 210. Blank-Screen Recovery: External erase-buffer in normal, row-diff, char-diff
+(ert-deftest vtermrs-ref-blank-screen-external-erase-recovery ()
+  "Ref test: All 3 renderers recover full screen if Emacs buffer is externally erased."
+  (dolist (method '(normal row-diff char-diff))
+    (let ((vtermrs-backend 'libvtermrs))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 30 50 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input term "LINE1_ALIVE\r\nLINE2_한글OK")
+          (pcase method
+            ('normal (vtermrs--redraw term))
+            ('row-diff (vtermrs--redraw-diff term))
+            ('char-diff (vtermrs--redraw-char-diff term)))
+          (should (string-match-p "LINE1_ALIVE" (buffer-string)))
+          ;; Externally wipe buffer without invalidating Rust renderer
+          (erase-buffer)
+          (should (= (point-min) (point-max)))
+          ;; Next redraw (even with zero new PTY input) must detect empty buffer & recover
+          (pcase method
+            ('normal (vtermrs--redraw term))
+            ('row-diff (vtermrs--redraw-diff term))
+            ('char-diff (vtermrs--redraw-char-diff term)))
+          (should (string-match-p "LINE1_ALIVE" (buffer-string)))
+          (should (string-match-p "LINE2_한글OK" (buffer-string))))))))
+
+;;; 211. Freeze Defense: Incremental forward-line under Large Scrollback (row-diff & char-diff)
+(ert-deftest vtermrs-ref-freeze-defense-incremental-goto-line-scrollback ()
+  "Ref test: Full-screen redraws with 500 scrollback lines stay fast and aligned."
+  (let ((vtermrs-backend 'libvtermrs)
+        (t0 (float-time)))
+    (with-temp-buffer
+      (let ((term (vtermrs--new 12 40 600 nil nil nil nil nil))
+            (inhibit-read-only t))
+        ;; Push 500 lines into scrollback
+        (let ((bulk (mapconcat (lambda (i) (format "SB_%04d\r\n" i))
+                               (number-sequence 1 500) "")))
+          (vtermrs--write-input term bulk)
+          (vtermrs--redraw-diff term))
+        ;; Repeatedly rewrite all 12 visible rows in row-diff and char-diff
+        (dotimes (iter 10)
+          (let ((frame (mapconcat (lambda (r) (format "\033[%d;1HROW_%02d_ITER_%02d" r r iter))
+                                  (number-sequence 1 12) "")))
+            (vtermrs--write-input term frame)
+            (if (cl-evenp iter)
+                (vtermrs--redraw-diff term)
+              (vtermrs--redraw-char-diff term))))
+        (should (< (- (float-time) t0) 1.5))
+        (let ((txt (buffer-string)))
+          (should (string-match-p "ROW_01_ITER_09" txt))
+          (should (string-match-p "ROW_12_ITER_09" txt)))))))
+
+;;; 212. Freeze/OOM Defense: set_size Negative / Zero / Huge Dimension Clamping
+(ert-deftest vtermrs-ref-freeze-defense-set-size-clamp-4backends ()
+  "Ref test: set_size clamps 0, negative, and huge dimensions without OOM/panic."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b)
+          (t0 (float-time)))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 6 20 20 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--set-size term 0 0)
+          (vtermrs--set-size term -10 -20)
+          (vtermrs--set-size term 1 1)
+          (vtermrs--set-size term 6 30)
+          (vtermrs--write-input term "\033[2J\033[HCLAMP_OK")
+          (vtermrs--redraw-diff term)
+          (should (< (- (float-time) t0) 1.0))
+          (should (string-match-p "CLAMP_OK" (buffer-string))))))))
+
+;;; 213. Blank-Screen Defense: Alt-Screen Enter/Exit Preserves Main Screen in row-diff & char-diff
+(ert-deftest vtermrs-ref-blank-screen-alt-screen-exit-4backends ()
+  "Ref test: Exiting alt-screen restores main screen without blanking in row-diff/char-diff."
+  (dolist (b vtermrs-ref--backends)
+    (dolist (method '(row-diff char-diff))
+      (let ((vtermrs-backend b))
+        (with-temp-buffer
+          (let ((term (vtermrs--new 6 30 50 nil nil nil nil nil))
+                (inhibit-read-only t))
+            (vtermrs--write-input term "MAIN_PROMPT_123\r\nSECOND_LINE")
+            (if (eq method 'row-diff)
+                (vtermrs--redraw-diff term)
+              (vtermrs--redraw-char-diff term))
+            (vtermrs--write-input term "\033[?1049h\033[2J\033[HALT_TUI_VIEW")
+            (if (eq method 'row-diff)
+                (vtermrs--redraw-diff term)
+              (vtermrs--redraw-char-diff term))
+            (should (string-match-p "ALT_TUI_VIEW" (buffer-string)))
+            ;; Exit alt-screen -> main screen must be restored, never blank
+            (vtermrs--write-input term "\033[?1049l")
+            (if (eq method 'row-diff)
+                (vtermrs--redraw-diff term)
+              (vtermrs--redraw-char-diff term))
+            (let ((txt (buffer-string)))
+              (should (string-match-p "MAIN_PROMPT_123" txt))
+              (should-not (string-match-p "ALT_TUI_VIEW" txt)))))))))
+
+;;; 214. Freeze Defense: Server Filter Split JSON Reassembly & Clean Partial State
+(ert-deftest vtermrs-ref-freeze-defense-server-filter-split-json ()
+  "Ref test: vtermrs--server-filter reassembles split JSON lines cleanly."
+  (with-temp-buffer
+    (let* ((vtermrs--server-pending-output "")
+           (received nil)
+           (proc (make-pipe-process :name "vtermrs-test-srv" :buffer (current-buffer))))
+      (unwind-protect
+          (cl-letf (((symbol-function 'vtermrs--server-handle-message)
+                     (lambda (msg) (push msg received))))
+            (vtermrs--server-filter proc "{\"type\":\"Atta")
+            (should (null received))
+            (vtermrs--server-filter proc "ched\",\"session_id\":\"s1\"}\n{\"type\":\"Ok\"}\n")
+            (should (= (length received) 2))
+            (should (equal vtermrs--server-pending-output "")))
+        (when (process-live-p proc)
+          (delete-process proc))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

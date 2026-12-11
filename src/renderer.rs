@@ -353,6 +353,8 @@ impl BatchRenderer {
         let cols = backend.get_cols();
         let cursor = backend.get_cursor();
 
+        self.check_buffer_empty_desync(env, height)?;
+
         // Detect if the user is scrolled up reading scrollback so we preserve point
         // and don't yank their viewport back to the bottom on streaming output.
         let mut user_scrolled_up = false;
@@ -1332,6 +1334,22 @@ impl BatchRenderer {
         Ok(())
     }
 
+    /// If the renderer thinks the buffer is initialized, but the Emacs buffer
+    /// was externally emptied (point-min == point-max), force a full re-render
+    /// so we never leave a permanent blank screen.
+    fn check_buffer_empty_desync(&mut self, env: &Env, height: i64) -> Result<()> {
+        if self.initialized && height > 0 {
+            let pmin: i64 = env.call("point-min", [])?.into_rust()?;
+            let pmax: i64 = env.call("point-max", [])?.into_rust()?;
+            if pmin == pmax {
+                self.initialized = false;
+                self.sb_current = 0;
+                self.prev_rows.clear();
+            }
+        }
+        Ok(())
+    }
+
     fn goto_line(&self, env: &Env, linenr: i64) -> Result<()> {
         env.call("goto-char", [env.call("point-min", [])?])?;
         if linenr > 1 {
@@ -1344,6 +1362,35 @@ impl BatchRenderer {
                 env.call("insert", [newlines.as_str().into_lisp(env)?])?;
             }
         }
+        Ok(())
+    }
+
+    /// Move to `target_linenr` incrementally from `current_line` when moving
+    /// forward in ascending row loops, avoiding O(changed_rows * scrollback)
+    /// repeated scans from `(point-min)` on every frame.
+    fn goto_line_incremental(
+        &self,
+        env: &Env,
+        current_line: &mut Option<i64>,
+        target_linenr: i64,
+    ) -> Result<()> {
+        match *current_line {
+            Some(cur) if target_linenr >= cur => {
+                let delta = target_linenr - cur;
+                let rem: i64 = env
+                    .call("forward-line", [delta.into_lisp(env)?])?
+                    .into_rust()?;
+                if rem > 0 {
+                    env.call("goto-char", [env.call("point-max", [])?])?;
+                    let newlines = "\n".repeat(rem as usize);
+                    env.call("insert", [newlines.as_str().into_lisp(env)?])?;
+                }
+            }
+            _ => {
+                self.goto_line(env, target_linenr)?;
+            }
+        }
+        *current_line = Some(target_linenr);
         Ok(())
     }
 
@@ -2221,6 +2268,8 @@ impl BatchRenderer {
         let cols = backend.get_cols();
         let cursor = backend.get_cursor();
 
+        self.check_buffer_empty_desync(env, height)?;
+
         if !self.initialized {
             self.linenum = height;
             self.sb_current = 0;
@@ -2239,9 +2288,10 @@ impl BatchRenderer {
             return Ok(());
         }
 
+        let mut current_line: Option<i64> = None;
         for (row, row_hash) in &changed_rows {
             let linenr = self.row_to_linenr(*row);
-            self.goto_line(env, linenr)?;
+            self.goto_line_incremental(env, &mut current_line, linenr)?;
 
             let line_start: i64 = env.call("point", [])?.into_rust()?;
             let line_end = env.call("line-end-position", [])?;
@@ -2628,6 +2678,8 @@ impl BatchRenderer {
         let cols = backend.get_cols();
         let cursor = backend.get_cursor();
 
+        self.check_buffer_empty_desync(env, height)?;
+
         if !self.initialized {
             self.linenum = height;
             self.sb_current = 0;
@@ -2647,6 +2699,7 @@ impl BatchRenderer {
             self.prev_rows.resize(rows as usize, None);
         }
 
+        let mut current_line: Option<i64> = None;
         for row in start_row..end_row {
             let new_hash = self.render_row_to_hash(backend, row);
 
@@ -2676,7 +2729,7 @@ impl BatchRenderer {
             }
 
             let linenr = self.row_to_linenr(row);
-            self.goto_line(env, linenr)?;
+            self.goto_line_incremental(env, &mut current_line, linenr)?;
             let line_start: i64 = env.call("point", [])?.into_rust()?;
             if is_cache_miss {
                 let line_end: i64 = env.call("line-end-position", [])?.into_rust()?;

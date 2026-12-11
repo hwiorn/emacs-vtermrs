@@ -1067,6 +1067,33 @@ impl Server {
                     let response =
                         self.handle_message(msg, &writer, &mut attached_session, &mut client_mode)?;
                     send_message(&writer, &response)?;
+                    if let ServerMessage::Attached { ref session_id, .. } = response {
+                        // Send an immediate full-screen snapshot so attaching to an
+                        // existing/idle session never shows a blank screen.
+                        let initial = {
+                            let sessions = self.sessions.read();
+                            sessions.get(session_id).map(|session| match client_mode {
+                                ClientMode::FrameBinary => {
+                                    (None, Some(session.get_binary_frame(true)))
+                                }
+                                ClientMode::Frame => (
+                                    Some(ServerMessage::Frame {
+                                        frame: session.get_frame(true),
+                                        events: Vec::new(),
+                                    }),
+                                    None,
+                                ),
+                                ClientMode::Raw => (None, None),
+                            })
+                        };
+                        if let Some((frame_opt, bframe_opt)) = initial {
+                            if let Some(frame_msg) = frame_opt {
+                                let _ = send_message(&writer, &frame_msg);
+                            } else if let Some(bframe) = bframe_opt {
+                                let _ = send_binary_frame(&writer, &bframe);
+                            }
+                        }
+                    }
                 }
                 Err(e) => {
                     eprintln!("[vtermrs] Read error: {}", e);

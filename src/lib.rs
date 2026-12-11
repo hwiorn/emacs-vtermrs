@@ -1075,10 +1075,24 @@ fn do_redraw_impl<'a, B: BackendExt + Send + Sync + 'static>(
 
     let mut backend = term.backend.write();
     let height = backend.get_rows() as i64;
-    let needs_render = backend.is_invalidated() || force_redraw || scrollback_cleared;
+    let buffer_empty = height > 0 && {
+        let pmin: i64 = env.call("point-min", [])?.into_rust()?;
+        let pmax: i64 = env.call("point-max", [])?.into_rust()?;
+        pmin == pmax
+    };
+    let needs_render =
+        backend.is_invalidated() || force_redraw || scrollback_cleared || buffer_empty;
 
     if needs_render {
-        let mut damage = backend.get_damage();
+        let mut damage = if buffer_empty {
+            crate::backend::DamageRegion {
+                start_row: 0,
+                end_row: height as u16,
+                is_full_redraw: true,
+            }
+        } else {
+            backend.get_damage()
+        };
         let mut renderer = term.renderer.lock();
 
         if let Some(active) = alt_screen_change {
@@ -2006,38 +2020,45 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
 
 #[defun]
 fn set_size<'a>(env: &'a Env, term_handle: Value<'a>, rows: i64, cols: i64) -> Result<Value<'a>> {
+    // Clamp dimensions to prevent negative/zero u16 wraparound (e.g. -1 -> 65535 OOM)
+    // and ensure >= 2 cols for wide-char safety across all backends.
+    let clamped_rows = rows.clamp(1, 500);
+    let clamped_cols = cols.clamp(2, 1000);
+    let rows_u16 = clamped_rows as u16;
+    let cols_u16 = clamped_cols as u16;
+
     let ptr = term_handle.get_user_ptr()?;
     let handle_enum = unsafe { &mut *(ptr as *mut TermHandleEnum) };
 
     match handle_enum {
         TermHandleEnum::Libvterm(handle) => {
             let mut term = handle.write();
-            term.resize(rows as u16, cols as u16)?;
-            term.renderer.lock().handle_resize(rows);
+            term.resize(rows_u16, cols_u16)?;
+            term.renderer.lock().handle_resize(clamped_rows);
         }
         #[cfg(feature = "backend-ghostty")]
         TermHandleEnum::Ghostty(handle) => {
             let mut term = handle.write();
-            term.resize(rows as u16, cols as u16)?;
-            term.renderer.lock().handle_resize(rows);
+            term.resize(rows_u16, cols_u16)?;
+            term.renderer.lock().handle_resize(clamped_rows);
         }
         #[cfg(feature = "backend-wezterm")]
         TermHandleEnum::Wezterm(handle) => {
             let mut term = handle.write();
-            term.resize(rows as u16, cols as u16)?;
-            term.renderer.lock().handle_resize(rows);
+            term.resize(rows_u16, cols_u16)?;
+            term.renderer.lock().handle_resize(clamped_rows);
         }
         #[cfg(feature = "backend-libvtermrs")]
         TermHandleEnum::Libvtermrs(handle) => {
             let mut term = handle.write();
-            term.resize(rows as u16, cols as u16)?;
-            term.renderer.lock().handle_resize(rows);
+            term.resize(rows_u16, cols_u16)?;
+            term.renderer.lock().handle_resize(clamped_rows);
         }
         #[cfg(feature = "backend-alacritty")]
         TermHandleEnum::Alacritty(handle) => {
             let mut term = handle.write();
-            term.resize(rows as u16, cols as u16)?;
-            term.renderer.lock().handle_resize(rows);
+            term.resize(rows_u16, cols_u16)?;
+            term.renderer.lock().handle_resize(clamped_rows);
         }
     }
 
@@ -2234,10 +2255,23 @@ fn do_redraw_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
 
     let mut backend = term.backend.write();
     let height = backend.get_rows() as i64;
-    let needs_render = backend.is_invalidated() || scrollback_cleared;
+    let buffer_empty = height > 0 && {
+        let pmin: i64 = env.call("point-min", [])?.into_rust()?;
+        let pmax: i64 = env.call("point-max", [])?.into_rust()?;
+        pmin == pmax
+    };
+    let needs_render = backend.is_invalidated() || scrollback_cleared || buffer_empty;
 
     if needs_render {
-        let damage = backend.get_damage();
+        let damage = if buffer_empty {
+            crate::backend::DamageRegion {
+                start_row: 0,
+                end_row: height as u16,
+                is_full_redraw: true,
+            }
+        } else {
+            backend.get_damage()
+        };
         let mut renderer = term.renderer.lock();
 
         if let Some(active) = alt_screen_change {
@@ -2335,10 +2369,23 @@ fn do_redraw_char_diff_impl<'a, B: BackendExt + Send + Sync + 'static>(
 
     let mut backend = term.backend.write();
     let height = backend.get_rows() as i64;
-    let needs_render = backend.is_invalidated() || scrollback_cleared;
+    let buffer_empty = height > 0 && {
+        let pmin: i64 = env.call("point-min", [])?.into_rust()?;
+        let pmax: i64 = env.call("point-max", [])?.into_rust()?;
+        pmin == pmax
+    };
+    let needs_render = backend.is_invalidated() || scrollback_cleared || buffer_empty;
 
     if needs_render {
-        let damage = backend.get_damage();
+        let damage = if buffer_empty {
+            crate::backend::DamageRegion {
+                start_row: 0,
+                end_row: height as u16,
+                is_full_redraw: true,
+            }
+        } else {
+            backend.get_damage()
+        };
         let mut renderer = term.renderer.lock();
 
         if let Some(active) = alt_screen_change {

@@ -1008,8 +1008,7 @@ Returns non-nil if successful."
 
 (defun vtermrs--on-window-scroll (_win _start)
   "Handle window scroll to trigger lazy load/trim."
-  (vtermrs--maybe-trigger-virtual-scroll)
-  (vtermrs--schedule-virtual-scroll))
+  (vtermrs--maybe-trigger-virtual-scroll))
 
 (defun vtermrs--do-render ()
   "Execute pending render."
@@ -2310,8 +2309,14 @@ Buffers partial socket reads so split JSON lines are never dropped."
       (with-current-buffer buf
         (let* ((combined (concat (or vtermrs--server-pending-output "") output))
                (parts (split-string combined "\n"))
-               (complete-lines (butlast parts)))
-          (setq vtermrs--server-pending-output (car (last parts)))
+               (complete-lines (butlast parts))
+               (tail (car (last parts))))
+          ;; Guard against unbounded partial-line growth (O(N^2) concat / OOM)
+          (if (> (length tail) (* 16 1024 1024))
+              (progn
+                (setq vtermrs--server-pending-output "")
+                (message "vtermrs: Discarded oversized incomplete server frame (>16MB)"))
+            (setq vtermrs--server-pending-output tail))
           (dolist (line complete-lines)
             (when (> (length line) 0)
               (condition-case err
