@@ -170,11 +170,26 @@ mod imp {
             let mut result = vec![Cell::new(' '); cols];
 
             let mut col = 0;
+            let mut last_cell_col: Option<usize> = None;
             while col < cell_count {
                 let wez_cell = &wez_cells[col];
                 let width = wez_cell.width();
 
                 if width == 0 {
+                    // Preserve non-empty zero-width cells (e.g., Myanmar U+102C) by
+                    // attaching their codepoints to the preceding cell instead of dropping them.
+                    let s = wez_cell.str();
+                    if !s.is_empty() && s != " " {
+                        if let Some(prev_col) = last_cell_col {
+                            let prev = &mut result[prev_col];
+                            for ch in s.chars() {
+                                if (prev.char_count as usize) < prev.chars.len() {
+                                    prev.chars[prev.char_count as usize] = ch;
+                                    prev.char_count += 1;
+                                }
+                            }
+                        }
+                    }
                     result[col] = Cell {
                         chars: ['\0'; 6],
                         char_count: 0,
@@ -188,6 +203,7 @@ mod imp {
                     col += 1;
                     continue;
                 }
+                last_cell_col = Some(col);
 
                 let mut chars = ['\0'; 6];
                 let mut char_count = 0;

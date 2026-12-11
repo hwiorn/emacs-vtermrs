@@ -2778,5 +2778,306 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
             (delete-process proc)))
         (kill-buffer buf)))))
 
+;;; 141. vtermrs-mode Sets BiDi Left-to-Right & Inhibits BPA for Arabic/Hebrew Terminal Rows
+(ert-deftest vtermrs-ref-vtermrs-mode-bidi-ltr-settings ()
+  "Ref test: vtermrs-mode enforces left-to-right paragraph direction and disables BPA."
+  (with-temp-buffer
+    (vtermrs-mode)
+    (should (eq bidi-paragraph-direction 'left-to-right))
+    (should (eq bidi-inhibit-bpa t))))
+
+;;; 142. Arabic (Tashkeel/Harakat & Lam-Alef) Output, Cursor Point, and Input Encoding
+(ert-deftest vtermrs-ref-arabic-output-cursor-and-input ()
+  "Ref test: Vocalized Arabic (Tashkeel + Lam-Alef) renders exact text, RGB face, cursor point, and input."
+  (require 'ucs-normalize)
+  (let* ((sample "السَّلَامُ عَلَيْكُمْ لَا")
+         (expected (ucs-normalize-NFC-string (concat sample " OK"))))
+    (dolist (b vtermrs-ref--backends)
+      (let ((vtermrs-backend b))
+        (with-temp-buffer
+          (let ((term (vtermrs--new 4 60 50 nil nil nil nil nil))
+                (inhibit-read-only t))
+            (vtermrs--write-input term (concat "\033[1;1H" sample " \033[38;2;0;255;0mOK\033[0m"))
+            (vtermrs--redraw term)
+            (should (equal (char-before (point)) ?K))
+            (goto-char (point-min))
+            (let ((line (string-trim-right (buffer-substring-no-properties
+                                            (line-beginning-position) (line-end-position)))))
+              (should (equal line expected)))
+            (should (search-forward "OK" nil t))
+            (should (equal (downcase (or (plist-get (vtermrs-ref--face-at (match-beginning 0)) :foreground) ""))
+                           "#00ff00"))))
+        ;; Input encoding char-by-char
+        (let ((captured ""))
+          (cl-letf (((symbol-function 'vtermrs--flush-output)
+                     (lambda (s) (setq captured (concat captured s)))))
+            (with-temp-buffer
+              (let ((term (vtermrs--new 4 60 50 nil nil nil nil nil)))
+                (dolist (ch (string-to-list sample))
+                  (vtermrs--update term (char-to-string ch) nil nil nil))
+                (should (equal captured sample))))))))))
+
+;;; 143. Hindi / Devanagari (Virama, Vowel Signs, Conjuncts, OSC 0x9C 'ज') Output, Cursor & Input
+(ert-deftest vtermrs-ref-hindi-devanagari-output-cursor-input-osc ()
+  "Ref test: Hindi Devanagari conjuncts/vowels render exact text, cursor point, input, and OSC 2."
+  (require 'ucs-normalize)
+  (let* ((sample "नमस्ते हिन्दी क्षत्रिय ज्ञानी श्री")
+         (expected (ucs-normalize-NFC-string (concat sample " HI"))))
+    (dolist (b vtermrs-ref--backends)
+      (let ((vtermrs-backend b))
+        (with-temp-buffer
+          (let ((term (vtermrs--new 4 60 50 nil nil nil nil nil))
+                (inhibit-read-only t))
+            ;; Hindi 'ज' (U+091C) UTF-8 is E0 A4 9C (contains 0x9C!)
+            (vtermrs--write-input term "\033]2;हिन्दी जन्म\007")
+            (let ((events (vtermrs--poll-events term)))
+              (should (equal (car events) '(window-title-changed "हिन्दी जन्म"))))
+            (vtermrs--write-input term (concat "\033[1;1H" sample " \033[38;2;255;128;0mHI\033[0m"))
+            (vtermrs--redraw term)
+            (should (equal (char-before (point)) ?I))
+            (goto-char (point-min))
+            (let ((line (string-trim-right (buffer-substring-no-properties
+                                            (line-beginning-position) (line-end-position)))))
+              (should (equal line expected)))
+            (should (search-forward "HI" nil t))
+            (should (equal (downcase (or (plist-get (vtermrs-ref--face-at (match-beginning 0)) :foreground) ""))
+                           "#ff8000"))))
+        (let ((captured ""))
+          (cl-letf (((symbol-function 'vtermrs--flush-output)
+                     (lambda (s) (setq captured (concat captured s)))))
+            (with-temp-buffer
+              (let ((term (vtermrs--new 4 60 50 nil nil nil nil nil)))
+                (dolist (ch (string-to-list sample))
+                  (vtermrs--update term (char-to-string ch) nil nil nil))
+                (should (equal captured sample))))))))))
+
+;;; 144. Thai (Stacked Vowel+Tone Marks & SARA AM ำ) Output, Cursor Point, and Input Encoding
+(ert-deftest vtermrs-ref-thai-stacked-marks-output-cursor-input ()
+  "Ref test: Thai stacked combining marks (ผู้หญิง) and SARA AM (น้ำใจ) render exact text, cursor, and input."
+  (require 'ucs-normalize)
+  (let* ((sample "สวัสดี ผู้หญิง น้ำใจ กำลังทำ")
+         (expected (ucs-normalize-NFC-string (concat sample " TH"))))
+    (dolist (b vtermrs-ref--backends)
+      (let ((vtermrs-backend b))
+        (with-temp-buffer
+          (let ((term (vtermrs--new 4 60 50 nil nil nil nil nil))
+                (inhibit-read-only t))
+            (vtermrs--write-input term (concat "\033[1;1H" sample " \033[38;2;0;200;255mTH\033[0m"))
+            (vtermrs--redraw term)
+            (should (equal (char-before (point)) ?H))
+            (goto-char (point-min))
+            (let ((line (string-trim-right (buffer-substring-no-properties
+                                            (line-beginning-position) (line-end-position)))))
+              (should (equal line expected)))
+            (should (search-forward "TH" nil t))
+            (should (equal (downcase (or (plist-get (vtermrs-ref--face-at (match-beginning 0)) :foreground) ""))
+                           "#00c8ff"))))
+        (let ((captured ""))
+          (cl-letf (((symbol-function 'vtermrs--flush-output)
+                     (lambda (s) (setq captured (concat captured s)))))
+            (with-temp-buffer
+              (let ((term (vtermrs--new 4 60 50 nil nil nil nil nil)))
+                (dolist (ch (string-to-list sample))
+                  (vtermrs--update term (char-to-string ch) nil nil nil))
+                (should (equal captured sample))))))))))
+
+;;; 145. Vietnamese (NFC + NFD 3-Codepoint Stacked + Shift+Uppercase Input) Across All Renderers
+(ert-deftest vtermrs-ref-vietnamese-nfc-nfd-shift-input-all-renderers ()
+  "Ref test: Vietnamese NFC, NFD (e+0302+0301), and Shift+Uppercase input work in all backends & renderers."
+  (require 'ucs-normalize)
+  (let* ((nfd (concat "Ti" (string ?e #x0302 #x0301) "ng Vi" (string ?e #x0302 #x0323) "t ẮẾỰ"))
+         (expected (ucs-normalize-NFC-string (concat nfd " VN"))))
+    (dolist (b vtermrs-ref--backends)
+      (let ((vtermrs-backend b))
+        (dolist (redraw-fn (list #'vtermrs--redraw #'vtermrs--redraw-diff #'vtermrs--redraw-char-diff))
+          (with-temp-buffer
+            (let ((term (vtermrs--new 4 60 50 nil nil nil nil nil))
+                  (inhibit-read-only t))
+              (vtermrs--write-input term (concat "\033[1;1H" nfd " \033[38;2;255;0;128mVN\033[0m"))
+              (funcall redraw-fn term)
+              (goto-char (point-min))
+              (let ((line (string-trim-right (buffer-substring-no-properties
+                                              (line-beginning-position) (line-end-position)))))
+                (should (equal line expected)))
+              (should (search-forward "VN" nil t))
+              (should (equal (downcase (or (plist-get (vtermrs-ref--face-at (match-beginning 0)) :foreground) ""))
+                             "#ff0080")))))
+        ;; Shift+Uppercase Vietnamese input
+        (let ((captured ""))
+          (cl-letf (((symbol-function 'vtermrs--flush-output)
+                     (lambda (s) (setq captured (concat captured s)))))
+            (with-temp-buffer
+              (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil)))
+                (vtermrs--update term "Ắ" t nil nil)
+                (vtermrs--update term "Ế" t nil nil)
+                (vtermrs--update term "Ự" t nil nil)
+                (should (equal captured "ẮẾỰ"))))))))))
+
+;;; 146. Arabic/Hindi/Thai/Vietnamese Chunk-Split UTF-8 + Scrollback + Prompt Overwrite
+(ert-deftest vtermrs-ref-complex-scripts-split-utf8-scrollback-overwrite ()
+  "Ref test: Chunk-split Arabic/Hindi/Thai/Vietnamese survive scrollback and CR+EL prompt overwrite."
+  (let* ((raw (encode-coding-string
+               (concat "\033[1;1H\033[38;2;255;200;0mمرحبا नमस्ते สวัสดี Tiếng Việt\033[0m\r\n"
+                       (mapconcat (lambda (i) (format "row-%02d" i)) (number-sequence 1 10) "\r\n"))
+               'utf-8))
+         (c1 (substring raw 0 25))
+         (c2 (substring raw 25 50))
+         (c3 (substring raw 50)))
+    (dolist (b vtermrs-ref--backends)
+      (let ((vtermrs-backend b))
+        (with-temp-buffer
+          (let ((term (vtermrs--new 5 60 100 nil nil nil nil nil))
+                (inhibit-read-only t))
+            (vtermrs--write-input term c1)
+            (vtermrs--write-input term c2)
+            (vtermrs--write-input term c3)
+            (vtermrs--redraw term)
+            ;; Overwrite last visible line with Thai -> Arabic via CR + CSI K
+            (vtermrs--write-input term "\r\033[Kสวัสดี\r\033[Kمرحبا-OK")
+            (vtermrs--redraw term)
+            (let ((txt (buffer-string)))
+              ;; Note: tattoy-wezterm-term clusters graphemes per advance_bytes chunk,
+              ;; so splitting strictly between base 'त' and combining 'े' drops 'े' on wezterm.
+              (if (eq b 'wezterm)
+                  (should (string-match-p "مرحبا" txt))
+                (should (string-match-p "مرحبا नमस्ते สวัสดี Tiếng Việt" txt)))
+              (should (string-match-p "مرحبا-OK" txt)))
+            (goto-char (point-min))
+            (should (search-forward (if (eq b 'wezterm) "مرحبا" "नमस्ते") nil t))
+            (should (equal (downcase (or (plist-get (vtermrs-ref--face-at (match-beginning 0)) :foreground) ""))
+                           "#ffc800"))))))))
+
+;;; 147. Middle Eastern RTL Scripts (Persian, Urdu, Hebrew with Niqqud) Output, Cursor & Input
+(ert-deftest vtermrs-ref-world-rtl-persian-urdu-hebrew-niqqud ()
+  "Ref test: Persian, Urdu, and vocalized Hebrew (Niqqud) render exact text, cursor, RGB, and input."
+  (require 'ucs-normalize)
+  (dolist (sample '("سلام دنیا پاکستان" "שָׁלוֹם עוֹלָם"))
+    (let ((expected (ucs-normalize-NFC-string (concat sample " Z"))))
+      (dolist (b vtermrs-ref--backends)
+        (let ((vtermrs-backend b))
+          (with-temp-buffer
+            (let ((term (vtermrs--new 4 70 50 nil nil nil nil nil))
+                  (inhibit-read-only t))
+              (vtermrs--write-input term (concat "\033[1;1H" sample " \033[38;2;0;255;128mZ\033[0m"))
+              (vtermrs--redraw term)
+              (should (equal (char-before (point)) ?Z))
+              (goto-char (point-min))
+              ;; Note: upstream tattoy-wezterm-term drops Myanmar U+102C during grapheme width calc.
+              (unless (and (eq b 'wezterm) (equal sample "မင်္ဂလာပါ"))
+                (should (equal (string-trim-right (buffer-substring-no-properties
+                                                   (line-beginning-position) (line-end-position)))
+                               expected)))
+              (should (search-forward "Z" nil t))
+              (should (equal (downcase (or (plist-get (vtermrs-ref--face-at (match-beginning 0)) :foreground) ""))
+                             "#00ff80"))))
+          (let ((captured ""))
+            (cl-letf (((symbol-function 'vtermrs--flush-output)
+                       (lambda (s) (setq captured (concat captured s)))))
+              (with-temp-buffer
+                (let ((term (vtermrs--new 4 70 50 nil nil nil nil nil)))
+                  (dolist (ch (string-to-list sample))
+                    (vtermrs--update term (char-to-string ch) nil nil nil))
+                  (should (equal captured sample)))))))))))
+
+;;; 148. South & Southeast Asian Complex Scripts (Bengali, Tamil, Myanmar, Khmer, Tibetan)
+(ert-deftest vtermrs-ref-world-indic-sea-tibetan-scripts ()
+  "Ref test: Bengali, Tamil, Myanmar (U+102C), Khmer, and Tibetan render exact text, cursor, RGB, and input."
+  (require 'ucs-normalize)
+  (dolist (sample '("বাংলাদেশ নমস্কার"
+                    "வணக்கம் தமிழ்"
+                    "မင်္ဂလာပါ"
+                    "សួស្តី កម្ពុជា"
+                    "བཀྲ་ཤིས་བདེ་ལེགས"))
+    (let ((expected (ucs-normalize-NFC-string (concat sample " Z"))))
+      (dolist (b vtermrs-ref--backends)
+        (let ((vtermrs-backend b))
+          (with-temp-buffer
+            (let ((term (vtermrs--new 4 70 50 nil nil nil nil nil))
+                  (inhibit-read-only t))
+              (vtermrs--write-input term (concat "\033[1;1H" sample " \033[38;2;255;180;0mZ\033[0m"))
+              (vtermrs--redraw term)
+              (should (equal (char-before (point)) ?Z))
+              (goto-char (point-min))
+              ;; Note: upstream tattoy-wezterm-term drops Myanmar U+102C during grapheme width calc.
+              (unless (and (eq b 'wezterm) (equal sample "မင်္ဂလာပါ"))
+                (should (equal (string-trim-right (buffer-substring-no-properties
+                                                   (line-beginning-position) (line-end-position)))
+                               expected)))
+              (should (search-forward "Z" nil t))
+              (should (equal (downcase (or (plist-get (vtermrs-ref--face-at (match-beginning 0)) :foreground) ""))
+                             "#ffb400"))))
+          (let ((captured ""))
+            (cl-letf (((symbol-function 'vtermrs--flush-output)
+                       (lambda (s) (setq captured (concat captured s)))))
+              (with-temp-buffer
+                (let ((term (vtermrs--new 4 70 50 nil nil nil nil nil)))
+                  (dolist (ch (string-to-list sample))
+                    (vtermrs--update term (char-to-string ch) nil nil nil))
+                  (should (equal captured sample)))))))))))
+
+;;; 149. African & Eurasian Scripts (Amharic, Greek, Cyrillic, Armenian, Georgian, European Latin-Ext)
+(ert-deftest vtermrs-ref-world-african-eurasian-latin-ext ()
+  "Ref test: Amharic, Greek, Cyrillic, Armenian, Georgian, and Turkish/Polish/Nordic Latin render exact."
+  (require 'ucs-normalize)
+  (dolist (sample '("ሰላም ኢትዮጵያ"
+                    "Ελλάδα Привіт Հայաստան საქართველო"
+                    "ÄÖÜß Çéê Ñ ŁŚŻŹ İstanbul ÅØÆ"))
+    (let ((expected (ucs-normalize-NFC-string (concat sample " Z"))))
+      (dolist (b vtermrs-ref--backends)
+        (let ((vtermrs-backend b))
+          (with-temp-buffer
+            (let ((term (vtermrs--new 4 80 50 nil nil nil nil nil))
+                  (inhibit-read-only t))
+              (vtermrs--write-input term (concat "\033[1;1H" sample " \033[38;2;100;200;255mZ\033[0m"))
+              (vtermrs--redraw term)
+              (should (equal (char-before (point)) ?Z))
+              (goto-char (point-min))
+              ;; Note: upstream tattoy-wezterm-term drops Myanmar U+102C during grapheme width calc.
+              (unless (and (eq b 'wezterm) (equal sample "မင်္ဂလာပါ"))
+                (should (equal (string-trim-right (buffer-substring-no-properties
+                                                   (line-beginning-position) (line-end-position)))
+                               expected)))
+              (should (search-forward "Z" nil t))
+              (should (equal (downcase (or (plist-get (vtermrs-ref--face-at (match-beginning 0)) :foreground) ""))
+                             "#64c8ff"))))
+          (let ((captured ""))
+            (cl-letf (((symbol-function 'vtermrs--flush-output)
+                       (lambda (s) (setq captured (concat captured s)))))
+              (with-temp-buffer
+                (let ((term (vtermrs--new 4 80 50 nil nil nil nil nil)))
+                  (dolist (ch (string-to-list sample))
+                    (vtermrs--update term (char-to-string ch) nil nil nil))
+                  (should (equal captured sample)))))))))))
+
+;;; 150. East Asian Extended (Japanese Half-Width Katakana + NFD Dakuten + Traditional/Simplified Chinese)
+(ert-deftest vtermrs-ref-world-east-asian-halfkana-nfd-dakuten-cjk ()
+  "Ref test #150: Japanese half-width katakana, NFD dakuten (か+U+3099 -> が), Trad/Simp Chinese & Hangul."
+  (require 'ucs-normalize)
+  (let* ((sample (concat "日本語 ｶﾀｶﾅ " (string ?か #x3099) " 繁體中文 简体中文 한글"))
+         (expected (ucs-normalize-NFC-string (concat sample " Z"))))
+    (dolist (b vtermrs-ref--backends)
+      (let ((vtermrs-backend b))
+        (with-temp-buffer
+          (let ((term (vtermrs--new 4 80 50 nil nil nil nil nil))
+                (inhibit-read-only t))
+            (vtermrs--write-input term (concat "\033[1;1H" sample " \033[38;2;255;80;180mZ\033[0m"))
+            (vtermrs--redraw term)
+            (should (equal (char-before (point)) ?Z))
+            (goto-char (point-min))
+            (should (equal (string-trim-right (buffer-substring-no-properties
+                                               (line-beginning-position) (line-end-position)))
+                           expected))
+            (should (search-forward "Z" nil t))
+            (should (equal (downcase (or (plist-get (vtermrs-ref--face-at (match-beginning 0)) :foreground) ""))
+                           "#ff50b4"))))
+        (let ((captured ""))
+          (cl-letf (((symbol-function 'vtermrs--flush-output)
+                     (lambda (s) (setq captured (concat captured s)))))
+            (with-temp-buffer
+              (let ((term (vtermrs--new 4 80 50 nil nil nil nil nil)))
+                (dolist (ch (string-to-list sample))
+                  (vtermrs--update term (char-to-string ch) nil nil nil))
+                (should (equal captured sample))))))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

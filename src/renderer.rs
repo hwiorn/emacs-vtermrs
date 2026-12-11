@@ -414,7 +414,7 @@ impl BatchRenderer {
             let pmax: i64 = env.call("point-max", [])?.into_rust()?;
             env.call("goto-char", [saved_point.clamp(1, pmax).into_lisp(env)?])?;
         } else {
-            self.adjust_cursor(env, cursor)?;
+            self.adjust_cursor(env, backend, cursor)?;
         }
         self.last_cursor = cursor;
 
@@ -937,7 +937,7 @@ impl BatchRenderer {
         }
 
         let cursor = backend.get_cursor();
-        self.adjust_cursor(env, cursor)?;
+        self.adjust_cursor(env, backend, cursor)?;
 
         Ok(())
     }
@@ -1361,13 +1361,47 @@ impl BatchRenderer {
         Ok(())
     }
 
-    fn adjust_cursor(&self, env: &Env, cursor: CursorPos) -> Result<()> {
+    fn adjust_cursor(
+        &self,
+        env: &Env,
+        backend: &dyn VtBackend,
+        cursor: CursorPos,
+    ) -> Result<()> {
         let linenr = self.row_to_linenr(cursor.row as i32);
         self.goto_line(env, linenr)?;
 
         if cursor.col > 0 {
-            // `move-to-column` moves by display columns (handling width-2 CJK/emoji accurately).
-            env.call("move-to-column", [(cursor.col as i64).into_lisp(env)?])?;
+            let row_cells = backend.get_screen_line(cursor.row);
+            let target_col = (cursor.col as usize).min(row_cells.len());
+            let mut char_offset = 0usize;
+            let mut col = 0usize;
+            let mut cell_buf = String::with_capacity(16);
+            while col < target_col {
+                let cell = &row_cells[col];
+                if cell.width == 0 {
+                    col += 1;
+                    continue;
+                }
+                if cell.char_count <= 1 {
+                    char_offset += 1;
+                } else {
+                    cell_buf.clear();
+                    for i in 0..cell.char_count as usize {
+                        let ch = cell.chars[i];
+                        if ch != '\0' {
+                            cell_buf.push(ch);
+                        }
+                    }
+                    char_offset += cell_buf.nfc().count();
+                }
+                col += (cell.width as usize).max(1);
+            }
+            if char_offset > 0 {
+                let line_start: i64 = env.call("point", [])?.into_rust()?;
+                let line_end: i64 = env.call("line-end-position", [])?.into_rust()?;
+                let target_pos = (line_start + char_offset as i64).min(line_end);
+                env.call("goto-char", [target_pos.into_lisp(env)?])?;
+            }
         }
 
         Ok(())
@@ -2201,7 +2235,7 @@ impl BatchRenderer {
         let changed_rows = self.prerender_diff(backend, damage);
 
         if changed_rows.is_empty() {
-            self.adjust_cursor(env, cursor)?;
+            self.adjust_cursor(env, backend, cursor)?;
             return Ok(());
         }
 
@@ -2232,7 +2266,7 @@ impl BatchRenderer {
             }
         }
 
-        self.adjust_cursor(env, cursor)?;
+        self.adjust_cursor(env, backend, cursor)?;
         self.last_cursor = cursor;
 
         Ok(())
@@ -2689,7 +2723,7 @@ impl BatchRenderer {
             self.prev_rows[row as usize] = Some(new_hash);
         }
 
-        self.adjust_cursor(env, cursor)?;
+        self.adjust_cursor(env, backend, cursor)?;
         self.last_cursor = cursor;
 
         Ok(())

@@ -1440,8 +1440,6 @@ With prefix ARG, keep the region without copying."
   (vtermrs--load-module)
   (vtermrs--sync-theme-palette)
   (font-lock-mode -1)
-  (setq-local scroll-conservatively 101)
-  (setq-local scroll-margin 0)
   (buffer-disable-undo)
   (setq buffer-read-only t)
   (setq-local scroll-conservatively 101)
@@ -1449,6 +1447,10 @@ With prefix ARG, keep the region without copying."
   (setq-local hscroll-margin 0)
   (setq-local hscroll-step 1)
   (setq-local truncate-lines t)
+  ;; Keep terminal grid strictly left-aligned for Arabic/Hebrew RTL lines and
+  ;; prevent BiDi Paired Brackets Algorithm from mirroring TUI box brackets.
+  (setq-local bidi-paragraph-direction 'left-to-right)
+  (setq-local bidi-inhibit-bpa t)
   ;; Disable automatic fontification
   (setq-local font-lock-defaults '(nil t))
   ;; Set display table to show space instead of $ for truncated lines
