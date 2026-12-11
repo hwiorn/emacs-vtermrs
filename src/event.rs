@@ -1,12 +1,8 @@
 #![allow(dead_code)]
 
-use crossbeam_channel::{unbounded, Receiver, Sender};
+use crossbeam_channel::{bounded, Receiver, Sender};
 #[cfg(unix)]
-use std::fs::File;
-#[cfg(unix)]
-use std::io::Write;
-#[cfg(unix)]
-pub use std::os::unix::io::{FromRawFd, RawFd};
+pub use std::os::unix::io::RawFd;
 #[cfg(not(unix))]
 pub type RawFd = i32;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -116,38 +112,51 @@ pub enum TermEvent {
     SixelImage(SixelImage),
 }
 
+/// Maximum queued events in EventChannel before excess events are dropped
+/// (prevents unbounded memory growth / OOM when copy-mode pauses draining,
+/// while preserving large legitimate bulk scrollback bursts of 10k+ lines).
+const MAX_EVENT_CHANNEL_CAPACITY: usize = 65_536;
+
 pub struct EventChannel {
     sender: Sender<TermEvent>,
     receiver: Receiver<TermEvent>,
-    signal_pending: AtomicBool,
-    channel_fd: AtomicI32,
+    signal_pending: Arc<AtomicBool>,
+    damage_pending: Arc<AtomicBool>,
+    channel_fd: Arc<AtomicI32>,
 }
 
 impl EventChannel {
     pub fn new() -> Self {
-        let (sender, receiver) = unbounded();
+        let (sender, receiver) = bounded(MAX_EVENT_CHANNEL_CAPACITY);
         Self {
             sender,
             receiver,
-            signal_pending: AtomicBool::new(false),
-            channel_fd: AtomicI32::new(-1),
+            signal_pending: Arc::new(AtomicBool::new(false)),
+            damage_pending: Arc::new(AtomicBool::new(false)),
+            channel_fd: Arc::new(AtomicI32::new(-1)),
         }
     }
 
     pub fn set_channel_fd(&self, fd: RawFd) {
+        #[cfg(unix)]
+        if fd >= 0 {
+            set_fd_nonblocking(fd);
+        }
         self.channel_fd.store(fd, Ordering::Release);
     }
 
     pub fn sender(&self) -> EventSender {
         EventSender {
             sender: self.sender.clone(),
-            signal_pending: &self.signal_pending as *const AtomicBool,
-            channel_fd: &self.channel_fd as *const AtomicI32,
+            signal_pending: Arc::clone(&self.signal_pending),
+            damage_pending: Arc::clone(&self.damage_pending),
+            channel_fd: Arc::clone(&self.channel_fd),
         }
     }
 
     pub fn drain(&self) -> Vec<TermEvent> {
         self.signal_pending.store(false, Ordering::Release);
+        self.damage_pending.store(false, Ordering::Release);
 
         let mut events = Vec::new();
         while let Ok(event) = self.receiver.try_recv() {
@@ -167,34 +176,40 @@ impl Default for EventChannel {
     }
 }
 
+#[derive(Clone)]
 pub struct EventSender {
     sender: Sender<TermEvent>,
-    signal_pending: *const AtomicBool,
-    channel_fd: *const AtomicI32,
+    signal_pending: Arc<AtomicBool>,
+    damage_pending: Arc<AtomicBool>,
+    channel_fd: Arc<AtomicI32>,
 }
-
-unsafe impl Send for EventSender {}
-unsafe impl Sync for EventSender {}
 
 impl EventSender {
     pub fn send(&self, event: TermEvent) {
-        let _ = self.sender.send(event);
-
-        unsafe {
-            let fd = (*self.channel_fd).load(Ordering::Acquire);
-            if fd >= 0 {
-                notify_emacs(fd);
-            }
+        // Coalesce redundant Damage events per drain cycle: backends already
+        // track exact damage bounds in get_damage(), so spamming 10+ Damage
+        // events per line wastes CPU and crowds out scrollback events.
+        if matches!(event, TermEvent::Damage { .. })
+            && self.damage_pending.swap(true, Ordering::AcqRel)
+        {
+            return;
         }
-    }
-}
 
-impl Clone for EventSender {
-    fn clone(&self) -> Self {
-        Self {
-            sender: self.sender.clone(),
-            signal_pending: self.signal_pending,
-            channel_fd: self.channel_fd,
+        // Non-blocking try_send prevents copy-mode pauses or event floods
+        // from ever blocking the producer or growing unboundedly to OOM.
+        let _ = self.sender.try_send(event);
+
+        // Coalesce async pipe notifications to at most 1 byte per drain cycle.
+        // Without this + O_NONBLOCK, >16KB events in one burst fills the OS
+        // pipe buffer and permanently deadlocks Emacs's main thread in write(2).
+        let fd = self.channel_fd.load(Ordering::Acquire);
+        if fd >= 0
+            && self
+                .signal_pending
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            notify_emacs(fd);
         }
     }
 }
@@ -202,23 +217,33 @@ impl Clone for EventSender {
 impl EventSender {
     #[cfg(test)]
     pub fn new_for_test(sender: Sender<TermEvent>) -> Self {
-        use std::sync::atomic::AtomicBool;
-        static TEST_PENDING: AtomicBool = AtomicBool::new(false);
-        static TEST_FD: AtomicI32 = AtomicI32::new(-1);
         Self {
             sender,
-            signal_pending: &TEST_PENDING as *const AtomicBool,
-            channel_fd: &TEST_FD as *const AtomicI32,
+            signal_pending: Arc::new(AtomicBool::new(false)),
+            damage_pending: Arc::new(AtomicBool::new(false)),
+            channel_fd: Arc::new(AtomicI32::new(-1)),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn set_fd_nonblocking(fd: RawFd) {
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 && (flags & libc::O_NONBLOCK) == 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
         }
     }
 }
 
 #[cfg(unix)]
 fn notify_emacs(fd: RawFd) {
-    let mut file = unsafe { File::from_raw_fd(fd) };
-    let _ = file.write_all(&[0u8]);
-    let _ = file.flush();
-    std::mem::forget(file);
+    let byte: u8 = 0;
+    // Non-blocking single-byte wakeup; EAGAIN/EWOULDBLOCK simply means the
+    // pipe already has unread wakeup bytes queued for Emacs.
+    unsafe {
+        let _ = libc::write(fd, &byte as *const u8 as *const libc::c_void, 1);
+    }
 }
 
 #[cfg(not(unix))]
@@ -228,4 +253,54 @@ pub type SharedEventChannel = Arc<EventChannel>;
 
 pub fn create_event_channel() -> SharedEventChannel {
     Arc::new(EventChannel::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_channel_caps_capacity_without_blocking() {
+        let ch = EventChannel::new();
+        let tx = ch.sender();
+        for _ in 0..100_000 {
+            tx.send(TermEvent::Bell);
+        }
+        let drained = ch.drain();
+        assert_eq!(drained.len(), MAX_EVENT_CHANNEL_CAPACITY);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn async_pipe_burst_coalesces_to_one_byte_and_never_deadlocks() {
+        let mut fds = [-1i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let read_fd = fds[0];
+        let write_fd = fds[1];
+
+        let ch = EventChannel::new();
+        ch.set_channel_fd(write_fd);
+        let tx = ch.sender();
+
+        // 100,000 events far exceeds macOS 16KB / Linux 64KB pipe buffers;
+        // must coalesce to 1 wakeup byte and never block.
+        for _ in 0..100_000 {
+            tx.send(TermEvent::Bell);
+        }
+
+        let mut buf = [0u8; 64];
+        set_fd_nonblocking(read_fd);
+        let n = unsafe { libc::read(read_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        assert_eq!(n, 1, "expected exactly 1 coalesced wakeup byte");
+
+        let _ = ch.drain();
+        tx.send(TermEvent::Bell);
+        let n2 = unsafe { libc::read(read_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        assert_eq!(n2, 1, "expected fresh wakeup byte after drain");
+
+        unsafe {
+            libc::close(read_fd);
+            libc::close(write_fd);
+        }
+    }
 }

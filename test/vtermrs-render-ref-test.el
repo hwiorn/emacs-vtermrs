@@ -4385,5 +4385,60 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
           (should (string-match-p "NEW_TOP_LINE" txt))
           (should (string-match-p "B3" txt)))))))
 
+;;; ============================================================
+;;; Wave 26: Async Pipe Self-Deadlock & Copy-Mode Channel Flood Defenses (#219-#220)
+;;; ============================================================
+
+;;; 219. Freeze/OOM Defense: Copy-Mode Pause Under 20,000-Event Burst Never Freezes
+(ert-deftest vtermrs-ref-freeze-defense-copy-mode-burst-channel-cap ()
+  "Ref test: 20,000 events while paused in copy-mode are bounded and resume cleanly."
+  (let ((vtermrs-backend 'libvtermrs)
+        (t0 (float-time)))
+    (with-temp-buffer
+      (let ((vtermrs--term (vtermrs--new 6 40 200 nil nil nil nil nil))
+            (vtermrs-copy-mode t)
+            (vtermrs--render-pending t)
+            (vtermrs-render-method 'row-diff)
+            (inhibit-read-only t))
+        ;; Burst 20,000 BELs + 500 lines while paused in copy-mode
+        (vtermrs--write-input
+         vtermrs--term
+         (concat (make-string 20000 ?\a)
+                 (mapconcat (lambda (i) (format "COPY_BURST_%04d\r\n" i))
+                            (number-sequence 1 500) "")
+                 "COPY_RESUME_FINAL"))
+        ;; Exit copy-mode and render
+        (setq vtermrs-copy-mode nil)
+        (cl-letf (((symbol-function 'ding) (lambda (&rest _) nil)))
+          (vtermrs--do-render))
+        (should (< (- (float-time) t0) 1.5))
+        (should (string-match-p "COPY_RESUME_FINAL" (buffer-string)))))))
+
+;;; 220. Deadlock Defense: Async Pipe Channel Never Deadlocks on >16KB Event Burst
+(ert-deftest vtermrs-ref-freeze-defense-async-pipe-burst-no-deadlock ()
+  "Ref test: Async pipe channel coalesces notifications and never deadlocks on 25,000 events."
+  (when (fboundp 'vtermrs--setup-async-channel)
+    (let ((vtermrs-backend 'libvtermrs)
+          (vtermrs-use-async-channel t)
+          (t0 (float-time)))
+      (with-temp-buffer
+        (let ((vtermrs--term (vtermrs--new 6 40 200 nil nil nil nil nil))
+              (vtermrs--pipe-process nil)
+              (vtermrs--render-timer nil)
+              (inhibit-read-only t))
+          (unwind-protect
+              (progn
+                (vtermrs--setup-async-channel)
+                ;; 25,000 BEL events exceeds macOS 16KB pipe buffer if uncoalesced/blocking
+                (vtermrs--write-input
+                 vtermrs--term
+                 (concat (make-string 25000 ?\a) "PIPE_ALIVE_OK"))
+                (vtermrs--redraw-diff vtermrs--term)
+                (should (< (- (float-time) t0) 1.5))
+                (should (string-match-p "PIPE_ALIVE_OK" (buffer-string))))
+            (vtermrs--cancel-render-timer)
+            (when (and vtermrs--pipe-process (process-live-p vtermrs--pipe-process))
+              (delete-process vtermrs--pipe-process))))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

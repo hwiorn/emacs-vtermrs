@@ -1035,6 +1035,13 @@ Returns non-nil if successful."
               ('normal (vtermrs--redraw vtermrs--term))
               ('row-diff (vtermrs--redraw-diff vtermrs--term))
               ('char-diff (vtermrs--redraw-char-diff vtermrs--term))))
+      ;; Keep non-selected split windows synced to live cursor point so
+      ;; erase-buffer/resize never strands them at point-min or blank space.
+      (unless (eq render-result 'sync-pending)
+        (let ((pt (point)))
+          (dolist (win (get-buffer-window-list (current-buffer) nil t))
+            (unless (eq win (selected-window))
+              (set-window-point win pt)))))
       ;; If DEC 2026 synchronized output deferred rendering, schedule a bounded
       ;; retry so an unclosed CSI ? 2026 h can never freeze or blank the screen.
       (when (eq render-result 'sync-pending)
