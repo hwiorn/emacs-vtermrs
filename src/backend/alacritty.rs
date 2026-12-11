@@ -188,7 +188,7 @@ mod imp {
             if flags.is_empty() && cell.zerowidth().is_none() {
                 let mut chars = ['\0'; 6];
                 let char_count = if cell.c != '\0' {
-                    chars[0] = cell.c;
+                    chars[0] = if cell.c == '\t' { ' ' } else { cell.c };
                     1
                 } else {
                     0
@@ -219,7 +219,7 @@ mod imp {
             };
 
             if width > 0 {
-                let c = cell.c;
+                let c = if cell.c == '\t' { ' ' } else { cell.c };
                 if c != '\0' {
                     chars[0] = c;
                     char_count = 1;

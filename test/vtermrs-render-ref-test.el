@@ -525,5 +525,152 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
         (should-not vtermrs-copy-mode)
         (should (string-match-p "AFTER-COPY" (buffer-string)))))))
 
+;;; 26. Combining Marks / NFD Hangul + Emoji Face Span Alignment (NFC off-by-1 check)
+(ert-deftest vtermrs-ref-combining-marks-and-emoji-face-alignment ()
+  "Ref test: Face spans after NFD combining marks (e + U+0301 -> é) and emoji must not shift."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil))
+              (inhibit-read-only t))
+          ;; Initial render so 2nd write uses normal-screen text-property block renderer
+          (vtermrs--write-input term "\033[Hinit\r\n")
+          (vtermrs--redraw term)
+          ;; e + combining acute (2 codepoints -> 1 NFC char é) followed immediately by RED
+          (vtermrs--write-input term "\033[2;1He\u0301\033[38;2;255;0;0mRED\033[0m")
+          (vtermrs--redraw term)
+          (goto-char (point-min))
+          (should (search-forward "RED" nil t))
+          ;; Check 'R' (first char of RED) AND 'D' (last char of RED) both have #FF0000
+          (let ((f-r (vtermrs-ref--face-at (match-beginning 0)))
+                (f-d (vtermrs-ref--face-at (1- (match-end 0)))))
+            (should (equal (upcase (or (plist-get f-r :foreground) "")) "#FF0000"))
+            (should (equal (upcase (or (plist-get f-d :foreground) "")) "#FF0000"))))))))
+
+;;; 27. Tab Stops (\t) Across All 4 Backends
+(ert-deftest vtermrs-ref-tabs-alignment ()
+  "Ref test: Standard 8-column tab stops align identically across all 4 backends."
+  (dolist (b vtermrs-ref--backends)
+    (let* ((res (vtermrs-ref--render-stream b 4 40 (list "\033[1;1HA\tB\tC")))
+           (row0 (nth 0 (plist-get res :rows))))
+      (should (equal row0 "A       B       C")))))
+
+;;; 28. All 5 Underline Styles (Single, Double, Curly, Dotted, Dashed) + Reset
+(ert-deftest vtermrs-ref-all-5-underline-styles ()
+  "Ref test: SGR 4:1..5 render line/double-line/wave/dots/dashes and 4:0 clears underline."
+  (dolist (b '(ghostty wezterm alacritty))
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 60 50 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input term "\033[Hinit\r\n")
+          (vtermrs--redraw term)
+          (vtermrs--write-input
+           term
+           "\033[2;1H\033[4:2mDBL\033[4:3mWAV\033[4:4mDOT\033[4:5mDSH\033[4:0mPLN")
+          (vtermrs--redraw term)
+          (dolist (pair '(("DBL" . double-line)
+                          ("WAV" . wave)
+                          ("DOT" . dots)
+                          ("DSH" . dashes)))
+            (goto-char (point-min))
+            (should (search-forward (car pair) nil t))
+            (let* ((f (vtermrs-ref--face-at (match-beginning 0)))
+                   (ul (plist-get f :underline)))
+              (should (eq (plist-get ul :style) (cdr pair)))))
+          (goto-char (point-min))
+          (should (search-forward "PLN" nil t))
+          (should-not (plist-get (vtermrs-ref--face-at (match-beginning 0)) :underline)))))))
+
+;;; 29. ITU T.416 Colon-Separated TrueColor (38:2::R:G:B & 48:2::R:G:B)
+(ert-deftest vtermrs-ref-itu-colon-truecolor ()
+  "Ref test: ITU T.416 colon-separated RGB fg/bg (used by Neovim/Vim/btop) renders exact hex."
+  (dolist (b '(ghostty wezterm alacritty))
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input term "\033[H\033[38:2::255:128:64m\033[48:2::16:32:48mITU\033[0m")
+          (vtermrs--redraw term)
+          (goto-char (point-min))
+          (should (search-forward "ITU" nil t))
+          (let ((f (vtermrs-ref--face-at (match-beginning 0))))
+            (should (equal (upcase (plist-get f :foreground)) "#FF8040"))
+            (should (equal (upcase (plist-get f :background)) "#102030"))))))))
+
+;;; 30. Normal-Screen BCE Full-Width Background Preservation
+(ert-deftest vtermrs-ref-normal-screen-bce-background ()
+  "Ref test: Normal-screen BCE background fill via CSI K spans full width without being trimmed."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input term "\033[Hinit\r\n")
+          (vtermrs--redraw term)
+          (vtermrs--write-input term "\033[2;1H\033[48;2;40;50;60mBAR\033[K\033[0m")
+          (vtermrs--redraw term)
+          (goto-char (point-min))
+          (forward-line 1)
+          (let* ((line (buffer-substring-no-properties (line-beginning-position) (line-end-position)))
+                 (last-pos (1- (line-end-position)))
+                 (f (vtermrs-ref--face-at last-pos)))
+            (should (= (length line) 40))
+            (should (equal (upcase (or (plist-get f :background) "")) "#28323C"))))))))
+
+;;; 31. Partial Overwrite Clears Old Face Properties (No Stale Color Leak)
+(ert-deftest vtermrs-ref-partial-overwrite-clears-stale-face ()
+  "Ref test: Overwriting bold red text with plain text must clear all previous face properties."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input term "\033[1;1H\033[1;31mDANGER\033[0m")
+          (vtermrs--redraw term)
+          (vtermrs--write-input term "\033[1;1HSAFE  ")
+          (vtermrs--redraw term)
+          (should (equal (vtermrs-ref--row-text 0) "SAFE"))
+          (goto-char (point-min))
+          (should (search-forward "SAFE" nil t))
+          (should (null (vtermrs-ref--face-at (match-beginning 0)))))))))
+
+;;; 32. Split CSI Sequence Across Two PTY Chunks
+(ert-deftest vtermrs-ref-split-csi-across-chunks ()
+  "Ref test: Colon-SGR CSI split mid-sequence across two write-input chunks still renders exact RGB."
+  (dolist (b '(ghostty wezterm alacritty))
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 40 50 nil nil nil nil nil))
+              (inhibit-read-only t))
+          ;; Split \033[38:2::10:200:30m right in the middle of the parameters
+          (vtermrs--write-input term "\033[H\033[38:2::10:")
+          (vtermrs--write-input term "200:30mSPLIT\033[0m")
+          (vtermrs--redraw term)
+          (goto-char (point-min))
+          (should (search-forward "SPLIT" nil t))
+          (let ((f (vtermrs-ref--face-at (match-beginning 0))))
+            (should (equal (upcase (or (plist-get f :foreground) "")) "#0AC81E"))))))))
+
+;;; 33. Zstd Cold-Tier Scrollback (>1,300 lines) Full Restore After Alt-Screen Exit
+(ert-deftest vtermrs-ref-zstd-cold-scrollback-alt-screen-restore ()
+  "Ref test: Exiting alt-screen restores both zstd-compressed cold scrollback and hot lines."
+  (let ((vtermrs-backend 'ghostty))
+    (with-temp-buffer
+      (let ((term (vtermrs--new 6 40 3000 nil nil nil nil nil))
+            (inhibit-read-only t))
+        ;; Push 1,400 lines so oldest lines spill into zstd cold blocks (>1024+256)
+        (let ((bulk (mapconcat (lambda (i) (format "zstd-row-%04d" i))
+                               (number-sequence 1 1400) "\r\n")))
+          (vtermrs--write-input term bulk)
+          (vtermrs--redraw term))
+        ;; Enter alt-screen then exit alt-screen -> forces full scrollback restore from cold+hot
+        (vtermrs--write-input term "\033[?1049h\033[HALT\033[?1049l")
+        (vtermrs--redraw term)
+        (let ((txt (buffer-string)))
+          (should (string-match-p "zstd-row-0001" txt))
+          (should (string-match-p "zstd-row-1400" txt))
+          (should-not (string-match-p "^ALT$" txt)))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

@@ -768,13 +768,22 @@ impl BatchRenderer {
                 if cell.char_count == 0 {
                     line_text.push(' ');
                     char_pos += 1;
+                } else if cell.char_count == 1 {
+                    let ch = cell.chars[0];
+                    if ch != '\0' {
+                        line_text.push(ch);
+                        char_pos += 1;
+                    }
                 } else {
-                    for i in 0..cell.char_count as usize {
-                        let ch = cell.chars[i];
-                        if ch != '\0' {
-                            line_text.push(ch);
-                            char_pos += 1;
-                        }
+                    let count = (cell.char_count as usize).min(cell.chars.len());
+                    for ch in cell.chars[..count]
+                        .iter()
+                        .copied()
+                        .filter(|&c| c != '\0')
+                        .nfc()
+                    {
+                        line_text.push(ch);
+                        char_pos += 1;
                     }
                 }
                 col += 1;
@@ -1689,8 +1698,8 @@ impl BatchRenderer {
                 UnderlineStyle::Single => "line",
                 UnderlineStyle::Double => "double-line",
                 UnderlineStyle::Curly => "wave",
-                UnderlineStyle::Dotted => "dotted",
-                UnderlineStyle::Dashed => "dashed",
+                UnderlineStyle::Dotted => "dots",
+                UnderlineStyle::Dashed => "dashes",
             };
 
             match (style_str, underline_color) {
@@ -1818,12 +1827,21 @@ impl BatchRenderer {
             if cell.char_count == 0 {
                 content.push(' ');
                 char_pos += 1;
+            } else if cell.char_count == 1 {
+                if cell.chars[0] != '\0' {
+                    content.push(cell.chars[0]);
+                    char_pos += 1;
+                }
             } else {
-                for i in 0..cell.char_count as usize {
-                    if cell.chars[i] != '\0' {
-                        content.push(cell.chars[i]);
-                        char_pos += 1;
-                    }
+                let count = (cell.char_count as usize).min(cell.chars.len());
+                for ch in cell.chars[..count]
+                    .iter()
+                    .copied()
+                    .filter(|&c| c != '\0')
+                    .nfc()
+                {
+                    content.push(ch);
+                    char_pos += 1;
                 }
             }
 
