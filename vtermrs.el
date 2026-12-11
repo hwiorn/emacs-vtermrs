@@ -1092,7 +1092,7 @@ Returns non-nil if successful."
 
 (defun vtermrs--filter (process input)
   "Process filter for vtermrs."
-  (when-let ((buf (process-buffer process)))
+  (when-let* ((buf (process-buffer process)))
     (when (buffer-live-p buf)
       (with-current-buffer buf
         (when vtermrs--term
@@ -1224,7 +1224,7 @@ Returns a list like: ((\"m\" shift meta ctrl))."
          (ctrl (memq 'control modifiers))
          (raw-key (event-basic-type event))
          keys)
-    (when-let ((key (key-description (vector raw-key))))
+    (when-let* ((key (key-description (vector raw-key))))
       (when (and (not (symbolp event)) shift (not meta) (not ctrl))
         (setq key (upcase key)))
       (setq keys (list (list key shift meta ctrl))))
@@ -2195,7 +2195,7 @@ SESSION-NAME optionally specifies which session to attach to."
 (defun vtermrs--tramp-sentinel (proc event)
   "Sentinel for TRAMP server connection.
 PROC is the network process, EVENT describes what happened."
-  (when-let ((buf (process-buffer proc)))
+  (when-let* ((buf (process-buffer proc)))
     (when (buffer-live-p buf)
       (with-current-buffer buf
         (message "vtermrs: Remote server connection %s" (string-trim event))
@@ -2344,9 +2344,9 @@ Handles both old format (fg/bg/attrs) and new compact format (f/b/a)."
         (bg (or (cdr (assoc 'b cell)) (cdr (assoc 'bg cell))))
         (attrs (or (cdr (assoc 'a cell)) (cdr (assoc 'attrs cell))))
         (face-props nil))
-    (when-let ((fg-spec (vtermrs--server-color-to-face-spec fg :foreground)))
+    (when-let* ((fg-spec (vtermrs--server-color-to-face-spec fg :foreground)))
       (push fg-spec face-props))
-    (when-let ((bg-spec (vtermrs--server-color-to-face-spec bg :background)))
+    (when-let* ((bg-spec (vtermrs--server-color-to-face-spec bg :background)))
       (push bg-spec face-props))
     (when (eq (or (cdr (assoc 'B attrs)) (cdr (assoc 'bold attrs))) t)
       (push '(:weight bold) face-props))
@@ -2487,7 +2487,7 @@ Supports diff-based updates: only changed rows are sent."
 (defun vtermrs--server-sentinel (proc event)
   "Sentinel for server connection.
 PROC is the network process, EVENT describes what happened."
-  (when-let ((buf (process-buffer proc)))
+  (when-let* ((buf (process-buffer proc)))
     (when (buffer-live-p buf)
       (with-current-buffer buf
         (message "vtermrs: Server connection %s" (string-trim event))
@@ -2930,22 +2930,26 @@ This is the reverse of move-screen-to-scrollback."
 (defun vtermrs--handle-clipboard-set (selection data)
   "Handle clipboard set event for SELECTION with DATA."
   (when vtermrs-enable-osc52-clipboard
-    (pcase selection
-      ('clipboard (gui-set-selection 'CLIPBOARD data))
-      ('primary (gui-set-selection 'PRIMARY data))
-      ('both
-       (gui-set-selection 'CLIPBOARD data)
-       (gui-set-selection 'PRIMARY data)))
+    (when (display-graphic-p)
+      (ignore-errors
+        (pcase selection
+          ('clipboard (gui-set-selection 'CLIPBOARD data))
+          ('primary (gui-set-selection 'PRIMARY data))
+          ('both
+           (gui-set-selection 'CLIPBOARD data)
+           (gui-set-selection 'PRIMARY data)))))
     (kill-new data)))
 
 (defun vtermrs--handle-clipboard-query (selection)
   "Handle clipboard query event for SELECTION.
 Sends the clipboard content back to the terminal."
   (when (and vtermrs-enable-osc52-clipboard vtermrs--term vtermrs--process)
-    (let* ((data (pcase selection
-                   ('clipboard (gui-get-selection 'CLIPBOARD 'UTF8_STRING))
-                   ('primary (gui-get-selection 'PRIMARY 'UTF8_STRING))
-                   (_ (car kill-ring))))
+    (let* ((data (or (when (display-graphic-p)
+                       (ignore-errors
+                         (pcase selection
+                           ('clipboard (gui-get-selection 'CLIPBOARD 'UTF8_STRING))
+                           ('primary (gui-get-selection 'PRIMARY 'UTF8_STRING)))))
+                     (car kill-ring)))
            (response (when data
                        (vtermrs--encode-clipboard-response
                         vtermrs--term

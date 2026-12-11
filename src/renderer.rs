@@ -398,6 +398,15 @@ impl BatchRenderer {
             let new_lines = self.sb_pending;
             let sb_len = scrollback.len();
 
+            let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
+            let mut user_scrolled_up = false;
+            if win.is_not_nil() && self.sb_current > 0 {
+                let win_start: i64 = env.call("window-start", [win])?.into_rust()?;
+                self.goto_line(env, self.sb_current + 1)?;
+                let screen_start_before: i64 = env.call("point", [])?.into_rust()?;
+                user_scrolled_up = win_start < screen_start_before;
+            }
+
             let insert_line = self.sb_current + 1;
             self.goto_line(env, insert_line)?;
 
@@ -445,12 +454,11 @@ impl BatchRenderer {
             };
             self.refresh_damaged_screen_rows(env, backend, &full_screen_damage, height, cols)?;
 
-            let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
-            if win.is_not_nil() {
+            if win.is_not_nil() && !user_scrolled_up {
                 let screen_start_line = self.sb_current + 1;
                 self.goto_line(env, screen_start_line)?;
                 let screen_start_pos = env.call("point", [])?;
-                env.call("set-window-start", [win, screen_start_pos])?;
+                env.call("set-window-start", [win, screen_start_pos, env.intern("t")?])?;
             }
         }
         Ok(())

@@ -487,5 +487,17 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
             (should (string-suffix-p "/" default-directory))))
       (delete-directory base t))))
 
+;;; 24. OSC 52 Clipboard Safe in Non-GUI / TTY Emacs (-nw)
+(ert-deftest vtermrs-ref-osc52-clipboard-safe-in-tty-emacs ()
+  "Ref test: OSC 52 clipboard set must not error in TTY Emacs and must populate `kill-ring'."
+  (let ((vtermrs-enable-osc52-clipboard t)
+        (interprogram-cut-function nil)
+        (kill-ring nil))
+    (cl-letf (((symbol-function 'display-graphic-p) (lambda (&optional _d) nil))
+              ((symbol-function 'gui-set-selection)
+               (lambda (&rest _) (error "gui-set-selection must not be called in TTY"))))
+      (vtermrs--handle-clipboard-set 'clipboard "한글 클립보드 OK")
+      (should (equal (car kill-ring) "한글 클립보드 OK")))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

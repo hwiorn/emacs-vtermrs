@@ -1,5 +1,6 @@
+;;; vtermrs-compat.el --- vterm.el compatibility layer -*- lexical-binding: t; -*-
 
-;; Author: emacs-vtermrs contributors
+;; Author: Tim Lee <hwiorn@gmail.com>
 ;; Version: 0.1.0
 ;; Package-Requires: ((emacs "27.1") (vtermrs "0.1.0"))
 ;; Keywords: terminals
