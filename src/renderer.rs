@@ -963,7 +963,7 @@ impl BatchRenderer {
     }
 
     /// Batch pre-rendering for alt screen: 3 + N funcalls (vs ~96 for row-by-row)
-    pub fn apply_prerendered_frame(&self, env: &Env, backend: &dyn VtBackend) -> Result<()> {
+    pub fn apply_prerendered_frame(&mut self, env: &Env, backend: &dyn VtBackend) -> Result<()> {
         let frame = self.prerender_frame(backend);
 
         env.call("erase-buffer", [])?;
@@ -1477,7 +1477,7 @@ impl BatchRenderer {
     }
 
     fn adjust_cursor(
-        &self,
+        &mut self,
         env: &Env,
         backend: &dyn VtBackend,
         cursor: CursorPos,
@@ -1514,7 +1514,19 @@ impl BatchRenderer {
             if char_offset > 0 {
                 let line_start: i64 = env.call("point", [])?.into_rust()?;
                 let line_end: i64 = env.call("line-end-position", [])?.into_rust()?;
-                let target_pos = (line_start + char_offset as i64).min(line_end);
+                let line_len = (line_end - line_start).max(0) as usize;
+                if char_offset > line_len {
+                    // Pad trailing spaces on the cursor row when diff renderers trimmed
+                    // them so cursor stays at the exact column (e.g. "ls " or indented empty lines).
+                    let pad = char_offset - line_len;
+                    let pad_str = " ".repeat(pad);
+                    env.call("goto-char", [line_end.into_lisp(env)?])?;
+                    env.call("insert", [pad_str.as_str().into_lisp(env)?])?;
+                    if let Some(Some(prev)) = self.prev_rows.get_mut(cursor.row as usize) {
+                        prev.content.push_str(&pad_str);
+                    }
+                }
+                let target_pos = line_start + char_offset as i64;
                 env.call("goto-char", [target_pos.into_lisp(env)?])?;
             }
         }

@@ -5848,5 +5848,57 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
               (should-not (string-match-p "OLD_01" txt))
               (should (string-match-p "KEEP_LIVE" txt)))))))))
 
+;;; ============================================================
+;;; Wave 44 (Goal Cursor Accuracy): Empty-Line & Trailing-Space Cursor in Diff Renderers (#286-#288)
+;;; ============================================================
+
+;;; 286. Cursor Accuracy: Indented Empty Line (\033[2;16H) Across All 3 Renderers
+(ert-deftest vtermrs-ref-cursor-column-on-empty-line-3renderers ()
+  "Ref test: Cursor placed at col 16 on an empty row lands at exact column 15 in normal, row-diff, and char-diff."
+  (dolist (m '(normal row-diff char-diff))
+    (let ((vtermrs-backend 'libvtermrs))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 30 20 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input term "HEADER\033[2;16H")
+          (pcase m
+            ('normal (vtermrs--redraw term))
+            ('row-diff (vtermrs--redraw-diff term))
+            ('char-diff (vtermrs--redraw-char-diff term)))
+          (should (= (line-number-at-pos (point)) 2))
+          (should (= (current-column) 15)))))))
+
+;;; 287. Cursor Accuracy: Trailing Space at Prompt ("ls ") + Follow-Up Typing in Diff Renderers
+(ert-deftest vtermrs-ref-cursor-after-trailing-space-and-followup-typing ()
+  "Ref test: Typing trailing space keeps cursor after space and subsequent char-diff typing stays exact."
+  (dolist (diff-fn '(vtermrs--redraw-diff vtermrs--redraw-char-diff))
+    (let ((vtermrs-backend 'libvtermrs))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 30 20 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input term "$ ls ")
+          (funcall diff-fn term)
+          (should (= (current-column) 5))
+          (vtermrs--write-input term "-la")
+          (funcall diff-fn term)
+          (should (= (current-column) 8))
+          (should (equal (string-trim-right (car (split-string (buffer-string) "\n")))
+                         "$ ls -la")))))))
+
+;;; 288. Cursor Accuracy: Trailing Spaces After Korean Wide Chars ("한글  ") Across All 3 Renderers
+(ert-deftest vtermrs-ref-cursor-after-korean-and-trailing-spaces-3renderers ()
+  "Ref test: Cursor after 2 Korean chars + 2 spaces lands at display column 6 across all 3 renderers."
+  (dolist (m '(normal row-diff char-diff))
+    (let ((vtermrs-backend 'libvtermrs))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 4 30 20 nil nil nil nil nil))
+              (inhibit-read-only t))
+          (vtermrs--write-input term "한글  ")
+          (pcase m
+            ('normal (vtermrs--redraw term))
+            ('row-diff (vtermrs--redraw-diff term))
+            ('char-diff (vtermrs--redraw-char-diff term)))
+          (should (= (current-column) 6)))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here
