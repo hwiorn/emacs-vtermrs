@@ -1152,45 +1152,96 @@ and never calls `(window-end win t)' to avoid forcing C redisplay stalls."
 
 (defun vtermrs--key-to-bytes (key &optional shift meta ctrl)
   "Convert KEY with modifiers to terminal byte sequence.
+Supports xterm modifier encoding (Shift/Meta/Ctrl) for arrows, Home/End,
+PageUp/PageDown, Insert/Delete, F1..F12, Ctrl+Meta, Meta+RET/DEL, and
+Ctrl+punctuation (@ [ \\ ] ^ _ ?).
 Returns a string suitable for sending to the terminal."
-  (let ((result nil))
+  (let ((mod (+ 1 (if shift 1 0) (if meta 2 0) (if ctrl 4 0)))
+        (result nil))
     (cond
      ;; Special keys (support both Emacs angle-bracket names and short names)
-     ((member key '("RET" "<return>")) (setq result "\r"))
-     ((member key '("TAB" "<tab>")) (setq result (if shift "\e[Z" "\t")))
-     ((member key '("<backtab>" "<iso-lefttab>")) (setq result "\e[Z"))
-     ((member key '("ESC" "<escape>")) (setq result "\e"))
-     ((member key '("DEL" "backspace" "<backspace>")) (setq result "\177"))
-     ((string= key "SPC") (setq result (if ctrl "\0" " ")))
-     ;; Arrow & navigation keys
-     ((member key '("up" "<up>")) (setq result "\e[A"))
-     ((member key '("down" "<down>")) (setq result "\e[B"))
-     ((member key '("right" "<right>")) (setq result "\e[C"))
-     ((member key '("left" "<left>")) (setq result "\e[D"))
-     ((member key '("home" "<home>")) (setq result "\e[H"))
-     ((member key '("end" "<end>")) (setq result "\e[F"))
-     ((member key '("prior" "<prior>")) (setq result "\e[5~"))  ; Page Up
-     ((member key '("next" "<next>")) (setq result "\e[6~"))   ; Page Down
-     ((member key '("insert" "<insert>")) (setq result "\e[2~"))
-     ((member key '("delete" "<delete>")) (setq result "\e[3~"))
-     ;; Function keys (f1..f12 or <f1>..<f12>)
+     ((member key '("RET" "<return>"))
+      (setq result (if meta "\e\r" "\r")))
+     ((member key '("TAB" "<tab>"))
+      (setq result (cond (shift "\e[Z") (meta "\e\t") (t "\t"))))
+     ((member key '("<backtab>" "<iso-lefttab>"))
+      (setq result "\e[Z"))
+     ((member key '("ESC" "<escape>"))
+      (setq result (if meta "\e\e" "\e")))
+     ((member key '("DEL" "backspace" "<backspace>"))
+      (setq result (cond
+                    ((and meta ctrl) "\e\x08")
+                    (meta "\e\177")
+                    (ctrl "\x08")
+                    (t "\177"))))
+     ((string= key "SPC")
+      (setq result (cond
+                    ((and meta ctrl) "\e\0")
+                    (ctrl "\0")
+                    (meta "\e ")
+                    (t " "))))
+     ;; Arrow & Home/End keys (xterm CSI 1;<mod><letter> when modified)
+     ((member key '("up" "<up>"))
+      (setq result (if (> mod 1) (format "\e[1;%dA" mod) "\e[A")))
+     ((member key '("down" "<down>"))
+      (setq result (if (> mod 1) (format "\e[1;%dB" mod) "\e[B")))
+     ((member key '("right" "<right>"))
+      (setq result (if (> mod 1) (format "\e[1;%dC" mod) "\e[C")))
+     ((member key '("left" "<left>"))
+      (setq result (if (> mod 1) (format "\e[1;%dD" mod) "\e[D")))
+     ((member key '("home" "<home>"))
+      (setq result (if (> mod 1) (format "\e[1;%dH" mod) "\e[H")))
+     ((member key '("end" "<end>"))
+      (setq result (if (> mod 1) (format "\e[1;%dF" mod) "\e[F")))
+     ;; Tilde navigation keys (xterm CSI <code>;<mod>~ when modified)
+     ((member key '("prior" "<prior>"))
+      (setq result (if (> mod 1) (format "\e[5;%d~" mod) "\e[5~")))
+     ((member key '("next" "<next>"))
+      (setq result (if (> mod 1) (format "\e[6;%d~" mod) "\e[6~")))
+     ((member key '("insert" "<insert>"))
+      (setq result (if (> mod 1) (format "\e[2;%d~" mod) "\e[2~")))
+     ((member key '("delete" "<delete>"))
+      (setq result (if (> mod 1) (format "\e[3;%d~" mod) "\e[3~")))
+     ;; Function keys (f1..f12 or <f1>..<f12>) with xterm modifier support
      ((string-match "^<?f\\([0-9]+\\)>?$" key)
       (let ((n (string-to-number (match-string 1 key))))
-        (setq result (pcase n
-                       (1 "\eOP") (2 "\eOQ") (3 "\eOR") (4 "\eOS")
-                       (5 "\e[15~") (6 "\e[17~") (7 "\e[18~") (8 "\e[19~")
-                       (9 "\e[20~") (10 "\e[21~") (11 "\e[23~") (12 "\e[24~")
-                       (_ nil)))))
+        (setq result
+              (pcase n
+                (1 (if (> mod 1) (format "\e[1;%dP" mod) "\eOP"))
+                (2 (if (> mod 1) (format "\e[1;%dQ" mod) "\eOQ"))
+                (3 (if (> mod 1) (format "\e[1;%dR" mod) "\eOR"))
+                (4 (if (> mod 1) (format "\e[1;%dS" mod) "\eOS"))
+                (5 (if (> mod 1) (format "\e[15;%d~" mod) "\e[15~"))
+                (6 (if (> mod 1) (format "\e[17;%d~" mod) "\e[17~"))
+                (7 (if (> mod 1) (format "\e[18;%d~" mod) "\e[18~"))
+                (8 (if (> mod 1) (format "\e[19;%d~" mod) "\e[19~"))
+                (9 (if (> mod 1) (format "\e[20;%d~" mod) "\e[20~"))
+                (10 (if (> mod 1) (format "\e[21;%d~" mod) "\e[21~"))
+                (11 (if (> mod 1) (format "\e[23;%d~" mod) "\e[23~"))
+                (12 (if (> mod 1) (format "\e[24;%d~" mod) "\e[24~"))
+                (_ nil)))))
      ;; Single character
      ((= (length key) 1)
       (let ((char (aref key 0)))
         (cond
-         ;; Ctrl modifier
+         ;; Ctrl (and optional Meta) modifier
          (ctrl
-          (if (and (>= char ?a) (<= char ?z))
-              (setq result (string (- char 96)))  ; Ctrl-a = 1, etc.
-            (if (and (>= char ?A) (<= char ?Z))
-                (setq result (string (- char 64))))))
+          (let ((ctrl-byte
+                 (cond
+                  ((and (>= char ?a) (<= char ?z)) (- char 96))
+                  ((and (>= char ?A) (<= char ?Z)) (- char 64))
+                  ((= char ?@) 0)
+                  ((= char ?\[) 27)
+                  ((= char ?\\) 28)
+                  ((= char ?\]) 29)
+                  ((= char ?^) 30)
+                  ((= char ?_) 31)
+                  ((= char ??) 127)
+                  (t nil))))
+            (when ctrl-byte
+              (setq result (if meta
+                               (concat "\e" (string ctrl-byte))
+                             (string ctrl-byte))))))
          ;; Meta modifier
          (meta
           (setq result (concat "\e" key)))
@@ -2694,6 +2745,11 @@ DATA can be a string or a list of bytes."
   (vtermrs--teardown-virtual-scrollback)
   (vtermrs--cleanup-temp-images)
   
+  ;; Always close any live server socket connection to prevent FD/thread leaks
+  (when (and vtermrs--server-process (process-live-p vtermrs--server-process))
+    (delete-process vtermrs--server-process)
+    (setq vtermrs--server-process nil))
+
   (cond
    ;; Session management mode: detach instead of kill
    ((and vtermrs-enable-session-management vtermrs--session-id)
@@ -3228,7 +3284,9 @@ Reads colors from `vterm-color-*' / `ansi-color-*' faces when available."
   "Handle color query for TARGET (palette INDEX if applicable).
 Sends the current color back to the terminal, falling back to Emacs's
 active default theme colors so applications like Vim detect dark/light mode."
-  (when (and vtermrs--term vtermrs--process)
+  (when (and vtermrs--term vtermrs--process
+             (or (not (processp vtermrs--process))
+                 (process-live-p vtermrs--process)))
     (let ((color (pcase target
                    ('palette
                     (when (and (integerp index) (>= index 0) (< index 256))
@@ -3252,9 +3310,15 @@ active default theme colors so applications like Vim detect dark/light mode."
 
 (defun vtermrs--encode-color-response (target index color)
   "Encode color response for TARGET (INDEX if palette) with COLOR.
-Uses standard 16-bit XTerm `rgb:RRRR/GGGG/BBBB' format."
+Uses standard 16-bit XTerm `rgb:RRRR/GGGG/BBBB' format, with deterministic
+`#RRGGBB' fallback when `color-values' returns nil in headless/batch Emacs."
   (when color
-    (let* ((rgb (color-values color)))
+    (let* ((rgb (or (color-values color)
+                    (when (and (stringp color)
+                               (string-match "^#\\([0-9a-fA-F]\\{2\\}\\)\\([0-9a-fA-F]\\{2\\}\\)\\([0-9a-fA-F]\\{2\\}\\)$" color))
+                      (list (* (string-to-number (match-string 1 color) 16) 257)
+                            (* (string-to-number (match-string 2 color) 16) 257)
+                            (* (string-to-number (match-string 3 color) 16) 257))))))
       (when (and rgb (= (length rgb) 3))
         (let ((color-str (format "rgb:%04x/%04x/%04x"
                                  (nth 0 rgb) (nth 1 rgb) (nth 2 rgb))))

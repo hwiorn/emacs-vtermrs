@@ -4440,5 +4440,99 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
             (when (and vtermrs--pipe-process (process-live-p vtermrs--pipe-process))
               (delete-process vtermrs--pipe-process))))))))
 
+;;; ============================================================
+;;; Wave 27: Key Modifier Encoding, Socket Cleanup & Color Query Resilience (#221-#225)
+;;; ============================================================
+
+;;; 221. Key Encoding: Modified Arrows, Home/End, PageUp/Down, Insert/Delete, F1..F12
+(ert-deftest vtermrs-ref-key-to-bytes-modified-nav-and-function-keys ()
+  "Ref test: vtermrs--key-to-bytes encodes xterm Shift/Meta/Ctrl modifiers on nav & F-keys."
+  ;; Arrows & Home/End
+  (should (equal (vtermrs--key-to-bytes "<left>" nil nil t) "\e[1;5D"))
+  (should (equal (vtermrs--key-to-bytes "<right>" nil nil t) "\e[1;5C"))
+  (should (equal (vtermrs--key-to-bytes "<up>" t nil nil) "\e[1;2A"))
+  (should (equal (vtermrs--key-to-bytes "<down>" nil t nil) "\e[1;3B"))
+  (should (equal (vtermrs--key-to-bytes "<home>" nil nil t) "\e[1;5H"))
+  (should (equal (vtermrs--key-to-bytes "<end>" t nil t) "\e[1;6F"))
+  ;; Tilde nav keys
+  (should (equal (vtermrs--key-to-bytes "<delete>" nil nil t) "\e[3;5~"))
+  (should (equal (vtermrs--key-to-bytes "<prior>" t nil nil) "\e[5;2~"))
+  ;; F-keys (F1..F4 use CSI 1;<mod>P..S when modified, F5..F12 use CSI <code>;<mod>~)
+  (should (equal (vtermrs--key-to-bytes "<f1>") "\eOP"))
+  (should (equal (vtermrs--key-to-bytes "<f1>" t nil nil) "\e[1;2P"))
+  (should (equal (vtermrs--key-to-bytes "<f5>" nil nil t) "\e[15;5~"))
+  (should (equal (vtermrs--key-to-bytes "<f12>" nil t nil) "\e[24;3~")))
+
+;;; 222. Key Encoding: Ctrl+Meta, Meta+RET/DEL, and Ctrl+Punctuation
+(ert-deftest vtermrs-ref-key-to-bytes-ctrl-meta-and-punctuation ()
+  "Ref test: vtermrs--key-to-bytes handles C-M-a, M-RET, M-DEL, C-], C-\\, C-_ and C-@."
+  (should (equal (vtermrs--key-to-bytes "a" nil t t) "\e\x01"))
+  (should (equal (vtermrs--key-to-bytes "RET" nil t nil) "\e\r"))
+  (should (equal (vtermrs--key-to-bytes "DEL" nil t nil) "\e\177"))
+  (should (equal (vtermrs--key-to-bytes "DEL" nil nil t) "\x08"))
+  (should (equal (vtermrs--key-to-bytes "]" nil nil t) "\x1d"))
+  (should (equal (vtermrs--key-to-bytes "\\" nil nil t) "\x1c"))
+  (should (equal (vtermrs--key-to-bytes "_" nil nil t) "\x1f"))
+  (should (equal (vtermrs--key-to-bytes "@" nil nil t) "\x00"))
+  (should (equal (vtermrs--key-to-bytes "SPC" nil t t) "\e\x00")))
+
+;;; 223. Resource Cleanup: vtermrs--cleanup Always Closes Live vtermrs--server-process
+(ert-deftest vtermrs-ref-cleanup-closes-server-socket-process ()
+  "Ref test: vtermrs--cleanup deletes live vtermrs--server-process even if session-management is nil."
+  (with-temp-buffer
+    (let* ((vtermrs-enable-session-management nil)
+           (vtermrs--session-id nil)
+           (vtermrs--process nil)
+           (vtermrs--pipe-process nil)
+           (vtermrs--render-timer nil)
+           (vtermrs--sb-debounce-timer nil)
+           (vtermrs--kitty-images nil)
+           (srv (make-pipe-process :name "vtermrs-test-cleanup-srv" :buffer (current-buffer)))
+           (vtermrs--server-process srv))
+      (should (process-live-p srv))
+      (vtermrs--cleanup)
+      (should-not (process-live-p srv))
+      (should (null vtermrs--server-process)))))
+
+;;; 224. Color Query Resilience: Dead Process Ignored & Headless #RRGGBB Fallback Works
+(ert-deftest vtermrs-ref-color-query-dead-process-and-headless-hex-fallback ()
+  "Ref test: vtermrs--handle-color-query skips dead process and encodes #RRGGBB even if color-values returns nil."
+  ;; Headless #RRGGBB fallback when color-values returns nil
+  (cl-letf (((symbol-function 'color-values) (lambda (_c) nil)))
+    (should (equal (vtermrs--encode-color-response 'foreground nil "#1a2b3c")
+                   "\e]10;rgb:1a1a/2b2b/3c3c\e\\"))
+    (should (equal (vtermrs--encode-color-response 'palette 1 "#ff0080")
+                   "\e]4;1;rgb:ffff/0000/8080\e\\")))
+  ;; Dead process must not signal error
+  (with-temp-buffer
+    (let* ((proc (make-pipe-process :name "vtermrs-test-dead-proc" :buffer (current-buffer)))
+           (vtermrs--term 'dummy)
+           (vtermrs--process proc))
+      (delete-process proc)
+      (should-not (process-live-p proc))
+      (should (null (vtermrs--handle-color-query 'foreground nil))))))
+
+;;; 225. Split-Window Sync: Non-Selected Window Point Follows Live Render
+(ert-deftest vtermrs-ref-split-window-nonselected-point-sync ()
+  "Ref test: vtermrs--do-render syncs window-point of non-selected windows displaying the buffer."
+  (let ((vtermrs-backend 'libvtermrs)
+        (synced-pt nil))
+    (with-temp-buffer
+      (let ((vtermrs--term (vtermrs--new 4 40 50 nil nil nil nil nil))
+            (vtermrs--render-pending t)
+            (vtermrs-render-method 'row-diff)
+            (vtermrs-copy-mode nil)
+            (fake-win 'non-selected-win))
+        (cl-letf (((symbol-function 'get-buffer-window-list)
+                   (lambda (&rest _) (list fake-win)))
+                  ((symbol-function 'selected-window)
+                   (lambda () 'other-win))
+                  ((symbol-function 'set-window-point)
+                   (lambda (w pt) (when (eq w fake-win) (setq synced-pt pt)))))
+          (vtermrs--write-input vtermrs--term "SPLIT_SYNC_OK")
+          (vtermrs--do-render)
+          (should (integerp synced-pt))
+          (should (= synced-pt (point))))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here
