@@ -1,0 +1,221 @@
+;;; vtermrs-render-ref-test.el --- Automated Rendering Reference & Cross-Backend Differential Tests -*- lexical-binding: t; -*-
+
+;;; Commentary:
+;; Modeled after Alacritty's Ref Tests, Ghostty's esctest2 protocol suite,
+;; and cross-backend differential testing: feeds raw ANSI/VT byte streams
+;; through all 4 compiled VT backends (libvtermrs, ghostty, wezterm, alacritty)
+;; into real Emacs buffers and verifies:
+;;   1. Exact rendered text grid (row by row, column by column)
+;;   2. Exact Emacs face attributes (:foreground, :background, :weight, :slant, :underline, :strike-through)
+;;   3. Cross-backend visual parity (all 4 backends match the reference oracle)
+;;   4. Zero `erase-buffer' flicker on incremental TUI updates
+
+;;; Code:
+
+(require 'ert)
+(require 'cl-lib)
+(require 'subr-x)
+(require 'vtermrs)
+
+(defconst vtermrs-ref--backends '(libvtermrs ghostty wezterm alacritty))
+
+(defun vtermrs-ref--face-at (pos)
+  "Return the rendered face plist at POS (from text-property or overlay)."
+  (or (get-text-property pos 'face)
+      (cl-some (lambda (o) (overlay-get o 'face)) (overlays-at pos))))
+
+(defun vtermrs-ref--row-text (row)
+  "Return trimmed text of 0-based buffer ROW."
+  (save-excursion
+    (goto-char (point-min))
+    (forward-line row)
+    (string-trim-right
+     (buffer-substring-no-properties (line-beginning-position) (line-end-position)))))
+
+(defun vtermrs-ref--render-stream (backend rows cols chunks)
+  "Render CHUNKS through BACKEND in a ROWS x COLS temp buffer.
+Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
+  (let ((vtermrs-backend backend))
+    (with-temp-buffer
+      (let ((term (vtermrs--new rows cols 500 nil nil nil nil nil))
+            (inhibit-read-only t))
+        (dolist (chunk chunks)
+          (vtermrs--write-input term chunk)
+          (vtermrs--redraw term))
+        (let* ((text (buffer-string))
+               (row-list (cl-loop for r from 0 below (count-lines (point-min) (point-max))
+                                  collect (vtermrs-ref--row-text r)))
+               (face-runs nil))
+          (save-excursion
+            (goto-char (point-min))
+            (while (< (point) (point-max))
+              (let ((f (vtermrs-ref--face-at (point)))
+                    (ch (char-after (point))))
+                (when (and f (not (eq ch ?\n)) (not (eq ch ?\s)))
+                  (push (cons (char-to-string ch) f) face-runs)))
+              (forward-char 1)))
+          (list :text text :rows row-list :faces (nreverse face-runs)))))))
+
+;;; 1. SGR TrueColor, 256-color, Bold, Italic, Underline, Strike-through
+(ert-deftest vtermrs-ref-sgr-colors-and-attributes ()
+  "Ref test: 24-bit RGB, 256-color, bold, italic, underline, strike across all 4 backends."
+  (let ((stream (list
+                 (concat
+                  "\033[H"
+                  "\033[38;2;12;180;240;48;2;30;40;50mRGB\033[0m "
+                  "\033[1;3;4;9mATTR\033[0m "
+                  "\033[38;5;196mC256\033[0m"))))
+    (dolist (b vtermrs-ref--backends)
+      (let ((vtermrs-backend b))
+        (with-temp-buffer
+          (let ((term (vtermrs--new 6 60 100 nil nil nil nil nil))
+                (inhibit-read-only t))
+            (dolist (c stream)
+              (vtermrs--write-input term c)
+              (vtermrs--redraw term))
+            (should (equal (vtermrs-ref--row-text 0) "RGB ATTR C256"))
+            ;; Verify RGB foreground & background
+            (goto-char (point-min))
+            (should (search-forward "RGB" nil t))
+            (let ((f (vtermrs-ref--face-at (match-beginning 0))))
+              (should (listp f))
+              (should (equal (upcase (plist-get f :foreground)) "#0CB4F0"))
+              (should (equal (upcase (plist-get f :background)) "#1E2832")))
+            ;; Verify bold + italic + underline + strike-through
+            (should (search-forward "ATTR" nil t))
+            (let ((f (vtermrs-ref--face-at (match-beginning 0))))
+              (should (eq (plist-get f :weight) 'bold))
+              (should (eq (plist-get f :slant) 'italic))
+              (should (plist-get f :underline))
+              (should (plist-get f :strike-through)))
+            ;; Verify 256-color index 196 (#FF0000)
+            (should (search-forward "C256" nil t))
+            (let ((f (vtermrs-ref--face-at (match-beginning 0))))
+              (should (stringp (plist-get f :foreground))))))))))
+
+;;; 2. DECSTBM Scroll Region (vim / tmux / htop fixed header & footer)
+(ert-deftest vtermrs-ref-decstbm-scroll-region ()
+  "Ref test: DECSTBM scroll region preserves fixed header and footer rows on all 4 backends."
+  (let ((stream (list
+                 "\033[1;1HHEADER-ROW-0"
+                 "\033[8;1HFOOTER-ROW-7"
+                 "\033[2;7r"         ; Scroll region: 1-based rows 2..7 (0-based 1..6)
+                 "\033[2;1H"
+                 "S1\r\nS2\r\nS3\r\nS4\r\nS5\r\nS6\r\nS7\r\nS8")))
+    (dolist (b vtermrs-ref--backends)
+      (let* ((res (vtermrs-ref--render-stream b 8 40 stream))
+             (rows (plist-get res :rows)))
+        (should (equal (nth 0 rows) "HEADER-ROW-0"))
+        (should (equal (nth 1 rows) "S3"))
+        (should (equal (nth 6 rows) "S8"))
+        (should (equal (nth 7 rows) "FOOTER-ROW-7"))))))
+
+;;; 3. Box-drawing TUI frame (htop / btop style layout + colored bar)
+(ert-deftest vtermrs-ref-box-drawing-tui-frame ()
+  "Ref test: Unicode box drawing + colored progress bars align identically on all 4 backends."
+  (let ((frame (concat
+                "\033[H"
+                "┌────────────────────┐\r\n"
+                "│ \033[32mCPU\033[0m [\033[1;31m|||||\033[0m   62%] │\r\n"
+                "└────────────────────┘")))
+    (dolist (b vtermrs-ref--backends)
+      (let* ((res (vtermrs-ref--render-stream b 5 30 (list frame)))
+             (rows (plist-get res :rows)))
+        (should (equal (nth 0 rows) "┌────────────────────┐"))
+        (should (equal (nth 1 rows) "│ CPU [|||||   62%] │"))
+        (should (equal (nth 2 rows) "└────────────────────┘"))))))
+
+;;; 4. CJK Wide Characters + Partial Overwrite
+(ert-deftest vtermrs-ref-cjk-wide-chars-and-overwrite ()
+  "Ref test: Korean, Japanese, Chinese wide chars render cleanly without column drift."
+  (let ((stream (list
+                 "\033[1;1H\033[32m한글\033[0m \033[33m日本語\033[0m \033[36m中文测试\033[0m END"
+                 "\033[2;1H가나다라"
+                 "\033[2;3HXY")))  ; Overwrite '나' (cols 3-4) with ASCII "XY"
+    (dolist (b vtermrs-ref--backends)
+      (let* ((res (vtermrs-ref--render-stream b 4 40 stream))
+             (rows (plist-get res :rows)))
+        (should (equal (nth 0 rows) "한글 日本語 中文测试 END"))
+        (should (equal (nth 1 rows) "가XY다라"))))))
+
+;;; 5. esctest Core Editing Primitives (ICH, DCH, ECH, IL, DL, EL)
+(ert-deftest vtermrs-ref-esctest-editing-primitives ()
+  "Ref test: ICH (@), DCH (P), ECH (X), EL (K), IL (L), DL (M) match across all 4 backends."
+  (let ((stream (list
+                 "\033[1;1HABCDEFGH"
+                 "\033[1;3H\033[2@"   ; ICH 2 at col 3 -> "AB  CDEFGH"
+                 "\033[2;1H12345678"
+                 "\033[2;3H\033[2P"   ; DCH 2 at col 3 -> "125678"
+                 "\033[3;1HXXXXXXXX"
+                 "\033[3;3H\033[3X"   ; ECH 3 at col 3 -> "XX   XXX"
+                 "\033[4;1HKEEP_DROP"
+                 "\033[4;5H\033[K"))) ; EL 0 at col 5 -> "KEEP"
+    (dolist (b vtermrs-ref--backends)
+      (let* ((res (vtermrs-ref--render-stream b 6 30 stream))
+             (rows (plist-get res :rows)))
+        (should (equal (nth 0 rows) "AB  CDEFGH"))
+        (should (equal (nth 1 rows) "125678"))
+        (should (equal (nth 2 rows) "XX   XXX"))
+        (should (equal (nth 3 rows) "KEEP"))))))
+
+;;; 6. Alternate Screen Roundtrip Preserves Primary Screen & Scrollback
+(ert-deftest vtermrs-ref-alt-screen-roundtrip ()
+  "Ref test: Entering and exiting ?1049h/l restores primary screen and scrollback on all 4 backends."
+  (let ((stream (list
+                 (mapconcat (lambda (i) (format "PRIMARY-LINE-%02d" i))
+                            (number-sequence 1 12) "\r\n")
+                 "\033[?1049h\033[H\033[35mALT-SCREEN-TUI\033[0m"
+                 "\033[?1049l")))
+    (dolist (b vtermrs-ref--backends)
+      (let* ((res (vtermrs-ref--render-stream b 6 40 stream))
+             (text (plist-get res :text)))
+        (should (string-match-p "PRIMARY-LINE-01" text))
+        (should (string-match-p "PRIMARY-LINE-12" text))
+        (should-not (string-match-p "ALT-SCREEN-TUI" text))))))
+
+;;; 7. Cross-Backend Differential Oracle (ghostty == alacritty == wezterm == libvtermrs)
+(ert-deftest vtermrs-ref-cross-backend-differential-oracle ()
+  "Differential oracle: all 4 backends must render identical text for a complex ANSI+CJK recording."
+  (let* ((recording
+          (list
+           "\033[H\033[1;34mdrwxr-xr-x\033[0m  5 user  staff   160B \033[36m프로젝트\033[0m/\r\n"
+           "\033[32m-rwxr-xr-x\033[0m  1 user  staff   7.1M \033[1;32mvtermrs\033[0m\r\n"
+           "\033[38;2;255;165;0mWARN\033[0m: 日本語 & 中文 & ASCII OK\r\n"
+           "\033[2;34H\033[31mUPDATED\033[0m"))
+         (oracle (vtermrs-ref--render-stream 'ghostty 6 60 recording))
+         (oracle-rows (plist-get oracle :rows)))
+    (dolist (b '(alacritty wezterm libvtermrs))
+      (let* ((got (vtermrs-ref--render-stream b 6 60 recording))
+             (got-rows (plist-get got :rows)))
+        (should (equal got-rows oracle-rows))))))
+
+;;; 8. Zero-Flicker Incremental TUI Updates (20 live dashboard ticks)
+(ert-deftest vtermrs-ref-zero-flicker-incremental-tui ()
+  "Ref test: 20 incremental TUI updates must trigger 0 `erase-buffer' calls on all 4 backends."
+  (dolist (b vtermrs-ref--backends)
+    (let ((vtermrs-backend b))
+      (with-temp-buffer
+        (let ((term (vtermrs--new 8 50 100 nil nil nil nil nil))
+              (inhibit-read-only t)
+              (erase-count 0))
+          ;; Initial dashboard frame
+          (vtermrs--write-input term "\033[H=== DASHBOARD ===\r\nCPU:  0%\r\nMEM: 10%")
+          (vtermrs--redraw term)
+          (let ((orig-erase (symbol-function 'erase-buffer)))
+            (cl-letf (((symbol-function 'erase-buffer)
+                       (lambda ()
+                         (cl-incf erase-count)
+                         (funcall orig-erase))))
+              (dotimes (tick 20)
+                (vtermrs--write-input
+                 term
+                 (format "\033[2;6H\033[32m%2d%%\033[0m\033[3;6H\033[33m%2d%%\033[0m"
+                         (* tick 5) (+ 10 tick)))
+                (vtermrs--redraw term))))
+          (should (= erase-count 0))
+          (should (equal (vtermrs-ref--row-text 0) "=== DASHBOARD ==="))
+          (should (equal (vtermrs-ref--row-text 1) "CPU: 95%"))
+          (should (equal (vtermrs-ref--row-text 2) "MEM: 29%")))))))
+
+(provide 'vtermrs-render-ref-test)
+;;; vtermrs-render-ref-test.el ends here

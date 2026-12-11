@@ -76,6 +76,7 @@ emacs -Q -L "$PROJECT_ROOT" -L "$PROJECT_ROOT/test" --batch \
 	-l ert \
 	-l vterm-test.el \
 	-l vtermrs-scrollback-test.el \
+	-l vtermrs-render-ref-test.el \
 	-f ert-run-tests-batch-and-exit
 
 echo ""

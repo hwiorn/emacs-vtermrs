@@ -248,6 +248,7 @@ mod imp {
                     end_row: self.rows,
                     is_full_redraw: true,
                 };
+                self.is_invalidated = true;
                 if let Some(ref tx) = self.event_tx {
                     let _ = tx.send(TermEvent::AltScreenChanged(is_alt));
                 }
