@@ -1118,7 +1118,7 @@ points stationary unless `vtermrs--scroll-to-bottom-pending' was requested."
         (if (eq win (selected-window))
             (when (or force-bottom selected-was-at-bottom)
               (set-window-point win pt)
-              (when (and force-bottom (not (pos-visible-in-window-p pt win)))
+              (unless (pos-visible-in-window-p pt win)
                 (ignore-errors
                   (with-selected-window win
                     (recenter -1)))))
@@ -1644,7 +1644,7 @@ With prefix ARG, also clear the scrollback buffer."
         (setq-local cursor-type (or vtermrs--cursor-shape 'box))
         (use-local-map vtermrs-copy-mode-map))
     (use-local-map vtermrs-mode-map)
-    (setq vtermrs--scroll-to-bottom-pending t)
+    (vtermrs--scroll-to-bottom)
     (when (and vtermrs--term (buffer-live-p (current-buffer)))
       (setq vtermrs--render-pending t)
       (vtermrs--do-render))))
@@ -2773,13 +2773,24 @@ Supports diff-based updates: only changed rows are sent."
                             (line-end (line-end-position)))
                         (delete-region line-start line-end)
                         (insert rendered)))))))))
-        (when (and (integerp cursor-row) (integerp cursor-col)
-                   (>= cursor-row 0) (>= cursor-col 0)
-                   cursor-visible (not (eq cursor-visible :json-false)))
-          (goto-char (point-min))
-          (forward-line cursor-row)
-          (move-to-column cursor-col t)
-          (vtermrs--sync-windows-to-cursor (point) selected-was-at-bottom)))))
+        (let* ((has-cv (or (assoc 'cv frame) (assoc 'cursor_visible frame)))
+               (visible-p (and cursor-visible (not (eq cursor-visible :json-false)))))
+          (when has-cv
+            (vtermrs--handle-cursor-visibility visible-p))
+          (cond
+           ((and visible-p
+                 (integerp cursor-row) (integerp cursor-col)
+                 (>= cursor-row 0) (>= cursor-col 0))
+            (goto-char (point-min))
+            (forward-line cursor-row)
+            (move-to-column cursor-col t)
+            (vtermrs--sync-windows-to-cursor (point) selected-was-at-bottom))
+           ((and has-cv (not visible-p))
+            ;; Cursor hidden (e.g. htop in server mode): park at point-min so
+            ;; full-frame/diff updates never drift point or bounce smooth cursors.
+            (goto-char (point-min))
+            (dolist (win (get-buffer-window-list (current-buffer) nil t))
+              (set-window-point win (point-min)))))))))
   (when events
     (let ((rang-bell nil))
       (dolist (event (if (vectorp events) (append events nil) events))

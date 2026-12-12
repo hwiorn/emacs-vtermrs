@@ -799,6 +799,13 @@ impl OscInterceptor {
                 self.state = ParserState::DcsEntry;
                 self.dcs_payload.clear();
             }
+            b'c' => {
+                // RIS (Full Terminal Reset): restore cursor visibility, clear mouse & sync_output
+                self.reset_terminal_modes();
+                self.passthrough.push(0x1B);
+                self.passthrough.push(byte);
+                self.state = ParserState::Ground;
+            }
             0x20..=0x2F => {
                 self.passthrough.push(0x1B);
                 self.passthrough.push(byte);
@@ -970,6 +977,11 @@ impl OscInterceptor {
                 self.handle_move_screen_to_scrollback();
                 true
             }
+            // DECSTR - Soft Terminal Reset (CSI ! p)
+            (b'p', false, false, false) if self.csi_intermediate.as_slice() == b"!" => {
+                self.reset_terminal_modes();
+                false
+            }
             // CSI n + T - Unscroll (restore lines from scrollback)
             (b'T', false, false, false) if self.csi_intermediate.first() == Some(&b'+') => {
                 self.handle_unscroll();
@@ -1006,6 +1018,36 @@ impl OscInterceptor {
         }
     }
 
+    fn reset_terminal_modes(&mut self) {
+        if !self.cursor_visible {
+            self.cursor_visible = true;
+            if let Some(ref sender) = self.event_sender {
+                sender.send(TermEvent::CursorVisibilityChanged(true));
+            }
+        }
+        let active_mouse_modes: [(bool, u16); 7] = [
+            (self.mouse_mode.basic, 1000),
+            (self.mouse_mode.button_event, 1002),
+            (self.mouse_mode.any_event, 1003),
+            (self.mouse_mode.utf8, 1005),
+            (self.mouse_mode.sgr, 1006),
+            (self.mouse_mode.urxvt, 1015),
+            (self.mouse_mode.pixel, 1016),
+        ];
+        self.mouse_mode = MouseMode::default();
+        if let Some(ref sender) = self.event_sender {
+            for (was_enabled, mode) in active_mouse_modes {
+                if was_enabled {
+                    sender.send(TermEvent::MouseModeChanged {
+                        mode,
+                        enabled: false,
+                    });
+                }
+            }
+        }
+        self.sync_output = false;
+    }
+
     fn handle_unscroll(&mut self) {
         let lines = self.csi_params.first().copied().unwrap_or(1) as u16;
         if let Some(ref sender) = self.event_sender {
@@ -1027,6 +1069,17 @@ impl OscInterceptor {
                     self.cursor_visible = enable;
                     if let Some(ref sender) = self.event_sender {
                         sender.send(TermEvent::CursorVisibilityChanged(enable));
+                    }
+                }
+                return;
+            }
+            47 | 1047 | 1049 => {
+                // Leaving alternate screen without explicit ?25h (e.g. crashed/killed TUI)
+                // must restore cursor visibility so Emacs point tracking is never stuck.
+                if !enable && !self.cursor_visible {
+                    self.cursor_visible = true;
+                    if let Some(ref sender) = self.event_sender {
+                        sender.send(TermEvent::CursorVisibilityChanged(true));
                     }
                 }
                 return;
