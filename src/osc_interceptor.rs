@@ -2447,46 +2447,101 @@ impl OscInterceptor {
             Err(_) => return false,
         };
 
-        let parts: Vec<&str> = payload.splitn(2, ':').collect();
-        if parts.len() != 2 {
-            return false;
+        // 1. Audio transfer format: `name=...;type=...:<base64>`
+        if let Some((params_str, base64_data)) = payload.split_once(':') {
+            let mut name: Option<String> = None;
+            let mut mime_type: Option<String> = None;
+            let mut is_audio = false;
+
+            for param in params_str.split(';') {
+                if let Some((key, value)) = param.split_once('=') {
+                    match key {
+                        "name" => {
+                            is_audio = true;
+                            if let Ok(decoded) = BASE64.decode_to_vec(value) {
+                                name = String::from_utf8(decoded).ok();
+                            }
+                        }
+                        "type" => {
+                            is_audio = true;
+                            mime_type = Some(value.to_string());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            if is_audio {
+                if let Ok(data) = BASE64.decode_to_vec(base64_data) {
+                    if let Some(ref sender) = self.event_sender {
+                        sender.send(TermEvent::AudioData(AudioData {
+                            name,
+                            mime_type,
+                            data,
+                        }));
+                        return true;
+                    }
+                }
+                return false;
+            }
         }
 
-        let params_str = parts[0];
-        let base64_data = parts[1];
+        // 2. Kitty Desktop Notification format: `<k=v:k=v>;<payload>`
+        if let Some((meta_str, raw_text)) = payload.split_once(';') {
+            let mut is_body = false;
+            let mut base64_encoded = false;
+            let mut urgency = NotificationUrgency::Normal;
 
-        let mut name: Option<String> = None;
-        let mut mime_type: Option<String> = None;
-
-        for param in params_str.split(';') {
-            if let Some((key, value)) = param.split_once('=') {
-                match key {
-                    "name" => {
-                        if let Ok(decoded) = BASE64.decode_to_vec(value) {
-                            name = String::from_utf8(decoded).ok();
+            for kv in meta_str.split(':') {
+                if let Some((k, v)) = kv.split_once('=') {
+                    match k {
+                        "p" => {
+                            if v == "body" {
+                                is_body = true;
+                            }
                         }
+                        "e" => {
+                            base64_encoded = v == "1";
+                        }
+                        "u" => {
+                            urgency = match v {
+                                "0" => NotificationUrgency::Low,
+                                "2" => NotificationUrgency::Critical,
+                                _ => NotificationUrgency::Normal,
+                            };
+                        }
+                        _ => {}
                     }
-                    "type" => mime_type = Some(value.to_string()),
-                    _ => {}
+                }
+            }
+
+            let text = if base64_encoded {
+                match BASE64.decode_to_vec(raw_text) {
+                    Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                    Err(_) => return false,
+                }
+            } else {
+                raw_text.to_string()
+            };
+
+            if !text.is_empty() {
+                if let Some(ref sender) = self.event_sender {
+                    let (title, body) = if is_body {
+                        (None, text)
+                    } else {
+                        (Some(text), String::new())
+                    };
+                    sender.send(TermEvent::Notification(DesktopNotification {
+                        title,
+                        body,
+                        urgency,
+                    }));
+                    return true;
                 }
             }
         }
 
-        let data = match BASE64.decode_to_vec(base64_data) {
-            Ok(d) => d,
-            Err(_) => return false,
-        };
-
-        if let Some(ref sender) = self.event_sender {
-            sender.send(TermEvent::AudioData(AudioData {
-                name,
-                mime_type,
-                data,
-            }));
-            true
-        } else {
-            false
-        }
+        false
     }
 
     fn pass_through_osc_raw(&mut self) {

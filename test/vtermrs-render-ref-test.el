@@ -6942,5 +6942,54 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
     (vtermrs--handle-events '((color-stack-pop 1)))
     (should (equal (aref vtermrs--custom-palette 1) "#112233"))))
 
+;;; 324. Extended Protocol: OSC 99 Kitty Notifications & vtermrs-enable-bell Toggle
+(ert-deftest vtermrs-ref-ext-osc99-kitty-notification-and-bell-toggle ()
+  "Ref test: OSC 99 Kitty notifications (plain + base64) fire handler; vtermrs-enable-bell=nil mutes BEL."
+  (let ((vtermrs-backend 'libvtermrs)
+        (vtermrs-enable-bell nil)
+        (notifs nil)
+        (dings 0))
+    (with-temp-buffer
+      (vtermrs-mode)
+      (let ((term (vtermrs--new 8 40 100 nil nil nil nil nil)))
+        (setq vtermrs--term term)
+        (cl-letf (((symbol-function 'vtermrs--handle-notification)
+                   (lambda (title body &optional _urg)
+                     (push (cons title body) notifs)))
+                  ((symbol-function 'ding)
+                   (lambda (&rest _) (cl-incf dings))))
+          (let ((inhibit-read-only t))
+            (vtermrs--write-input term "\033]99;i=1:p=title;Build Done\033\\")
+            (vtermrs--write-input term "\033]99;i=1:p=body:e=1;T0s=\033\\")
+            (vtermrs--write-input term "\007\007\007"))
+          (vtermrs--handle-events (vtermrs--poll-events term)))
+        (setq notifs (nreverse notifs))
+        (should (= dings 0))
+        (should (equal notifs '(("Build Done" . "") ("" . "OK"))))))))
+
+;;; 325. Extended Protocol: OSC 701 / 7750 / 7770 / 9001 Complete End-to-End Wiring
+(ert-deftest vtermrs-ref-ext-osc701-7750-7770-9001-complete-wiring ()
+  "Ref test: locale-changed, emoji-style-changed, font-size-changed, and windows-terminal-action wire end-to-end."
+  (let* ((vtermrs-backend 'libvtermrs)
+         (wt-log nil)
+         (font-log nil)
+         (vtermrs-font-size-hook (list (lambda (sz) (push sz font-log))))
+         (vtermrs-windows-terminal-action-hook (list (lambda (act args) (push (cons act args) wt-log)))))
+    (with-temp-buffer
+      (vtermrs-mode)
+      (let ((term (vtermrs--new 8 40 100 nil nil nil nil nil)))
+        (setq vtermrs--term term)
+        (let ((inhibit-read-only t))
+          (vtermrs--write-input term "\033]701;ko_KR.UTF-8\033\\")
+          (vtermrs--write-input term "\033]7750;emoji\033\\")
+          (vtermrs--write-input term "\033]7770;14\033\\")
+          (vtermrs--write-input term "\033]9001;splitPane;horizontal\033\\"))
+        (vtermrs--handle-events (vtermrs--poll-events term))
+        (should (equal vtermrs--locale "ko_KR.UTF-8"))
+        (should vtermrs--emoji-style)
+        (should vtermrs--font-size)
+        (should (= (length font-log) 1))
+        (should (= (length wt-log) 1))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

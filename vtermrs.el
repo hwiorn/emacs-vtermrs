@@ -581,6 +581,12 @@ Each entry has the form (NAME FUNCTION), matching `vterm-eval-cmds'."
 (defvar vtermrs-termprop-hook nil
   "Hook run with (NAME VALUE) when a terminal property changes.")
 
+(defvar vtermrs-font-size-hook nil
+  "Hook run with (SIZE) when OSC 7770 font size changes.")
+
+(defvar vtermrs-windows-terminal-action-hook nil
+  "Hook run with (ACTION ARGS) when OSC 9001 Windows Terminal action arrives.")
+
 (defcustom vtermrs-frame-rate 144
   "Maximum frame rate for terminal rendering.
 Higher values give smoother updates but use more CPU.
@@ -871,6 +877,15 @@ Each value is a tagged cons cell: `(data . BYTES)' or `(file . PATH)'.")
 
 (defvar-local vtermrs--pointer-shape-stack nil
   "Stack of saved OSC 22 pointer shapes.")
+
+(defvar-local vtermrs--locale nil
+  "Current OSC 701 locale string.")
+
+(defvar-local vtermrs--font-size nil
+  "Current OSC 7770 font size setting.")
+
+(defvar-local vtermrs--emoji-style nil
+  "Current OSC 7750 emoji presentation style.")
 
 (defvar vtermrs--buffer-counter 0
   "Counter for unique buffer names.")
@@ -3350,7 +3365,17 @@ The function receives the URL as its argument.")
            (setq vtermrs--pointer-shape (nth 1 event)))
           ('pointer-shape-pop
            (when vtermrs--pointer-shape-stack
-             (setq vtermrs--pointer-shape (pop vtermrs--pointer-shape-stack))))))))))
+             (setq vtermrs--pointer-shape (pop vtermrs--pointer-shape-stack))))
+          ('locale-changed
+           (setq vtermrs--locale (nth 1 event)))
+          ('font-size-changed
+           (setq vtermrs--font-size (nth 1 event))
+           (run-hook-with-args 'vtermrs-font-size-hook (nth 1 event)))
+          ('emoji-style-changed
+           (setq vtermrs--emoji-style (nth 1 event)))
+          ('windows-terminal-action
+           (run-hook-with-args 'vtermrs-windows-terminal-action-hook
+                               (nth 1 event) (nth 2 event)))))))))
 
 (defun vtermrs--handle-window-size-query ()
   "Reply to CSI 14 t with window text area size in pixels."

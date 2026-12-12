@@ -1363,7 +1363,7 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
             TermEvent::Bell => {
                 if !rang_bell {
                     rang_bell = true;
-                    env.call("ding", [])?;
+                    result_events.push(env.call("list", [env.intern("bell")?])?);
                 }
             }
             TermEvent::ProcessExited(code) => {
