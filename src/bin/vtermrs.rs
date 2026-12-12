@@ -704,11 +704,13 @@ impl Session {
             }
         }
 
+        let cursor_visible = self.interceptor.lock().cursor_visible();
+
         FrameData {
             rows: changed_rows,
             cursor_row: cursor.row,
             cursor_col: cursor.col,
-            cursor_visible: true,
+            cursor_visible,
             title: backend.get_title(),
             directory: backend.get_directory(),
             num_rows: self.rows,
@@ -780,11 +782,13 @@ impl Session {
                 .collect()
         };
 
+        let cursor_visible = self.interceptor.lock().cursor_visible();
+
         BinaryFrameData {
             rows: changed_rows,
             cursor_row: cursor.row,
             cursor_col: cursor.col,
-            cursor_visible: true,
+            cursor_visible,
             title: backend.get_title(),
             directory: backend.get_directory(),
             num_rows: self.rows,

@@ -6664,5 +6664,176 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
       (when (buffer-live-p buf)
         (kill-buffer buf)))))
 
+;;; 314. Split-Window Resize Deduplicates Same Buffer & Never Switches Selected Window
+(ert-deftest vtermrs-ref-window-size-change-dedups-split-windows-no-focus-bounce ()
+  "Ref test: vtermrs--window-size-change resizes a split vtermrs buffer once using selected-window."
+  (let ((buf (generate-new-buffer " *vtermrs-ref-split-resize*"))
+        (calls nil))
+    (unwind-protect
+        (save-window-excursion
+          (delete-other-windows)
+          (switch-to-buffer buf)
+          (vtermrs-mode)
+          (let ((win1 (selected-window))
+                (win2 (split-window-below)))
+            (set-window-buffer win2 buf)
+            (select-window win1)
+            (cl-letf (((symbol-function 'vtermrs--resize-to-window)
+                       (lambda (&optional w)
+                         (push (list w (selected-window)) calls))))
+              (vtermrs--window-size-change (selected-frame))
+              (should (= (length calls) 1))
+              (should (eq (nth 0 (car calls)) win1))
+              (should (eq (nth 1 (car calls)) win1))
+              (should (eq (selected-window) win1)))))
+      (when (buffer-live-p buf)
+        (kill-buffer buf)))))
+
+;;; 315. OSC 133;A (prompt-start) Clears Stale command-start-marker After Ctrl-C
+(ert-deftest vtermrs-ref-osc133-prompt-start-clears-stale-command-marker ()
+  "Ref test: Receiving OSC 133;A clears vtermrs--command-start-marker even if 133;D was omitted."
+  (with-temp-buffer
+    (vtermrs-mode)
+    (vtermrs--handle-shell-integration 'command-start nil)
+    (should (markerp vtermrs--command-start-marker))
+    ;; Ctrl-C interrupts command -> shell emits 133;A without 133;D
+    (vtermrs--handle-shell-integration 'prompt-start nil)
+    (should (null vtermrs--command-start-marker))
+    (should (markerp vtermrs--prompt-start-marker))))
+
+;;; 316. Ratatui Mouse Drag: End-Coordinate Drag + Release & Live track-mouse Streaming
+(ert-deftest vtermrs-ref-ratatui-mouse-drag-sends-end-coord-and-release ()
+  "Ref test: drag-mouse-1 sends Drag+Release at end coords and track-mouse streams live Drag."
+  (let ((vtermrs-backend 'libvtermrs)
+        (buf (generate-new-buffer " *vtermrs-ref-mouse-drag*"))
+        (sent nil))
+    (unwind-protect
+        (save-window-excursion
+          (switch-to-buffer buf)
+          (vtermrs-mode)
+          (let ((term (vtermrs--new 24 80 100 nil nil nil nil nil))
+                (win (selected-window)))
+            (setq vtermrs--term term
+                  vtermrs--process 'fake-proc)
+            ;; Enable SGR (1006) + Button-Event Drag (1002)
+            (let ((inhibit-read-only t))
+              (vtermrs--write-input term "\033[?1002h\033[?1006h"))
+            (vtermrs--poll-events term)
+            (cl-letf (((symbol-function 'process-send-string)
+                       (lambda (_p s) (push s sent))))
+              ;; 1. Synthetic drag-mouse-1 from (col=5, row=2) to (col=20, row=8)
+              (let ((ev (list 'drag-mouse-1
+                              (list win 1 '(5 . 2) 0 nil 1 '(5 . 2) nil '(0 . 0) '(1 . 1))
+                              (list win 1 '(20 . 8) 0 nil 1 '(20 . 8) nil '(0 . 0) '(1 . 1)))))
+                (vtermrs-mouse-drag ev))
+              (setq sent (nreverse sent))
+              (should (equal sent '("\033[<32;21;9M" "\033[<0;21;9m")))
+              ;; 2. Live track-mouse streaming via mocked read-event (dedups repeated cell)
+              (setq sent nil)
+              (let* ((mk-pos (lambda (c r)
+                               (list win 1 (cons c r) 0 nil 1 (cons c r) nil '(0 . 0) '(1 . 1))))
+                     (queue (list (list 'mouse-movement (funcall mk-pos 10 4))
+                                  (list 'mouse-movement (funcall mk-pos 10 4)) ; duplicate
+                                  (list 'mouse-movement (funcall mk-pos 15 6))
+                                  (list 'mouse-1 (funcall mk-pos 15 6)))))
+                (cl-letf (((symbol-function 'read-event)
+                           (lambda (&rest _) (pop queue))))
+                  (vtermrs--track-mouse-drag win 1 2 5 nil nil nil)))
+              (setq sent (nreverse sent))
+              (should (equal sent '("\033[<32;11;5M" "\033[<32;16;7M" "\033[<0;16;7m"))))))
+      (when (buffer-live-p buf)
+        (kill-buffer buf)))))
+
+;;; 317. Ratatui Right-Click, Middle-Click, Modifiers, mouse-4..7 & Keymap Bindings
+(ert-deftest vtermrs-ref-ratatui-mouse-right-click-double-click-modifiers-and-wheels ()
+  "Ref test: Right/middle click, modifiers, mouse-4..7, horizontal wheels, and double/triple bindings work."
+  ;; Verify keymap bindings for ratatui clicks/modifiers/wheels
+  (should (eq (lookup-key vtermrs-mode-map (kbd "<double-down-mouse-1>")) #'vtermrs-mouse-down))
+  (should (eq (lookup-key vtermrs-mode-map (kbd "<triple-down-mouse-1>")) #'vtermrs-mouse-down))
+  (should (eq (lookup-key vtermrs-mode-map (kbd "<C-down-mouse-3>")) #'vtermrs-mouse-down))
+  (should (eq (lookup-key vtermrs-mode-map (kbd "<S-wheel-up>")) #'vtermrs-wheel-up))
+  (should (eq (lookup-key vtermrs-mode-map (kbd "<wheel-left>")) #'vtermrs-wheel-left))
+  (should (eq (lookup-key vtermrs-mode-map (kbd "<wheel-right>")) #'vtermrs-wheel-right))
+  (should (eq (lookup-key vtermrs-mode-map (kbd "<mouse-6>")) #'vtermrs-wheel-left))
+  (should (eq (lookup-key vtermrs-mode-map (kbd "<mouse-7>")) #'vtermrs-wheel-right))
+  (let ((vtermrs-backend 'libvtermrs)
+        (buf (generate-new-buffer " *vtermrs-ref-mouse-btn*"))
+        (sent nil))
+    (unwind-protect
+        (save-window-excursion
+          (switch-to-buffer buf)
+          (vtermrs-mode)
+          (let* ((term (vtermrs--new 24 80 100 nil nil nil nil nil))
+                 (win (selected-window))
+                 (pos (list win 1 '(9 . 4) 0 nil 1 '(9 . 4) nil '(0 . 0) '(1 . 1))))
+            (setq vtermrs--term term
+                  vtermrs--process 'fake-proc)
+            (let ((inhibit-read-only t))
+              (vtermrs--write-input term "\033[?1000h\033[?1006h"))
+            (vtermrs--poll-events term)
+            (cl-letf (((symbol-function 'process-send-string)
+                       (lambda (_p s) (push s sent))))
+              ;; Right-click press & release (menu)
+              (vtermrs-mouse-down (list 'down-mouse-3 pos))
+              (vtermrs-mouse-down (list 'mouse-3 pos))
+              ;; Ctrl+Right-click (2 + 16 = 18)
+              (vtermrs-mouse-down (list 'C-down-mouse-3 pos))
+              ;; Linux/X11 mouse-4/5/6/7 wheels (must NOT fall back to left click!)
+              (vtermrs-wheel-up (list 'mouse-4 pos))
+              (vtermrs-wheel-down (list 'mouse-5 pos))
+              (vtermrs-wheel-left (list 'mouse-6 pos))
+              (vtermrs-wheel-right (list 'mouse-7 pos))
+              ;; Shift+Wheel-Up (64 + 4 = 68)
+              (vtermrs-wheel-up (list 'S-wheel-up pos)))
+            (setq sent (nreverse sent))
+            (should (equal sent '("\033[<2;10;5M"
+                                  "\033[<2;10;5m"
+                                  "\033[<18;10;5M"
+                                  "\033[<64;10;5M"
+                                  "\033[<65;10;5M"
+                                  "\033[<66;10;5M"
+                                  "\033[<67;10;5M"
+                                  "\033[<68;10;5M")))))
+      (when (buffer-live-p buf)
+        (kill-buffer buf)))))
+
+;;; 318. Unselected Split-Window Mouse Routing & 1003 Hover Move Encoding (cb=35)
+(ert-deftest vtermrs-ref-ratatui-mouse-unselected-split-window-and-1003-hover-code ()
+  "Ref test: Wheel over an unselected vtermrs split routes to terminal; 1003 Move encodes cb=35."
+  (let ((vtermrs-backend 'libvtermrs)
+        (other-buf (generate-new-buffer " *vtermrs-ref-other*"))
+        (term-buf (generate-new-buffer " *vtermrs-ref-split-mouse*"))
+        (sent nil))
+    (unwind-protect
+        (save-window-excursion
+          (delete-other-windows)
+          (switch-to-buffer other-buf)
+          (let* ((left-win (selected-window))
+                 (right-win (split-window-right)))
+            (set-window-buffer right-win term-buf)
+            (with-current-buffer term-buf
+              (vtermrs-mode)
+              (let ((term (vtermrs--new 24 80 100 nil nil nil nil nil)))
+                (setq vtermrs--term term
+                      vtermrs--process 'fake-proc)
+                ;; First enable only 1000 + 1006 -> Move (3) must return nil
+                (let ((inhibit-read-only t))
+                  (vtermrs--write-input term "\033[?1000h\033[?1006h"))
+                (should (null (vtermrs--encode-mouse-event term 1 3 4 9 nil nil nil)))
+                ;; Enable 1003 (any-event hover) -> Move (3) must encode cb = 3 + 32 = 35
+                (let ((inhibit-read-only t))
+                  (vtermrs--write-input term "\033[?1003h"))
+                (should (equal (vtermrs--encode-mouse-event term 1 3 4 9 nil nil nil)
+                               "\033[<35;10;5M"))))
+            ;; Keep left-win (*other-buf*) selected, send wheel-up targeting right-win
+            (select-window left-win)
+            (let ((pos (list right-win 1 '(3 . 2) 0 nil 1 '(3 . 2) nil '(0 . 0) '(1 . 1))))
+              (cl-letf (((symbol-function 'process-send-string)
+                         (lambda (_p s) (push s sent))))
+                (vtermrs-wheel-up (list 'wheel-up pos))))
+            (should (equal sent '("\033[<64;4;3M")))))
+      (when (buffer-live-p other-buf) (kill-buffer other-buf))
+      (when (buffer-live-p term-buf) (kill-buffer term-buf)))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

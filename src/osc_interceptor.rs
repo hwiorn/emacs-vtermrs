@@ -3154,6 +3154,20 @@ impl OscInterceptor {
         if !self.mouse_mode.is_enabled() {
             return Vec::new();
         }
+        // Respect requested motion tracking modes:
+        // - Drag (motion while button pressed) requires 1002 (button_event) or 1003 (any_event)
+        // - Move (hover motion without button) requires 1003 (any_event)
+        match event.event_type {
+            MouseEventType::Drag
+                if !(self.mouse_mode.button_event || self.mouse_mode.any_event) =>
+            {
+                return Vec::new();
+            }
+            MouseEventType::Move if !self.mouse_mode.any_event => {
+                return Vec::new();
+            }
+            _ => {}
+        }
 
         let button_code = match event.button {
             MouseButton::Left => 0,
@@ -3186,11 +3200,11 @@ impl OscInterceptor {
             _ => 0,
         };
 
-        // In X10/URXVT modes (non-SGR), button release is always encoded with
-        // button code 3 regardless of which button was released; SGR 1006 keeps
-        // the original button code and uses the lowercase 'm' terminator.
-        let effective_button: u8 = if !self.mouse_mode.sgr
-            && matches!(event.event_type, MouseEventType::Release)
+        // - Move (no button held in 1003 mode) always uses button code 3 (cb = 35 + modifiers).
+        // - In X10/URXVT modes (non-SGR), button release always uses button code 3;
+        //   SGR 1006 keeps the original button code and uses lowercase 'm'.
+        let effective_button: u8 = if matches!(event.event_type, MouseEventType::Move)
+            || (!self.mouse_mode.sgr && matches!(event.event_type, MouseEventType::Release))
         {
             3
         } else {

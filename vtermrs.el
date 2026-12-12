@@ -1553,20 +1553,27 @@ These keys will not be sent to the terminal."
     (define-key map (kbd "C-c C-t")             #'vtermrs-copy-mode)
     (define-key map (kbd "C-c C-l")             #'vtermrs-clear-scrollback)
     (define-key map (kbd "C-l")                 #'vtermrs-clear)
-    ;; Mouse events
-    (define-key map [mouse-1]                   #'vtermrs-mouse-down)
-    (define-key map [mouse-2]                   #'vtermrs-mouse-down)
-    (define-key map [mouse-3]                   #'vtermrs-mouse-down)
-    (define-key map [down-mouse-1]              #'vtermrs-mouse-down)
-    (define-key map [down-mouse-2]              #'vtermrs-mouse-down)
-    (define-key map [down-mouse-3]              #'vtermrs-mouse-down)
-    (define-key map [drag-mouse-1]              #'vtermrs-mouse-drag)
-    (define-key map [drag-mouse-2]              #'vtermrs-mouse-drag)
-    (define-key map [drag-mouse-3]              #'vtermrs-mouse-drag)
-    (define-key map [wheel-up]                  #'vtermrs-wheel-up)
-    (define-key map [wheel-down]                #'vtermrs-wheel-down)
-    (define-key map [mouse-4]                   #'vtermrs-wheel-up)
-    (define-key map [mouse-5]                   #'vtermrs-wheel-down)
+    ;; Mouse events (single/double/triple click, drag, wheel, and S/C/M modifiers
+    ;; for TUI frameworks such as ratatui, htop, btop, tmux, and vim)
+    (dolist (mod '("" "S-" "C-" "M-"))
+      (dolist (btn '("mouse-1" "mouse-2" "mouse-3"))
+        (define-key map (kbd (format "<%s%s>" mod btn)) #'vtermrs-mouse-down)
+        (define-key map (kbd (format "<%sdown-%s>" mod btn)) #'vtermrs-mouse-down)
+        (define-key map (kbd (format "<%sdrag-%s>" mod btn)) #'vtermrs-mouse-drag)
+        (define-key map (kbd (format "<%sdouble-%s>" mod btn)) #'vtermrs-mouse-down)
+        (define-key map (kbd (format "<%sdouble-down-%s>" mod btn)) #'vtermrs-mouse-down)
+        (define-key map (kbd (format "<%sdouble-drag-%s>" mod btn)) #'vtermrs-mouse-drag)
+        (define-key map (kbd (format "<%striple-%s>" mod btn)) #'vtermrs-mouse-down)
+        (define-key map (kbd (format "<%striple-down-%s>" mod btn)) #'vtermrs-mouse-down)
+        (define-key map (kbd (format "<%striple-drag-%s>" mod btn)) #'vtermrs-mouse-drag))
+      (define-key map (kbd (format "<%swheel-up>" mod)) #'vtermrs-wheel-up)
+      (define-key map (kbd (format "<%swheel-down>" mod)) #'vtermrs-wheel-down)
+      (define-key map (kbd (format "<%swheel-left>" mod)) #'vtermrs-wheel-left)
+      (define-key map (kbd (format "<%swheel-right>" mod)) #'vtermrs-wheel-right)
+      (define-key map (kbd (format "<%smouse-4>" mod)) #'vtermrs-wheel-up)
+      (define-key map (kbd (format "<%smouse-5>" mod)) #'vtermrs-wheel-down)
+      (define-key map (kbd (format "<%smouse-6>" mod)) #'vtermrs-wheel-left)
+      (define-key map (kbd (format "<%smouse-7>" mod)) #'vtermrs-wheel-right))
     map)
   "Keymap for vtermrs-mode.")
 
@@ -3128,11 +3135,12 @@ This bypasses server detection and always uses the Rust module directly."
           (set-process-window-size proc height width))))
     buf))
 
-(defun vtermrs--resize-to-window ()
-  "Resize terminal to current window size if dimensions actually changed."
+(defun vtermrs--resize-to-window (&optional window)
+  "Resize terminal to WINDOW (default selected window) if dimensions changed."
   (when (or vtermrs--term (bound-and-true-p vtermrs--server-mode))
-    (let* ((height (max (window-body-height) 1))
-           (width (max (window-body-width) 1))
+    (let* ((win (or window (selected-window)))
+           (height (max (window-body-height win) 1))
+           (width (max (window-body-width win) 1))
            (new-size (cons height width)))
       (unless (equal new-size vtermrs--last-size)
         (setq vtermrs--last-size new-size)
@@ -3149,14 +3157,23 @@ This bypasses server detection and always uses the Rust module directly."
               (vtermrs--do-render))))))))
 
 (defun vtermrs--window-size-change (frame)
-  "Handle window size changes in FRAME."
-  (dolist (win (window-list frame))
-    (with-selected-window win
+  "Handle window size changes in FRAME without changing selected window.
+When the same vtermrs buffer is displayed in multiple split windows,
+resizes once using the selected window's dimensions (or the first window)."
+  (let* ((sel (frame-selected-window frame))
+         (wins (window-list frame 'nomini))
+         (ordered (if (memq sel wins)
+                      (cons sel (delq sel (copy-sequence wins)))
+                    wins))
+         (seen-bufs nil))
+    (dolist (win ordered)
       (let ((buf (window-buffer win)))
-        (when (buffer-live-p buf)
+        (when (and (buffer-live-p buf)
+                   (not (memq buf seen-bufs)))
+          (push buf seen-bufs)
           (with-current-buffer buf
             (when (derived-mode-p 'vtermrs-mode)
-              (vtermrs--resize-to-window))))))))
+              (vtermrs--resize-to-window win))))))))
 
 (add-hook 'window-size-change-functions #'vtermrs--window-size-change)
 
@@ -3586,6 +3603,7 @@ MARK is one of: prompt-start, prompt-end, command-start, command-finished.")
   "Handle shell integration MARK with optional EXIT-CODE."
   (pcase mark
     ('prompt-start
+     (setq vtermrs--command-start-marker nil)
      (setq vtermrs--prompt-start-marker (point-marker)))
     ('prompt-end
      nil)
@@ -3863,15 +3881,68 @@ If STORE-P is non-nil, store the image data in the hash table."
 ;;; ============================================================
 
 (defun vtermrs-mouse-enabled-p ()
-  "Return non-nil if mouse tracking is enabled."
+  "Return non-nil if mouse tracking is enabled in the current buffer."
   (and vtermrs--term
        (let ((mode (vtermrs--get-mouse-mode vtermrs--term)))
          (and mode (not (null mode))))))
 
+(defun vtermrs--mouse-motion-enabled-p ()
+  "Return non-nil if button-event (1002) or any-event (1003) motion tracking is active."
+  (and vtermrs--term
+       (let ((mode (vtermrs--get-mouse-mode vtermrs--term)))
+         (or (memq 'button-event mode)
+             (memq 'any-event mode)))))
+
+(defun vtermrs--mouse-event-window (event)
+  "Return the live window targeted by mouse EVENT, or nil."
+  (let* ((pos (and (consp event) (event-start event)))
+         (win (and (consp pos) (posn-window pos))))
+    (and (window-live-p win) win)))
+
+(defun vtermrs--mouse-enabled-for-event-p (event)
+  "Return non-nil if mouse tracking is enabled in EVENT's target window buffer."
+  (let ((win (vtermrs--mouse-event-window event)))
+    (with-current-buffer (if win (window-buffer win) (current-buffer))
+      (vtermrs-mouse-enabled-p))))
+
+(defun vtermrs--mouse-button-num (button)
+  "Map Emacs mouse BUTTON basic type to vtermrs button code (1..7)."
+  (pcase button
+    ('mouse-1 1)
+    ('mouse-2 2)
+    ('mouse-3 3)
+    ((or 'wheel-up 'mouse-4) 4)
+    ((or 'wheel-down 'mouse-5) 5)
+    ((or 'wheel-left 'mouse-6) 6)
+    ((or 'wheel-right 'mouse-7) 7)
+    (_ 1)))
+
+(defun vtermrs--mouse-wheel-p (button)
+  "Return non-nil if BUTTON is a vertical or horizontal wheel event."
+  (memq button '(wheel-up wheel-down wheel-left wheel-right
+                          mouse-4 mouse-5 mouse-6 mouse-7)))
+
+(defun vtermrs--send-mouse-raw (button-num event-type row col shift meta ctrl)
+  "Encode and transmit a single mouse event to the active terminal process."
+  (when (and vtermrs--term vtermrs--process
+             (or (not (processp vtermrs--process))
+                 (process-live-p vtermrs--process))
+             (vtermrs-mouse-enabled-p))
+    (let ((encoded (vtermrs--encode-mouse-event
+                    vtermrs--term
+                    button-num event-type row col
+                    shift meta ctrl)))
+      (when (and encoded (> (length encoded) 0))
+        (process-send-string vtermrs--process encoded)))))
+
 (defun vtermrs--mouse-event-to-terminal (event)
   "Convert Emacs mouse EVENT to terminal escape sequence and send it."
   (interactive "e")
-  (let* ((pos (event-start event))
+  (let* ((modifiers (event-modifiers event))
+         (is-drag (memq 'drag modifiers))
+         (pos (if (and is-drag (consp (event-end event)))
+                  (event-end event)
+                (event-start event)))
          (window (posn-window pos))
          (area (posn-area pos))
          (col-row (posn-col-row pos))
@@ -3881,75 +3952,154 @@ If STORE-P is non-nil, store the image data in the hash table."
       (with-current-buffer (if (window-live-p window)
                                (window-buffer window)
                              (current-buffer))
-        (when (and vtermrs--term vtermrs--process
-                   (or (not (processp vtermrs--process))
-                       (process-live-p vtermrs--process))
-                   (vtermrs-mouse-enabled-p))
-          (let* ((button (event-basic-type event))
-                 (modifiers (event-modifiers event))
-                 (button-num (pcase button
-                               ('mouse-1 1)
-                               ('mouse-2 2)
-                               ('mouse-3 3)
-                               ('wheel-up 4)
-                               ('wheel-down 5)
-                               ('wheel-left 6)
-                               ('wheel-right 7)
-                               (_ 1)))
-                 (event-type (cond
-                              ((memq button '(wheel-up wheel-down wheel-left wheel-right)) 0)
-                              ((memq 'down modifiers) 0)   ; button press
-                              ((memq 'drag modifiers) 2)   ; motion while pressed
-                              ((memq 'click modifiers) 1)  ; button release
-                              (t 1)))
-                 (shift (if (memq 'shift modifiers) t nil))
-                 (meta (if (memq 'meta modifiers) t nil))
-                 (ctrl (if (memq 'control modifiers) t nil))
-                 (encoded (vtermrs--encode-mouse-event
-                           vtermrs--term
-                           button-num event-type row col
-                           shift meta ctrl)))
-            (when encoded
-              (process-send-string vtermrs--process encoded))))))))
+        (let* ((button (event-basic-type event))
+               (button-num (vtermrs--mouse-button-num button))
+               (shift (if (memq 'shift modifiers) t nil))
+               (meta (if (memq 'meta modifiers) t nil))
+               (ctrl (if (memq 'control modifiers) t nil)))
+          (cond
+           ((vtermrs--mouse-wheel-p button)
+            (vtermrs--send-mouse-raw button-num 0 row col shift meta ctrl))
+           (is-drag
+            ;; Emacs fires drag-mouse-* on button release at event-end:
+            ;; send Drag (if 1002/1003 active) followed by Release so TUI
+            ;; buttons never stay stuck pressed.
+            (when (vtermrs--mouse-motion-enabled-p)
+              (vtermrs--send-mouse-raw button-num 2 row col shift meta ctrl))
+            (vtermrs--send-mouse-raw button-num 1 row col shift meta ctrl))
+           ((memq 'down modifiers)
+            (vtermrs--send-mouse-raw button-num 0 row col shift meta ctrl))
+           (t
+            (vtermrs--send-mouse-raw button-num 1 row col shift meta ctrl))))))))
+
+(defun vtermrs--track-mouse-drag (win button-num start-row start-col shift meta ctrl)
+  "Stream live Drag (1002/1003) events via `track-mouse' until button release."
+  (let ((last-row start-row)
+        (last-col start-col)
+        (done nil))
+    (track-mouse
+      (while (not done)
+        (let ((ev (read-event)))
+          (cond
+           ((eq (car-safe ev) 'mouse-movement)
+            (let* ((pos (event-start ev))
+                   (ev-win (posn-window pos))
+                   (area (posn-area pos))
+                   (col-row (posn-col-row pos))
+                   (col (and (consp col-row) (car col-row)))
+                   (row (and (consp col-row) (cdr col-row))))
+              (when (and (eq ev-win win) (null area)
+                         (integerp col) (integerp row)
+                         (or (/= row last-row) (/= col last-col)))
+                (setq last-row row last-col col)
+                (vtermrs--send-mouse-raw button-num 2 row col shift meta ctrl))))
+           ((mouse-event-p ev)
+            (let* ((mods (event-modifiers ev))
+                   (pos (if (and (memq 'drag mods) (consp (event-end ev)))
+                            (event-end ev)
+                          (event-start ev)))
+                   (col-row (and (consp pos) (posn-col-row pos)))
+                   (col (if (and (consp col-row) (integerp (car col-row)))
+                            (car col-row) last-col))
+                   (row (if (and (consp col-row) (integerp (cdr col-row)))
+                            (cdr col-row) last-row)))
+              (when (or (/= row last-row) (/= col last-col))
+                (vtermrs--send-mouse-raw button-num 2 row col shift meta ctrl))
+              (vtermrs--send-mouse-raw button-num 1 row col shift meta ctrl)
+              (setq done t)))
+           (t
+            ;; Non-mouse event (e.g. keyboard): release cleanly and replay event
+            (vtermrs--send-mouse-raw button-num 1 last-row last-col shift meta ctrl)
+            (push ev unread-command-events)
+            (setq done t))))))))
 
 (defun vtermrs-mouse-down (event)
-  "Handle mouse down EVENT.
-Forwards to terminal when mouse tracking is active; otherwise falls back to
-standard Emacs mouse window-focus and drag selection."
+  "Handle mouse down/click EVENT.
+Forwards to terminal (with live drag tracking under 1002/1003) when mouse
+tracking is active in the target window; otherwise falls back to standard
+Emacs mouse window-focus, drag selection, or context menu."
   (interactive "e")
-  (if (vtermrs-mouse-enabled-p)
-      (vtermrs--mouse-event-to-terminal event)
-    (if (memq 'down (event-modifiers event))
-        (mouse-drag-region event)
-      (mouse-set-point event))))
+  (let ((win (vtermrs--mouse-event-window event)))
+    (if (vtermrs--mouse-enabled-for-event-p event)
+        (progn
+          (when (and win (not (eq win (selected-window))))
+            (select-window win))
+          (vtermrs--mouse-event-to-terminal event)
+          (when (and (memq 'down (event-modifiers event))
+                     (not noninteractive))
+            (with-current-buffer (if win (window-buffer win) (current-buffer))
+              (when (vtermrs--mouse-motion-enabled-p)
+                (let* ((pos (event-start event))
+                       (col-row (posn-col-row pos))
+                       (col (and (consp col-row) (car col-row)))
+                       (row (and (consp col-row) (cdr col-row)))
+                       (mods (event-modifiers event)))
+                  (when (and (null (posn-area pos)) (integerp col) (integerp row))
+                    (vtermrs--track-mouse-drag
+                     (or win (selected-window))
+                     (vtermrs--mouse-button-num (event-basic-type event))
+                     row col
+                     (if (memq 'shift mods) t nil)
+                     (if (memq 'meta mods) t nil)
+                     (if (memq 'control mods) t nil))))))))
+      (let ((btn (event-basic-type event)))
+        (cond
+         ((and (eq btn 'mouse-3) (bound-and-true-p context-menu-mode)
+               (fboundp 'context-menu-open))
+          (context-menu-open event))
+         ((memq 'down (event-modifiers event))
+          (mouse-drag-region event))
+         (t
+          (mouse-set-point event)))))))
 
 (defun vtermrs-mouse-drag (event)
   "Handle mouse drag EVENT."
   (interactive "e")
-  (if (vtermrs-mouse-enabled-p)
+  (if (vtermrs--mouse-enabled-for-event-p event)
       (vtermrs--mouse-event-to-terminal event)
     (mouse-set-region event)))
 
 (defun vtermrs-mouse-up (event)
   "Handle mouse up EVENT."
   (interactive "e")
-  (if (vtermrs-mouse-enabled-p)
+  (if (vtermrs--mouse-enabled-for-event-p event)
       (vtermrs--mouse-event-to-terminal event)
     (mouse-set-point event)))
+
+(defun vtermrs--scroll-target-window (event fn arg)
+  "Scroll EVENT's target window (or selected window) via FN with ARG."
+  (let ((win (or (vtermrs--mouse-event-window event) (selected-window))))
+    (when (window-live-p win)
+      (with-selected-window win
+        (ignore-errors (funcall fn arg))))))
 
 (defun vtermrs-wheel-up (event)
   "Handle wheel up EVENT."
   (interactive "e")
-  (if (vtermrs-mouse-enabled-p)
+  (if (vtermrs--mouse-enabled-for-event-p event)
       (vtermrs--mouse-event-to-terminal event)
-    (scroll-down 3)))
+    (vtermrs--scroll-target-window event #'scroll-down 3)))
 
 (defun vtermrs-wheel-down (event)
   "Handle wheel down EVENT."
   (interactive "e")
-  (if (vtermrs-mouse-enabled-p)
+  (if (vtermrs--mouse-enabled-for-event-p event)
       (vtermrs--mouse-event-to-terminal event)
-    (scroll-up 3)))
+    (vtermrs--scroll-target-window event #'scroll-up 3)))
+
+(defun vtermrs-wheel-left (event)
+  "Handle horizontal wheel left EVENT."
+  (interactive "e")
+  (if (vtermrs--mouse-enabled-for-event-p event)
+      (vtermrs--mouse-event-to-terminal event)
+    (vtermrs--scroll-target-window event #'scroll-right 3)))
+
+(defun vtermrs-wheel-right (event)
+  "Handle horizontal wheel right EVENT."
+  (interactive "e")
+  (if (vtermrs--mouse-enabled-for-event-p event)
+      (vtermrs--mouse-event-to-terminal event)
+    (vtermrs--scroll-target-window event #'scroll-left 3)))
 
 ;;; ============================================================
 ;;; Global Hooks
