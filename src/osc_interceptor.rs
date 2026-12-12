@@ -982,6 +982,13 @@ impl OscInterceptor {
                 self.reset_terminal_modes();
                 false
             }
+            // CSI 14 t - XTWINOPS Report window text area size in pixels
+            (b't', false, false, false) if self.csi_params.as_slice() == [14] => {
+                if let Some(ref sender) = self.event_sender {
+                    sender.send(TermEvent::WindowSizeQuery);
+                }
+                true
+            }
             // CSI n + T - Unscroll (restore lines from scrollback)
             (b'T', false, false, false) if self.csi_intermediate.first() == Some(&b'+') => {
                 self.handle_unscroll();
@@ -1701,22 +1708,40 @@ impl OscInterceptor {
             return false;
         }
 
-        match parts[0] {
-            "e" | "E" => {
-                if let Some(cmd_str) = parts.get(1) {
-                    let cmd_parts: Vec<&str> = cmd_str.split(';').collect();
-                    if !cmd_parts.is_empty() {
-                        let command = cmd_parts[0].to_string();
-                        let args: Vec<String> =
-                            cmd_parts[1..].iter().map(|s| s.to_string()).collect();
-
-                        if let Some(ref sender) = self.event_sender {
-                            sender.send(TermEvent::EmacsShellCommand { command, args });
-                            return true;
-                        }
-                    }
+        // Support both semicolon-separated `51;E;cmd;arg1;arg2` and standard
+        // emacs-libvterm `51;Ecmd "arg1" "arg2"` format.
+        if let Some(rest) = payload
+            .strip_prefix("E;")
+            .or_else(|| payload.strip_prefix("e;"))
+        {
+            let cmd_parts: Vec<&str> = rest.split(';').collect();
+            if !cmd_parts.is_empty() && !cmd_parts[0].is_empty() {
+                let command = cmd_parts[0].to_string();
+                let args: Vec<String> = cmd_parts[1..].iter().map(|s| s.to_string()).collect();
+                if let Some(ref sender) = self.event_sender {
+                    sender.send(TermEvent::EmacsShellCommand { command, args });
+                    return true;
                 }
             }
+            return false;
+        }
+        if let Some(rest) = payload
+            .strip_prefix('E')
+            .or_else(|| payload.strip_prefix('e'))
+        {
+            let tokens = Self::parse_osc51_tokens(rest.trim());
+            if !tokens.is_empty() {
+                let command = tokens[0].clone();
+                let args = tokens[1..].to_vec();
+                if let Some(ref sender) = self.event_sender {
+                    sender.send(TermEvent::EmacsShellCommand { command, args });
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        match parts[0] {
             "A" => {
                 if let Some(ref sender) = self.event_sender {
                     sender.send(TermEvent::ShellIntegration(
@@ -2148,22 +2173,74 @@ impl OscInterceptor {
         }
     }
 
+    fn parse_osc51_tokens(input: &str) -> Vec<String> {
+        let mut tokens = Vec::new();
+        let mut current = String::new();
+        let mut in_quotes = false;
+        let mut escape = false;
+        let mut has_token = false;
+
+        for ch in input.chars() {
+            if escape {
+                current.push(ch);
+                escape = false;
+                has_token = true;
+            } else if ch == '\\' && in_quotes {
+                escape = true;
+            } else if ch == '"' {
+                in_quotes = !in_quotes;
+                has_token = true;
+            } else if ch.is_whitespace() && !in_quotes {
+                if has_token {
+                    tokens.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            } else {
+                current.push(ch);
+                has_token = true;
+            }
+        }
+        if has_token {
+            tokens.push(current);
+        }
+        tokens
+    }
+
     fn handle_osc_9(&mut self) -> bool {
         let payload = match std::str::from_utf8(&self.osc_payload) {
             Ok(s) => s,
             Err(_) => return false,
         };
 
-        if let Some(ref sender) = self.event_sender {
-            sender.send(TermEvent::Notification(DesktopNotification {
-                title: None,
-                body: payload.to_string(),
-                urgency: NotificationUrgency::Normal,
-            }));
-            true
-        } else {
-            false
+        let sender = match self.event_sender {
+            Some(ref s) => s,
+            None => return false,
+        };
+
+        // OSC 9;4;<state>[;<progress>] — ConEmu / Windows Terminal / Ghostty progress bar
+        if let Some(rest) = payload.strip_prefix("4;") {
+            let mut parts = rest.split(';');
+            if let Some(state_num) = parts.next().and_then(|s| s.parse::<u32>().ok()) {
+                let pct = parts.next().and_then(|s| s.parse::<u32>().ok());
+                sender.send(TermEvent::Progress(ProgressState::parse(state_num, pct)));
+                return true;
+            }
         }
+
+        // OSC 9;9;<path> — Windows Terminal / ConEmu current working directory
+        if let Some(path) = payload.strip_prefix("9;") {
+            if !path.is_empty() {
+                sender.send(TermEvent::WorkingDirectoryChanged(path.to_string()));
+                return true;
+            }
+        }
+
+        sender.send(TermEvent::Notification(DesktopNotification {
+            title: None,
+            body: payload.to_string(),
+            urgency: NotificationUrgency::Normal,
+        }));
+        true
     }
 
     fn handle_osc_52(&mut self) -> bool {

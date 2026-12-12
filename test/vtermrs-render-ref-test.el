@@ -6835,5 +6835,112 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
       (when (buffer-live-p other-buf) (kill-buffer other-buf))
       (when (buffer-live-p term-buf) (kill-buffer term-buf)))))
 
+;;; 319. Extended Protocol: OSC 51;E Emacs Shell Command (Allowlist Enforced)
+(ert-deftest vtermrs-ref-ext-osc51-emacs-shell-command-allowlist ()
+  "Ref test: OSC 51;E executes allowlisted commands and blocks non-allowlisted commands."
+  (let* ((vtermrs-backend 'libvtermrs)
+         (ran nil)
+         (blocked-ran nil)
+         (vtermrs-eval-cmds (list (list "my-safe-cmd" (lambda (&rest a) (setq ran a))))))
+    (with-temp-buffer
+      (vtermrs-mode)
+      (let ((term (vtermrs--new 8 40 100 nil nil nil nil nil)))
+        (setq vtermrs--term term)
+        (cl-letf (((symbol-function 'evil-cmd) (lambda (&rest _) (setq blocked-ran t))))
+          (let ((inhibit-read-only t))
+            (vtermrs--write-input term "\033]51;Emy-safe-cmd \"arg1\" \"arg2\"\033\\")
+            (vtermrs--write-input term "\033]51;Eevil-cmd \"pwn\"\033\\"))
+          (vtermrs--handle-events (vtermrs--poll-events term)))
+        (should (equal ran '("arg1" "arg2")))
+        (should (null blocked-ran))))))
+
+;;; 320. Extended Protocol: OSC 9;4 Progress Bar & OSC 9;9 Working Directory
+(ert-deftest vtermrs-ref-ext-osc9-4-progress-and-osc9-9-cwd ()
+  "Ref test: OSC 9;4 updates vtermrs--progress + hook, and OSC 9;9 updates default-directory."
+  (let* ((vtermrs-backend 'libvtermrs)
+         (hook-log nil)
+         (vtermrs-progress-hook (list (lambda (st pct) (push (cons st pct) hook-log)))))
+    (with-temp-buffer
+      (vtermrs-mode)
+      (let ((term (vtermrs--new 8 40 100 nil nil nil nil nil)))
+        (setq vtermrs--term term)
+        (let ((inhibit-read-only t))
+          (vtermrs--write-input term "\033]9;4;1;75\033\\")
+          (vtermrs--write-input term "\033]9;9;/tmp\033\\"))
+        (vtermrs--handle-events (vtermrs--poll-events term))
+        (should (equal vtermrs--progress '(normal . 75)))
+        (should (member '(normal . 75) hook-log))
+        (should (equal (directory-file-name default-directory) "/tmp"))
+        ;; Clear progress via state 0
+        (let ((inhibit-read-only t))
+          (vtermrs--write-input term "\033]9;4;0\033\\"))
+        (vtermrs--handle-events (vtermrs--poll-events term))
+        (should (null vtermrs--progress))))))
+
+;;; 321. Extended Protocol: CSI 14 t Window Pixel Size Reply & Coalesced BEL
+(ert-deftest vtermrs-ref-ext-csi-14t-window-size-query-and-coalesced-bell ()
+  "Ref test: CSI 14 t replies with \\033[4;H;Wt and multiple BELs coalesce to one ding."
+  (let ((vtermrs-backend 'libvtermrs)
+        (vtermrs-enable-bell t)
+        (sent nil)
+        (dings 0))
+    (with-temp-buffer
+      (vtermrs-mode)
+      (let ((term (vtermrs--new 8 40 100 nil nil nil nil nil)))
+        (setq vtermrs--term term
+              vtermrs--process 'fake-proc)
+        (cl-letf (((symbol-function 'process-send-string)
+                   (lambda (_p s) (push s sent)))
+                  ((symbol-function 'ding)
+                   (lambda (&rest _) (cl-incf dings))))
+          (let ((inhibit-read-only t))
+            (vtermrs--write-input term "\033[14t\007\007\007\007\007"))
+          (vtermrs--handle-events (vtermrs--poll-events term)))
+        (should (= dings 1))
+        (should (cl-some (lambda (s) (string-match-p "\\`\033\\[4;[0-9]+;[0-9]+t\\'" s)) sent))))))
+
+;;; 322. Extended Protocol: Sixel Image Emits Valid Base64 P6 PPM Payload
+(ert-deftest vtermrs-ref-ext-sixel-emits-valid-ppm-base64 ()
+  "Ref test: Sixel DCS emits (sixel-image w h len ppm-b64) with a valid P6 PPM header."
+  (let ((vtermrs-backend 'libvtermrs))
+    (with-temp-buffer
+      (vtermrs-mode)
+      (let ((term (vtermrs--new 8 40 100 nil nil nil nil nil)))
+        (setq vtermrs--term term)
+        (let ((inhibit-read-only t))
+          (vtermrs--write-input term "\033P0;0;0q\"1;1;2;2#0;2;100;0;0??-??$\033\\"))
+        (let* ((events (vtermrs--poll-events term))
+               (sixel (cl-find-if (lambda (ev) (eq (car-safe ev) 'sixel-image)) events)))
+          (should sixel)
+          (should (> (nth 1 sixel) 0))
+          (should (> (nth 2 sixel) 0))
+          (let* ((b64 (nth 4 sixel))
+                 (ppm (and (stringp b64) (base64-decode-string b64))))
+            (should (stringp ppm))
+            (should (string-prefix-p "P6\n" ppm))))))))
+
+;;; 323. Extended Protocol: OSC 22 Pointer Shape Stack & XTPUSHCOLORS/XTPOPCOLORS
+(ert-deftest vtermrs-ref-ext-osc22-pointer-shape-stack-and-color-stack ()
+  "Ref test: OSC 22 pointer push/pop and color-stack push/pop maintain isolated buffer-local stacks."
+  (with-temp-buffer
+    (vtermrs-mode)
+    ;; Pointer shape stack
+    (vtermrs--handle-events '((pointer-shape-changed "text")
+                              (pointer-shape-push "pointer")
+                              (pointer-shape-push "wait")))
+    (should (equal vtermrs--pointer-shape "wait"))
+    (vtermrs--handle-events '((pointer-shape-pop)))
+    (should (equal vtermrs--pointer-shape "pointer"))
+    (vtermrs--handle-events '((pointer-shape-pop)))
+    (should (equal vtermrs--pointer-shape "text"))
+    ;; Color stack push/pop
+    (vtermrs--handle-color-changed 'palette 1 "#112233")
+    (should (equal (aref vtermrs--custom-palette 1) "#112233"))
+    (vtermrs--handle-events '((color-stack-push nil)))
+    (vtermrs--handle-color-changed 'palette 1 "#aabbcc")
+    (should (equal (aref vtermrs--custom-palette 1) "#aabbcc"))
+    (vtermrs--handle-events '((color-stack-pop 1)))
+    (should (equal (aref vtermrs--custom-palette 1) "#112233"))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

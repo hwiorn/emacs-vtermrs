@@ -561,6 +561,26 @@ to `vtermrs-max-scrollback' in lockstep with its line counter."
   :type 'boolean
   :group 'vtermrs)
 
+(defcustom vtermrs-enable-bell t
+  "When non-nil, ring the Emacs bell (coalesced per batch) on terminal BEL."
+  :type 'boolean
+  :group 'vtermrs)
+
+(defcustom vtermrs-eval-cmds
+  '(("find-file" find-file)
+    ("message" message)
+    ("vterm-clear-scrollback" vtermrs-clear-scrollback))
+  "Allowlist of Emacs commands callable from the shell via OSC 51;E.
+Each entry has the form (NAME FUNCTION), matching `vterm-eval-cmds'."
+  :type '(alist :key-type string :value-type (list function))
+  :group 'vtermrs)
+
+(defvar vtermrs-progress-hook nil
+  "Hook run with (STATE PERCENT) when OSC 9;4 progress updates.")
+
+(defvar vtermrs-termprop-hook nil
+  "Hook run with (NAME VALUE) when a terminal property changes.")
+
 (defcustom vtermrs-frame-rate 144
   "Maximum frame rate for terminal rendering.
 Higher values give smoother updates but use more CPU.
@@ -836,6 +856,21 @@ A cons cell (MIN . MAX) specifying the range of ports to try."
 (defvar-local vtermrs--kitty-images (make-hash-table :test 'equal)
   "Buffer-local hash table of Kitty images by ID (copy-on-write per buffer).
 Each value is a tagged cons cell: `(data . BYTES)' or `(file . PATH)'.")
+
+(defvar-local vtermrs--progress nil
+  "Current OSC 9;4 progress state as `(STATE . PERCENT)', or nil when hidden.")
+
+(defvar-local vtermrs--color-stack nil
+  "Stack of saved palette snapshots for XTPUSHCOLORS / XTPOPCOLORS.")
+
+(defvar-local vtermrs--term-props nil
+  "Alist of terminal properties set via OSC termprop.")
+
+(defvar-local vtermrs--pointer-shape nil
+  "Current OSC 22 pointer shape name.")
+
+(defvar-local vtermrs--pointer-shape-stack nil
+  "Stack of saved OSC 22 pointer shapes.")
 
 (defvar vtermrs--buffer-counter 0
   "Counter for unique buffer names.")
@@ -3226,9 +3261,10 @@ The function receives the URL as its argument.")
 (defun vtermrs--handle-events (events)
   "Handle EVENTS returned from `vtermrs--poll-events'."
   (when (and events (listp events))
-    (dolist (event events)
-      (when (listp event)
-        (pcase (car event)
+    (let ((rang-bell nil))
+      (dolist (event events)
+        (when (listp event)
+          (pcase (car event)
           ('clipboard-set
            (vtermrs--handle-clipboard-set (nth 1 event) (nth 2 event)))
           ('clipboard-query
@@ -3287,7 +3323,108 @@ The function receives the URL as its argument.")
           ('move-screen-to-scrollback
            (vtermrs--handle-move-screen-to-scrollback))
           ('unscroll
-           (vtermrs--handle-unscroll (nth 1 event))))))))
+           (vtermrs--handle-unscroll (nth 1 event)))
+          ('bell
+           (when (and vtermrs-enable-bell (not rang-bell))
+             (setq rang-bell t)
+             (ding)))
+          ('sixel-image
+           (vtermrs--handle-sixel-image (nth 1 event) (nth 2 event) (nth 4 event)))
+          ('window-size-query
+           (vtermrs--handle-window-size-query))
+          ('emacs-shell-command
+           (vtermrs--handle-emacs-shell-command (nth 1 event) (nth 2 event)))
+          ('progress
+           (vtermrs--handle-progress (nth 1 event) (nth 2 event)))
+          ('termprop
+           (vtermrs--handle-termprop (nth 1 event) (nth 2 event)))
+          ('color-stack-push
+           (vtermrs--handle-color-stack-push (nth 1 event)))
+          ('color-stack-pop
+           (vtermrs--handle-color-stack-pop (nth 1 event)))
+          ('pointer-shape-changed
+           (setq vtermrs--pointer-shape (nth 1 event)))
+          ('pointer-shape-push
+           (when (< (length vtermrs--pointer-shape-stack) 32)
+             (push vtermrs--pointer-shape vtermrs--pointer-shape-stack))
+           (setq vtermrs--pointer-shape (nth 1 event)))
+          ('pointer-shape-pop
+           (when vtermrs--pointer-shape-stack
+             (setq vtermrs--pointer-shape (pop vtermrs--pointer-shape-stack))))))))))
+
+(defun vtermrs--handle-window-size-query ()
+  "Reply to CSI 14 t with window text area size in pixels."
+  (when (vtermrs--process-live-p)
+    (let* ((win (or (get-buffer-window (current-buffer) t) (selected-window)))
+           (px-h (if (and (window-live-p win) (display-graphic-p))
+                     (max 1 (window-body-height win t))
+                   (* (max 1 (if (window-live-p win) (window-body-height win) 24)) 16)))
+           (px-w (if (and (window-live-p win) (display-graphic-p))
+                     (max 1 (window-body-width win t))
+                   (* (max 1 (if (window-live-p win) (window-body-width win) 80)) 8))))
+      (process-send-string vtermrs--process (format "\033[4;%d;%dt" px-h px-w)))))
+
+(defun vtermrs--handle-emacs-shell-command (command args)
+  "Execute allowlisted Emacs COMMAND with ARGS from OSC 51;E."
+  (when (stringp command)
+    (let* ((entry (assoc command vtermrs-eval-cmds))
+           (fn (cadr entry)))
+      (when (functionp fn)
+        (condition-case err
+            (apply fn (if (listp args) args nil))
+          (error
+           (message "vtermrs: OSC 51 command %s failed: %s"
+                    command (error-message-string err))))))))
+
+(defun vtermrs--handle-progress (state percent)
+  "Handle OSC 9;4 progress STATE and PERCENT (0..100)."
+  (let ((pct (if (integerp percent) (max 0 (min 100 percent)) 0)))
+    (setq vtermrs--progress (if (eq state 'hidden) nil (cons state pct)))
+    (run-hook-with-args 'vtermrs-progress-hook state pct)))
+
+(defun vtermrs--handle-termprop (name value)
+  "Handle terminal property NAME with VALUE."
+  (when (stringp name)
+    (if value
+        (setf (alist-get name vtermrs--term-props nil nil #'equal) value)
+      (setq vtermrs--term-props (assoc-delete-all name vtermrs--term-props)))
+    (run-hook-with-args 'vtermrs-termprop-hook name value)))
+
+(defun vtermrs--handle-color-stack-push (_colors)
+  "Push current buffer-local color palette snapshot onto `vtermrs--color-stack'."
+  (when (< (length vtermrs--color-stack) 16)
+    (push (and (vectorp vtermrs--custom-palette)
+               (copy-sequence vtermrs--custom-palette))
+          vtermrs--color-stack)))
+
+(defun vtermrs--handle-color-stack-pop (count)
+  "Pop COUNT saved palette snapshots from `vtermrs--color-stack'."
+  (let ((n (max 1 (if (integerp count) count 1)))
+        (popped nil))
+    (dotimes (_ n)
+      (when vtermrs--color-stack
+        (setq popped (pop vtermrs--color-stack))))
+    (when (vectorp popped)
+      (setq vtermrs--custom-palette popped))))
+
+(defun vtermrs--handle-sixel-image (width height ppm-b64)
+  "Render decoded Sixel P6 PPM image in GUI Emacs when inline images are enabled."
+  (when (and vtermrs-enable-inline-images
+             (display-graphic-p)
+             (stringp ppm-b64)
+             (integerp width) (integerp height)
+             (>= width 1) (<= width 4096)
+             (>= height 1) (<= height 4096))
+    (condition-case err
+        (let* ((ppm-bytes (base64-decode-string ppm-b64))
+               (img (create-image ppm-bytes 'pbm t)))
+          (when img
+            (let ((inhibit-read-only t)
+                  (inhibit-modification-hooks t))
+              (insert-image img "[sixel]"))))
+      (error
+       (message "vtermrs: Failed to render Sixel image: %s"
+                (error-message-string err))))))
 
 (defun vtermrs--handle-move-screen-to-scrollback ()
   "Handle CSI 22 J - move current screen content to scrollback.

@@ -1727,6 +1727,26 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                 result_events.push(env.call("list", [env.intern("kitty-keyboard-query")?])?);
             }
             TermEvent::SixelImage(img) => {
+                let w = img.width as usize;
+                let h = img.height as usize;
+                let ppm_b64: Value<'_> = if (1..=4096).contains(&w)
+                    && (1..=4096).contains(&h)
+                    && w.saturating_mul(h) <= 4_000_000
+                    && img.data.len() >= w * h * 4
+                {
+                    let header = format!("P6\n{} {}\n255\n", w, h);
+                    let mut ppm = Vec::with_capacity(header.len() + w * h * 3);
+                    ppm.extend_from_slice(header.as_bytes());
+                    for px in img.data[..w * h * 4].chunks_exact(4) {
+                        ppm.push(px[0]);
+                        ppm.push(px[1]);
+                        ppm.push(px[2]);
+                    }
+                    let encoded = base64_simd::STANDARD.encode_to_string(&ppm);
+                    encoded.as_str().into_lisp(env)?
+                } else {
+                    env.intern("nil")?
+                };
                 result_events.push(env.call(
                     "list",
                     [
@@ -1734,6 +1754,7 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                         (img.width as i64).into_lisp(env)?,
                         (img.height as i64).into_lisp(env)?,
                         (img.data.len() as i64).into_lisp(env)?,
+                        ppm_b64,
                     ],
                 )?);
             }
@@ -1922,6 +1943,54 @@ fn poll_events<'a>(env: &'a Env, term_handle: Value<'a>) -> Result<Value<'a>> {
                     "list",
                     [env.intern("unscroll")?, (*lines as i64).into_lisp(env)?],
                 )?);
+            }
+            TermEvent::Progress(state) => {
+                use crate::osc_interceptor::ProgressState;
+                let (kind, pct) = match state {
+                    ProgressState::Hidden => ("hidden", 0i64),
+                    ProgressState::Normal(p) => ("normal", *p as i64),
+                    ProgressState::Error(p) => ("error", *p as i64),
+                    ProgressState::Indeterminate => ("indeterminate", 0i64),
+                    ProgressState::Paused(p) => ("paused", *p as i64),
+                };
+                result_events.push(env.call(
+                    "list",
+                    [
+                        env.intern("progress")?,
+                        env.intern(kind)?,
+                        pct.into_lisp(env)?,
+                    ],
+                )?);
+            }
+            TermEvent::WorkingDirectoryChanged(path) => {
+                result_events.push(env.call(
+                    "list",
+                    [
+                        env.intern("directory-changed")?,
+                        path.as_str().into_lisp(env)?,
+                    ],
+                )?);
+            }
+            TermEvent::PointerShapeChanged(shape) => {
+                result_events.push(env.call(
+                    "list",
+                    [
+                        env.intern("pointer-shape-changed")?,
+                        shape.as_str().into_lisp(env)?,
+                    ],
+                )?);
+            }
+            TermEvent::PointerShapePush(shape) => {
+                result_events.push(env.call(
+                    "list",
+                    [
+                        env.intern("pointer-shape-push")?,
+                        shape.as_str().into_lisp(env)?,
+                    ],
+                )?);
+            }
+            TermEvent::PointerShapePop => {
+                result_events.push(env.call("list", [env.intern("pointer-shape-pop")?])?);
             }
             _ => {}
         }
