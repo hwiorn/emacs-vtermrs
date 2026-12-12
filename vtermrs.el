@@ -4,7 +4,7 @@
 ;; Version: 0.1.0
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: terminals
-;; URL: https://github.com/hwiorn/emacs-vtermrs
+;; URL: https://github.com/hwiorn/Emacs-VTermRS
 
 ;;; Commentary:
 
@@ -37,7 +37,7 @@
 (defconst vtermrs-module-name "vtermrs-module"
   "Name of the vtermrs dynamic module.")
 
-(defcustom vtermrs-github-repo "hwiorn/emacs-vtermrs"
+(defcustom vtermrs-github-repo "hwiorn/Emacs-VTermRS"
   "GitHub repository (OWNER/REPO) for vtermrs prebuilt releases."
   :type 'string
   :group 'vtermrs)

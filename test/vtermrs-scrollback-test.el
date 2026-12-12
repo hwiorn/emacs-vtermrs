@@ -206,35 +206,35 @@
 
 (ert-deftest vtermrs-release-download-urls-match-ci-assets ()
   "Verify download URLs for macOS, Linux, and Windows match GitHub Actions release asset names."
-  (let ((vtermrs-github-repo "hwiorn/emacs-vtermrs")
+  (let ((vtermrs-github-repo "hwiorn/Emacs-VTermRS")
         (vtermrs-version "0.1.0"))
     ;; macOS aarch64
     (let ((system-type 'darwin)
           (system-configuration "aarch64-apple-darwin"))
       (should (string= (vtermrs--download-url "vtermrs-module")
-                       "https://github.com/hwiorn/emacs-vtermrs/releases/download/v0.1.0/vtermrs-module-macos-aarch64.dylib"))
+                       "https://github.com/hwiorn/Emacs-VTermRS/releases/download/v0.1.0/vtermrs-module-macos-aarch64.dylib"))
       (should (string= (vtermrs--server-download-url)
-                       "https://github.com/hwiorn/emacs-vtermrs/releases/download/v0.1.0/vtermrs-macos-aarch64")))
+                       "https://github.com/hwiorn/Emacs-VTermRS/releases/download/v0.1.0/vtermrs-macos-aarch64")))
     ;; Linux x86_64
     (let ((system-type 'gnu/linux)
           (system-configuration "x86_64-pc-linux-gnu"))
       (should (string= (vtermrs--download-url "vtermrs-module")
-                       "https://github.com/hwiorn/emacs-vtermrs/releases/download/v0.1.0/vtermrs-module-linux-x86_64.so"))
+                       "https://github.com/hwiorn/Emacs-VTermRS/releases/download/v0.1.0/vtermrs-module-linux-x86_64.so"))
       (should (string= (vtermrs--server-download-url)
-                       "https://github.com/hwiorn/emacs-vtermrs/releases/download/v0.1.0/vtermrs-linux-x86_64")))
+                       "https://github.com/hwiorn/Emacs-VTermRS/releases/download/v0.1.0/vtermrs-linux-x86_64")))
     ;; Windows x86_64 (module .dll + server .exe)
     (let ((system-type 'windows-nt)
           (system-configuration "x86_64-w64-mingw32"))
       (should (string= (vtermrs--download-url "vtermrs-module")
-                       "https://github.com/hwiorn/emacs-vtermrs/releases/download/v0.1.0/vtermrs-module-windows-x86_64.dll"))
+                       "https://github.com/hwiorn/Emacs-VTermRS/releases/download/v0.1.0/vtermrs-module-windows-x86_64.dll"))
       (should (string= (vtermrs--server-download-url)
-                       "https://github.com/hwiorn/emacs-vtermrs/releases/download/v0.1.0/vtermrs-windows-x86_64.exe")))
+                       "https://github.com/hwiorn/Emacs-VTermRS/releases/download/v0.1.0/vtermrs-windows-x86_64.exe")))
     ;; "latest" version uses releases/latest/download
     (let ((vtermrs-version "latest")
           (system-type 'darwin)
           (system-configuration "x86_64-apple-darwin"))
       (should (string= (vtermrs--download-url "vtermrs-module")
-                       "https://github.com/hwiorn/emacs-vtermrs/releases/latest/download/vtermrs-module-macos-x86_64.dylib")))))
+                       "https://github.com/hwiorn/Emacs-VTermRS/releases/latest/download/vtermrs-module-macos-x86_64.dylib")))))
 
 (provide 'vtermrs-scrollback-test)
 ;;; vtermrs-scrollback-test.el ends here
