@@ -335,6 +335,7 @@ mod ls_downloads_tests {
 
     #[cfg(feature = "backend-wezterm")]
     #[test]
+    #[ignore = "reads local /Users/gglee/Downloads which blocks on macOS TCC / fails on CI"]
     fn test_wezterm_ls_downloads_actual() {
         let rows = 40;
         let cols = 100;
