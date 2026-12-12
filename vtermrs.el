@@ -811,6 +811,22 @@ A cons cell (MIN . MAX) specifying the range of ports to try."
 (defvar-local vtermrs--last-cursor-point nil
   "Buffer position of the live terminal cursor from the previous render.")
 
+(defvar-local vtermrs--last-size nil
+  "Last `(height . width)' applied to this terminal buffer.")
+
+(defvar-local vtermrs--cursor-shape 'box
+  "Current cursor shape: box, bar, or hbar.")
+
+(defvar-local vtermrs--command-start-marker nil
+  "Marker for the start of the current command.")
+
+(defvar-local vtermrs--mouse-mode nil
+  "Current mouse mode flags as a list of symbols.")
+
+(defvar-local vtermrs--kitty-images (make-hash-table :test 'equal)
+  "Buffer-local hash table of Kitty images by ID (copy-on-write per buffer).
+Each value is a tagged cons cell: `(data . BYTES)' or `(file . PATH)'.")
+
 (defvar vtermrs--buffer-counter 0
   "Counter for unique buffer names.")
 
@@ -1057,14 +1073,10 @@ Returns non-nil if successful."
           (>= (window-end win) (point-max))))))
 
 (defun vtermrs--scroll-to-bottom ()
-  "Scroll windows displaying the current vtermrs buffer back to the live cursor."
+  "Scroll windows displaying the current vtermrs buffer back to the live bottom."
   (unless (bound-and-true-p vtermrs-copy-mode)
     (setq vtermrs--scroll-to-bottom-pending t)
-    (let ((target (if (and (integerp vtermrs--last-cursor-point)
-                           (>= vtermrs--last-cursor-point (point-min))
-                           (<= vtermrs--last-cursor-point (point-max)))
-                      vtermrs--last-cursor-point
-                    (point-max))))
+    (let ((target (point-max)))
       (goto-char target)
       (dolist (win (get-buffer-window-list (current-buffer) nil t))
         (set-window-point win target)
@@ -1079,8 +1091,9 @@ Returns non-nil if successful."
 Moves `selected-window' to PT when `vtermrs--scroll-to-bottom-pending' or
 SELECTED-WAS-AT-BOTTOM is non-nil; preserves scrolled-up viewports otherwise."
   (let ((force-bottom vtermrs--scroll-to-bottom-pending))
-    (setq vtermrs--scroll-to-bottom-pending nil
-          vtermrs--last-cursor-point pt)
+    (setq vtermrs--scroll-to-bottom-pending nil)
+    (when (or force-bottom selected-was-at-bottom (null vtermrs--last-cursor-point))
+      (setq vtermrs--last-cursor-point pt))
     (dolist (win (get-buffer-window-list (current-buffer) nil t))
       (if (eq win (selected-window))
           (when (or force-bottom selected-was-at-bottom)
@@ -1581,6 +1594,8 @@ With prefix ARG, also clear the scrollback buffer."
     (when text
       (cond
        ((bound-and-true-p vtermrs--server-mode)
+        (when vtermrs-scroll-to-bottom-on-input
+          (vtermrs--scroll-to-bottom))
         (vtermrs--server-send-input text))
        (vtermrs--term
         (vtermrs-send-key "<start_paste>")
@@ -3081,9 +3096,6 @@ This bypasses server detection and always uses the Rust module directly."
           (set-process-window-size proc height width))))
     buf))
 
-(defvar-local vtermrs--last-size nil
-  "Last `(height . width)' applied to this terminal buffer.")
-
 (defun vtermrs--resize-to-window ()
   "Resize terminal to current window size if dimensions actually changed."
   (when (or vtermrs--term (bound-and-true-p vtermrs--server-mode))
@@ -3100,9 +3112,9 @@ This bypasses server detection and always uses the Rust module directly."
           (when (and vtermrs--process (process-live-p vtermrs--process))
             (set-process-window-size vtermrs--process height width)
             (vtermrs--set-size vtermrs--term height width)
-            (let ((inhibit-read-only t)
-                  (inhibit-modification-hooks t))
-              (vtermrs--redraw-diff vtermrs--term))))))))
+            (unless (bound-and-true-p vtermrs-copy-mode)
+              (setq vtermrs--render-pending t)
+              (vtermrs--do-render))))))))
 
 (defun vtermrs--window-size-change (frame)
   "Handle window size changes in FRAME."
@@ -3516,9 +3528,6 @@ Uses standard 16-bit XTerm `rgb:RRRR/GGGG/BBBB' format, with deterministic
             ('background (format "\e]11;%s\e\\" color-str))
             ('cursor (format "\e]12;%s\e\\" color-str))))))))
 
-(defvar-local vtermrs--cursor-shape 'box
-  "Current cursor shape: box, bar, or hbar.")
-
 (defun vtermrs--handle-cursor-shape-changed (shape)
   "Handle cursor shape change to SHAPE."
   (setq vtermrs--cursor-shape
@@ -3536,9 +3545,6 @@ MARK is one of: prompt-start, prompt-end, command-start, command-finished.")
 
 (defvar-local vtermrs--prompt-start-marker nil
   "Marker for the start of the current prompt.")
-
-(defvar-local vtermrs--command-start-marker nil
-  "Marker for the start of the current command.")
 
 (defvar-local vtermrs--last-command-exit-code nil
   "Exit code of the last command.")
@@ -3736,10 +3742,6 @@ SOURCE-TYPE is one of: \"inline\" (base64 data), \"file\" (file path),
       (start-process "vtermrs-audio" nil vtermrs-audio-player file-path)
     (message "vtermrs: No audio player found")))
 
-(defvar-local vtermrs--kitty-images (make-hash-table :test 'equal)
-  "Buffer-local hash table of Kitty images by ID (copy-on-write per buffer).
-Each value is a tagged cons cell: `(data . BYTES)' or `(file . PATH)'.")
-
 (defun vtermrs--ensure-kitty-images ()
   "Ensure buffer-local `vtermrs--kitty-images' hash table is isolated per buffer."
   (when (or (not (hash-table-p vtermrs--kitty-images))
@@ -3826,9 +3828,6 @@ If STORE-P is non-nil, store the image data in the hash table."
 ;;; ============================================================
 ;;; Mouse Support
 ;;; ============================================================
-
-(defvar-local vtermrs--mouse-mode nil
-  "Current mouse mode flags as a list of symbols.")
 
 (defun vtermrs-mouse-enabled-p ()
   "Return non-nil if mouse tracking is enabled."

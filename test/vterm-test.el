@@ -2046,8 +2046,8 @@ This tests the elisp logic, not actual redisplay behavior."
                 ((symbol-function 'set-process-window-size) (lambda (_p _h _w) nil))
                 ((symbol-function 'vtermrs--set-size)
                  (lambda (_term _h _w) (cl-incf resize-calls)))
-                ((symbol-function 'vtermrs--redraw-diff)
-                 (lambda (_term) (cl-incf redraw-calls))))
+                ((symbol-function 'vtermrs--do-render)
+                 (lambda () (cl-incf redraw-calls))))
         ;; First call applies initial size
         (vtermrs--resize-to-window)
         (should (= resize-calls 1))

@@ -342,6 +342,29 @@ impl BatchRenderer {
         row as i64 + self.sb_current + 1
     }
 
+    fn is_user_scrolled_up(&self, env: &Env, win: Value<'_>) -> Result<bool> {
+        if !self.initialized || self.alt_screen || self.sb_current <= 0 || !win.is_not_nil() {
+            return Ok(false);
+        }
+        let scroll_pending = env
+            .call(
+                "bound-and-true-p",
+                [env.intern("vtermrs--scroll-to-bottom-pending")?],
+            )
+            .map(|v| v.is_not_nil())
+            .unwrap_or(false);
+        if scroll_pending {
+            return Ok(false);
+        }
+        let saved: i64 = env.call("point", [])?.into_rust()?;
+        let win_start: i64 = env.call("window-start", [win])?.into_rust()?;
+        let win_pt: i64 = env.call("window-point", [win])?.into_rust()?;
+        self.goto_line(env, self.sb_current + 1)?;
+        let screen_start_before: i64 = env.call("point", [])?.into_rust()?;
+        env.call("goto-char", [saved.into_lisp(env)?])?;
+        Ok(win_start < screen_start_before && win_pt < screen_start_before)
+    }
+
     pub fn render_and_flush_with_scrollback(
         &mut self,
         env: &Env,
@@ -357,30 +380,9 @@ impl BatchRenderer {
 
         // Detect if the user is scrolled up reading scrollback so we preserve point
         // and don't yank their viewport back to the bottom on streaming output.
-        let mut user_scrolled_up = false;
-        let mut saved_point: i64 = 1;
-        if self.initialized && !self.alt_screen && self.sb_current > 0 {
-            let scroll_pending = env
-                .call(
-                    "bound-and-true-p",
-                    [env.intern("vtermrs--scroll-to-bottom-pending")?],
-                )
-                .map(|v| v.is_not_nil())
-                .unwrap_or(false);
-            if !scroll_pending {
-                let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
-                if win.is_not_nil() {
-                    saved_point = env.call("point", [])?.into_rust()?;
-                    let win_start: i64 = env.call("window-start", [win])?.into_rust()?;
-                    let win_pt: i64 = env.call("window-point", [win])?.into_rust()?;
-                    self.goto_line(env, self.sb_current + 1)?;
-                    let screen_start_before: i64 = env.call("point", [])?.into_rust()?;
-                    user_scrolled_up =
-                        win_start < screen_start_before && win_pt < screen_start_before;
-                    env.call("goto-char", [saved_point.into_lisp(env)?])?;
-                }
-            }
-        }
+        let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
+        let saved_point: i64 = env.call("point", [])?.into_rust()?;
+        let user_scrolled_up = self.is_user_scrolled_up(env, win)?;
 
         let just_initialized = if !self.initialized {
             self.initialized = true;
@@ -498,13 +500,7 @@ impl BatchRenderer {
             let sb_len = scrollback.len();
 
             let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
-            let mut user_scrolled_up = false;
-            if win.is_not_nil() && self.sb_current > 0 {
-                let win_start: i64 = env.call("window-start", [win])?.into_rust()?;
-                self.goto_line(env, self.sb_current + 1)?;
-                let screen_start_before: i64 = env.call("point", [])?.into_rust()?;
-                user_scrolled_up = win_start < screen_start_before;
-            }
+            let user_scrolled_up = self.is_user_scrolled_up(env, win)?;
 
             let insert_line = self.sb_current + 1;
             self.goto_line(env, insert_line)?;
@@ -641,13 +637,7 @@ impl BatchRenderer {
             // Normal screen update: update damaged visible rows in-place without erasing buffer
             // or touching scrollback (eliminates flicker on Enter / scrolling / full-screen updates).
             let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
-            let mut user_scrolled_up = false;
-            if win.is_not_nil() && self.sb_current > 0 {
-                let win_start: i64 = env.call("window-start", [win])?.into_rust()?;
-                self.goto_line(env, self.sb_current + 1)?;
-                let screen_start_before: i64 = env.call("point", [])?.into_rust()?;
-                user_scrolled_up = win_start < screen_start_before;
-            }
+            let user_scrolled_up = self.is_user_scrolled_up(env, win)?;
 
             let effective_damage = if is_full {
                 DamageRegion {
@@ -2361,6 +2351,10 @@ impl BatchRenderer {
 
         self.check_buffer_empty_desync(env, height)?;
 
+        let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
+        let saved_point: i64 = env.call("point", [])?.into_rust()?;
+        let user_scrolled_up = self.is_user_scrolled_up(env, win)?;
+
         if !self.initialized {
             self.linenum = height;
             self.sb_current = 0;
@@ -2375,7 +2369,12 @@ impl BatchRenderer {
         let changed_rows = self.prerender_diff(backend, damage);
 
         if changed_rows.is_empty() {
-            self.adjust_cursor(env, backend, cursor)?;
+            if user_scrolled_up {
+                let pmax: i64 = env.call("point-max", [])?.into_rust()?;
+                env.call("goto-char", [saved_point.clamp(1, pmax).into_lisp(env)?])?;
+            } else {
+                self.adjust_cursor(env, backend, cursor)?;
+            }
             return Ok(());
         }
 
@@ -2411,7 +2410,12 @@ impl BatchRenderer {
             }
         }
 
-        self.adjust_cursor(env, backend, cursor)?;
+        if user_scrolled_up {
+            let pmax: i64 = env.call("point-max", [])?.into_rust()?;
+            env.call("goto-char", [saved_point.clamp(1, pmax).into_lisp(env)?])?;
+        } else {
+            self.adjust_cursor(env, backend, cursor)?;
+        }
         self.last_cursor = cursor;
 
         Ok(())
@@ -2775,6 +2779,10 @@ impl BatchRenderer {
 
         self.check_buffer_empty_desync(env, height)?;
 
+        let win = env.call("get-buffer-window", [env.call("current-buffer", [])?])?;
+        let saved_point: i64 = env.call("point", [])?.into_rust()?;
+        let user_scrolled_up = self.is_user_scrolled_up(env, win)?;
+
         if !self.initialized {
             self.linenum = height;
             self.sb_current = 0;
@@ -2906,7 +2914,12 @@ impl BatchRenderer {
             self.prev_rows[row as usize] = Some(new_hash);
         }
 
-        self.adjust_cursor(env, backend, cursor)?;
+        if user_scrolled_up {
+            let pmax: i64 = env.call("point-max", [])?.into_rust()?;
+            env.call("goto-char", [saved_point.clamp(1, pmax).into_lisp(env)?])?;
+        } else {
+            self.adjust_cursor(env, backend, cursor)?;
+        }
         self.last_cursor = cursor;
 
         Ok(())

@@ -6285,9 +6285,9 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
               (set-window-start win (point-min) t)
               (set-window-point win (point-min))
               (should (= (window-point win) (point-min)))
-              ;; Pressing Return must snap selected-window back to live bottom cursor
+              ;; Pressing Return must snap selected-window back to live bottom
               (vtermrs-send-return)
-              (should (= (window-point win) bottom-pt))
+              (should (>= (window-point win) bottom-pt))
               ;; Subsequent render with new output keeps selected-window at the new cursor
               (let ((inhibit-read-only t))
                 (vtermrs--write-input term "\r\nNEXT_PROMPT> ")
@@ -6302,6 +6302,119 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
                 (set-window-point win (point-min))
                 (vtermrs-send-return)
                 (should (= (window-point win) (point-min)))))))
+      (when (buffer-live-p buf)
+        (kill-buffer buf)))))
+
+;;; 305. Scroll-Up Preservation & Input Snap-Back Across All 3 Render Methods
+(ert-deftest vtermrs-ref-scroll-to-bottom-on-input-all-3-render-methods ()
+  "Ref test: normal, row-diff, and char-diff all preserve scroll-up on output and snap back on input."
+  (dolist (method '(normal row-diff char-diff))
+    (let ((vtermrs-backend 'libvtermrs)
+          (vtermrs-render-method method)
+          (vtermrs-scroll-to-bottom-on-input t)
+          (vtermrs-enable-frame-coalescing nil)
+          (buf (generate-new-buffer (format " *vtermrs-ref-scroll-%s*" method))))
+      (unwind-protect
+          (save-window-excursion
+            (switch-to-buffer buf)
+            (vtermrs-mode)
+            (let ((term (vtermrs--new 6 40 200 nil nil nil nil nil))
+                  (win (selected-window)))
+              (setq vtermrs--term term)
+              (let ((inhibit-read-only t))
+                (dotimes (i 50)
+                  (vtermrs--write-input term (format "M_%s_L_%02d\r\n" method i)))
+                (vtermrs--write-input term "P1> ")
+                (vtermrs--update term))
+              (setq vtermrs--render-pending t)
+              (vtermrs--do-render)
+              (let ((pt1 vtermrs--last-cursor-point))
+                (should (integerp pt1))
+                (should (> pt1 300))
+                ;; Scroll up into scrollback
+                (set-window-start win (point-min) t)
+                (set-window-point win (point-min))
+                ;; Background output arrives WITHOUT key input -> stays scrolled up
+                (let ((inhibit-read-only t))
+                  (vtermrs--write-input term "\r\nBG_OUT\r\nP2> ")
+                  (vtermrs--update term))
+                (setq vtermrs--render-pending t)
+                (vtermrs--do-render)
+                (should (= (window-point win) (point-min)))
+                ;; Now user presses Return -> snaps back to bottom cursor
+                (vtermrs-send-return)
+                (let ((inhibit-read-only t))
+                  (vtermrs--write-input term "\r\nP3> ")
+                  (vtermrs--update term))
+                (setq vtermrs--render-pending t)
+                (vtermrs--do-render)
+                (should (= (window-point win) vtermrs--last-cursor-point))
+                (should (> (window-point win) pt1)))))
+        (when (buffer-live-p buf)
+          (kill-buffer buf))))))
+
+;;; 306. Resize Respects vtermrs-render-method and vtermrs-copy-mode
+(ert-deftest vtermrs-ref-resize-to-window-respects-render-method-and-copy-mode ()
+  "Ref test: vtermrs--resize-to-window respects normal render method (no overlays) and skips redraw in copy-mode."
+  (let ((vtermrs-backend 'libvtermrs)
+        (vtermrs-render-method 'normal)
+        (vtermrs-enable-frame-coalescing nil)
+        (buf (generate-new-buffer " *vtermrs-ref-resize-method*")))
+    (unwind-protect
+        (save-window-excursion
+          (switch-to-buffer buf)
+          (vtermrs-mode)
+          (let ((term (vtermrs--new 6 40 100 nil nil nil nil nil)))
+            (setq vtermrs--term term
+                  vtermrs--last-size '(1 . 1))
+            (let ((inhibit-read-only t))
+              (vtermrs--write-input term "\033[31mRED_RESIZE\033[0m")
+              (vtermrs--update term))
+            (cl-letf (((symbol-function 'process-live-p) (lambda (_) t))
+                      ((symbol-function 'set-process-window-size) (lambda (&rest _) nil)))
+              (setq vtermrs--process 'fake-proc)
+              ;; 1. Normal mode resize must NOT call redraw-diff (zero overlays created)
+              (vtermrs--resize-to-window)
+              (should (string-match-p "RED_RESIZE" (buffer-string)))
+              (should (= (length (overlays-in (point-min) (point-max))) 0))
+              ;; 2. In copy-mode, resize must NOT overwrite frozen buffer text
+              (vtermrs-copy-mode 1)
+              (let ((inhibit-read-only t))
+                (erase-buffer)
+                (insert "FROZEN_COPY_TEXT"))
+              (setq vtermrs--last-size '(2 . 2))
+              (vtermrs--resize-to-window)
+              (should (equal (buffer-string) "FROZEN_COPY_TEXT")))))
+      (when (buffer-live-p buf)
+        (kill-buffer buf)))))
+
+;;; 307. Server Mode Yank Scrolls Back to Bottom on Input
+(ert-deftest vtermrs-ref-server-mode-yank-scrolls-to-bottom-on-input ()
+  "Ref test: vtermrs-yank in Server mode snaps selected-window back to bottom when scrolled up."
+  (let ((vtermrs-scroll-to-bottom-on-input t)
+        (kill-ring '("hello-paste"))
+        (sent nil)
+        (buf (generate-new-buffer " *vtermrs-ref-srv-yank*")))
+    (unwind-protect
+        (save-window-excursion
+          (switch-to-buffer buf)
+          (vtermrs-mode)
+          (setq vtermrs--server-mode t)
+          (let ((inhibit-read-only t)
+                (win (selected-window)))
+            (dotimes (i 40)
+              (insert (format "SRV_LINE_%02d\n" i)))
+            (insert "SRV_PROMPT> ")
+            (setq vtermrs--last-cursor-point (point))
+            (set-window-start win (point-min) t)
+            (set-window-point win (point-min))
+            (should (= (window-point win) (point-min)))
+            (cl-letf (((symbol-function 'vtermrs--server-send-input)
+                       (lambda (txt) (setq sent txt))))
+              (vtermrs-yank)
+              (should (equal sent "hello-paste"))
+              (should (= (window-point win) vtermrs--last-cursor-point))
+              (should vtermrs--scroll-to-bottom-pending))))
       (when (buffer-live-p buf)
         (kill-buffer buf)))))
 
