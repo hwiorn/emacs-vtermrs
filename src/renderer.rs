@@ -342,6 +342,63 @@ impl BatchRenderer {
         row as i64 + self.sb_current + 1
     }
 
+    fn is_cursor_hidden(env: &Env) -> bool {
+        let sym = match env.intern("vtermrs--cursor-visible") {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        let bound = env
+            .call("boundp", [sym])
+            .map(|v| v.is_not_nil())
+            .unwrap_or(false);
+        if !bound {
+            return false;
+        }
+        env.call("symbol-value", [sym])
+            .map(|v| !v.is_not_nil())
+            .unwrap_or(false)
+    }
+
+    fn is_buffer_scrollback_desynced(&self, env: &Env) -> Result<bool> {
+        if !self.initialized || self.alt_screen || self.sb_current <= 0 {
+            return Ok(false);
+        }
+        let saved: i64 = env.call("point", [])?.into_rust()?;
+        let pmin = env.call("point-min", [])?;
+        env.call("goto-char", [pmin])?;
+        let rem: i64 = env
+            .call("forward-line", [self.sb_current.into_lisp(env)?])?
+            .into_rust()?;
+        env.call("goto-char", [saved.into_lisp(env)?])?;
+        Ok(rem > 0)
+    }
+
+    fn park_cursor_or_adjust(
+        &mut self,
+        env: &Env,
+        backend: &dyn VtBackend,
+        cursor: CursorPos,
+        user_scrolled_up: bool,
+        saved_point: i64,
+    ) -> Result<()> {
+        if user_scrolled_up {
+            let pmax: i64 = env.call("point-max", [])?.into_rust()?;
+            env.call("goto-char", [saved_point.clamp(1, pmax).into_lisp(env)?])?;
+        } else if Self::is_cursor_hidden(env) {
+            if self.alt_screen {
+                // Pin to point-min (1) in alt-screen when cursor is hidden (e.g. htop)
+                // so line-length changes never drift point or trigger smooth-cursor animations.
+                env.call("goto-char", [1_i64.into_lisp(env)?])?;
+            } else {
+                let pmax: i64 = env.call("point-max", [])?.into_rust()?;
+                env.call("goto-char", [saved_point.clamp(1, pmax).into_lisp(env)?])?;
+            }
+        } else {
+            self.adjust_cursor(env, backend, cursor)?;
+        }
+        Ok(())
+    }
+
     fn is_user_scrolled_up(&self, env: &Env, win: Value<'_>) -> Result<bool> {
         if !self.initialized || self.alt_screen || self.sb_current <= 0 || !win.is_not_nil() {
             return Ok(false);
@@ -425,12 +482,7 @@ impl BatchRenderer {
                 )?;
             }
         }
-        if user_scrolled_up {
-            let pmax: i64 = env.call("point-max", [])?.into_rust()?;
-            env.call("goto-char", [saved_point.clamp(1, pmax).into_lisp(env)?])?;
-        } else {
-            self.adjust_cursor(env, backend, cursor)?;
-        }
+        self.park_cursor_or_adjust(env, backend, cursor, user_scrolled_up, saved_point)?;
         self.last_cursor = cursor;
 
         Ok(())
@@ -455,6 +507,7 @@ impl BatchRenderer {
         }
 
         if self.needs_full_rebuild
+            || self.is_buffer_scrollback_desynced(env)?
             || (self.sb_pending == 0 && self.sb_current != scrollback.len() as i64)
         {
             let sb_len = scrollback.len();
@@ -596,7 +649,10 @@ impl BatchRenderer {
             } else {
                 self.refresh_damaged_rows_text_property(env, backend, damage, cols)?;
             }
-        } else if self.needs_full_rebuild || self.sb_current != scrollback.len() as i64 {
+        } else if self.needs_full_rebuild
+            || self.is_buffer_scrollback_desynced(env)?
+            || self.sb_current != scrollback.len() as i64
+        {
             // Structural rebuild only (initial scrollback, alt-screen exit, resize, or clear).
             let sb_len = scrollback.len();
 
@@ -2369,12 +2425,7 @@ impl BatchRenderer {
         let changed_rows = self.prerender_diff(backend, damage);
 
         if changed_rows.is_empty() {
-            if user_scrolled_up {
-                let pmax: i64 = env.call("point-max", [])?.into_rust()?;
-                env.call("goto-char", [saved_point.clamp(1, pmax).into_lisp(env)?])?;
-            } else {
-                self.adjust_cursor(env, backend, cursor)?;
-            }
+            self.park_cursor_or_adjust(env, backend, cursor, user_scrolled_up, saved_point)?;
             return Ok(());
         }
 
@@ -2410,12 +2461,7 @@ impl BatchRenderer {
             }
         }
 
-        if user_scrolled_up {
-            let pmax: i64 = env.call("point-max", [])?.into_rust()?;
-            env.call("goto-char", [saved_point.clamp(1, pmax).into_lisp(env)?])?;
-        } else {
-            self.adjust_cursor(env, backend, cursor)?;
-        }
+        self.park_cursor_or_adjust(env, backend, cursor, user_scrolled_up, saved_point)?;
         self.last_cursor = cursor;
 
         Ok(())
@@ -2914,12 +2960,7 @@ impl BatchRenderer {
             self.prev_rows[row as usize] = Some(new_hash);
         }
 
-        if user_scrolled_up {
-            let pmax: i64 = env.call("point-max", [])?.into_rust()?;
-            env.call("goto-char", [saved_point.clamp(1, pmax).into_lisp(env)?])?;
-        } else {
-            self.adjust_cursor(env, backend, cursor)?;
-        }
+        self.park_cursor_or_adjust(env, backend, cursor, user_scrolled_up, saved_point)?;
         self.last_cursor = cursor;
 
         Ok(())

@@ -6418,5 +6418,132 @@ Returns a plist (:text :rows :faces) captured from the live Emacs buffer."
       (when (buffer-live-p buf)
         (kill-buffer buf)))))
 
+;;; 308. Large `find` Output (>3000 lines) + Enter/Backspace Never Jumps to Top or Freezes
+(ert-deftest vtermrs-ref-large-find-scrollback-enter-no-jump-to-top-or-freeze ()
+  "Ref test: >3000 scrollback lines + Return/Backspace stays at bottom and keeps rendering."
+  (let ((vtermrs-backend 'libvtermrs)
+        (vtermrs-render-method 'normal)
+        (vtermrs-max-scrollback 5000)
+        (vtermrs-enable-virtual-scrollback nil)
+        (vtermrs-scroll-to-bottom-on-input t)
+        (vtermrs-enable-frame-coalescing nil)
+        (buf (generate-new-buffer " *vtermrs-ref-find-3500*")))
+    (unwind-protect
+        (save-window-excursion
+          (switch-to-buffer buf)
+          (vtermrs-mode)
+          (let ((term (vtermrs--new 8 40 5000 nil nil nil nil nil))
+                (win (selected-window)))
+            (setq vtermrs--term term)
+            ;; Simulate `find` emitting 3500 lines (> old 3000 virtual-scrollback trim limit)
+            (let ((chunk (mapconcat (lambda (i) (format "find/path/file_%04d.txt\r\n" i))
+                                    (number-sequence 0 3499) "")))
+              (let ((inhibit-read-only t))
+                (vtermrs--write-input term chunk)
+                (vtermrs--write-input term "FIND_DONE> ")
+                (vtermrs--update term)))
+            (setq vtermrs--render-pending t)
+            (vtermrs--do-render)
+            ;; Must NOT have secretly trimmed buffer behind Rust's back
+            (should (= vtermrs--sb-window-start 0))
+            (should (> (window-point win) 50000))
+            ;; Simulate pressing Return and Backspace then receiving new prompt
+            (vtermrs-send-return)
+            (vtermrs-send-key "DEL")
+            (let ((inhibit-read-only t))
+              (vtermrs--write-input term "\r\nAFTER_ENTER_OK> ")
+              (vtermrs--update term))
+            (setq vtermrs--render-pending t)
+            (vtermrs--do-render)
+            ;; Must stay at bottom (never teleported to point-min) and render new prompt
+            (should (> (window-point win) 50000))
+            (should (string-match-p "AFTER_ENTER_OK>"
+                                    (buffer-substring-no-properties
+                                     (max (point-min) (- (point-max) 200))
+                                     (point-max))))))
+      (when (buffer-live-p buf)
+        (kill-buffer buf)))))
+
+;;; 309. Defense-in-Depth: External Top-Line Deletion Auto-Recovers Scrollback Sync
+(ert-deftest vtermrs-ref-external-buffer-trim-auto-recovers-scrollback ()
+  "Ref test: If Emacs buffer lines are externally trimmed below sb_current, Rust auto-recovers."
+  (let ((vtermrs-backend 'libvtermrs)
+        (vtermrs-render-method 'normal)
+        (vtermrs-enable-frame-coalescing nil)
+        (buf (generate-new-buffer " *vtermrs-ref-trim-recover*")))
+    (unwind-protect
+        (save-window-excursion
+          (switch-to-buffer buf)
+          (vtermrs-mode)
+          (let ((term (vtermrs--new 6 40 200 nil nil nil nil nil)))
+            (setq vtermrs--term term)
+            (let ((inhibit-read-only t))
+              (dotimes (i 60)
+                (vtermrs--write-input term (format "SB_%02d\r\n" i)))
+              (vtermrs--write-input term "BEFORE> ")
+              (vtermrs--update term))
+            (setq vtermrs--render-pending t)
+            (vtermrs--do-render)
+            ;; Simulate external trim deleting 30 lines from top behind Rust's back
+            (vtermrs--trim-old-lines 30)
+            ;; Next render must detect desync and rebuild cleanly instead of corrupting EOF
+            (let ((inhibit-read-only t))
+              (vtermrs--write-input term "\r\nRECOVERED_OK> ")
+              (vtermrs--update term))
+            (setq vtermrs--render-pending t)
+            (vtermrs--do-render)
+            (should (string-match-p "RECOVERED_OK>"
+                                    (buffer-substring-no-properties
+                                     (max (point-min) (- (point-max) 200))
+                                     (point-max))))))
+      (when (buffer-live-p buf)
+        (kill-buffer buf)))))
+
+;;; 310. Alternate Screen + Hidden Cursor (htop) Keeps Emacs Point Stationary (No Animation Bounce)
+(ert-deftest vtermrs-ref-alt-screen-hidden-cursor-htop-no-point-bounce ()
+  "Ref test: Under ?1049h + ?25l (htop), redraws with moving VT cursor keep Emacs point/window-point stationary."
+  (dolist (method '(normal row-diff char-diff))
+    (let ((vtermrs-backend 'libvtermrs)
+          (vtermrs-render-method method)
+          (vtermrs-enable-frame-coalescing nil)
+          (buf (generate-new-buffer (format " *vtermrs-ref-htop-%s*" method))))
+      (unwind-protect
+          (save-window-excursion
+            (switch-to-buffer buf)
+            (vtermrs-mode)
+            (let ((term (vtermrs--new 6 40 100 nil nil nil nil nil))
+                  (win (selected-window)))
+              (setq vtermrs--term term)
+              ;; Enter alt-screen + hide cursor (htop startup, real filter pipeline)
+              (let ((inhibit-read-only t))
+                (vtermrs--write-input term "\033[?1049h\033[?25l\033[1;1HCPU [|||   10%]\033[3;1HPID  USER"))
+              (setq vtermrs--render-pending t)
+              (vtermrs--do-render)
+              (should (null vtermrs--cursor-visible))
+              (should (null cursor-type))
+              (let ((pinned-pt (point))
+                    (pinned-wpt (window-point win)))
+                (should (= pinned-pt 1))
+                ;; 4 subsequent htop refresh ticks moving hidden VT cursor all over the screen
+                (dolist (tick '("\033[1;1HCPU [||||| 42%]\033[5;25HF10Quit"
+                                "\033[2;1HMem [||    20%]\033[4;10H1234 timlee"
+                                "\033[1;1HCPU [||    18%]\033[6;30HFooter"
+                                "\033[3;1HPID  USER  CMD \033[1;15HLoad"))
+                  (let ((inhibit-read-only t))
+                    (vtermrs--write-input term tick))
+                  (setq vtermrs--render-pending t)
+                  (vtermrs--do-render)
+                  (should (= (point) pinned-pt))
+                  (should (= (window-point win) pinned-wpt))))
+              ;; Exit htop: show cursor + leave alt-screen -> cursor tracking resumes
+              (let ((inhibit-read-only t))
+                (vtermrs--write-input term "\033[?25h\033[?1049lBACK_TO_SHELL> "))
+              (setq vtermrs--render-pending t)
+              (vtermrs--do-render)
+              (should vtermrs--cursor-visible)
+              (should cursor-type)))
+        (when (buffer-live-p buf)
+          (kill-buffer buf))))))
+
 (provide 'vtermrs-render-ref-test)
 ;;; vtermrs-render-ref-test.el ends here

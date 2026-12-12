@@ -554,6 +554,13 @@ returns the viewport to the active prompt."
   :type 'boolean
   :group 'vtermrs)
 
+(defcustom vtermrs-enable-virtual-scrollback nil
+  "When non-nil, enable experimental Elisp-side virtual scrollback windowing.
+Disabled by default because the Rust renderer already bounds scrollback
+to `vtermrs-max-scrollback' in lockstep with its line counter."
+  :type 'boolean
+  :group 'vtermrs)
+
 (defcustom vtermrs-frame-rate 144
   "Maximum frame rate for terminal rendering.
 Higher values give smoother updates but use more CPU.
@@ -817,6 +824,9 @@ A cons cell (MIN . MAX) specifying the range of ports to try."
 (defvar-local vtermrs--cursor-shape 'box
   "Current cursor shape: box, bar, or hbar.")
 
+(defvar-local vtermrs--cursor-visible t
+  "Non-nil when the terminal cursor is visible (DECTCEM ?25h/?25l).")
+
 (defvar-local vtermrs--command-start-marker nil
   "Marker for the start of the current command.")
 
@@ -1015,11 +1025,15 @@ Returns non-nil if successful."
                         (overlay-put ov 'face face)
                         (overlay-put ov 'vtermrs t)))))))))
           (setq vtermrs--sb-window-start start)
-          (setq vtermrs--sb-window-limit (min sb-len (+ vtermrs--sb-window-limit (length lines)))))
-        (let ((win (get-buffer-window (current-buffer))))
-          (when win
-            (set-window-start win (point-min))
-            (set-window-point win (point-min)))))))
+          (setq vtermrs--sb-window-limit (min sb-len (+ vtermrs--sb-window-limit (length lines))))
+          ;; Keep viewport anchored at newly prepended lines only when user
+          ;; is actually browsing the top of scrollback (never jump on input).
+          (let ((win (get-buffer-window (current-buffer))))
+            (when (and win
+                       (not vtermrs--scroll-to-bottom-pending)
+                       (<= (line-number-at-pos (window-start win)) vtermrs--sb-scroll-guard))
+              (set-window-start win (point-min))
+              (set-window-point win (point-min))))))))
 
 
 
@@ -1058,7 +1072,8 @@ Returns non-nil if successful."
 
 (defun vtermrs--on-window-scroll (_win _start)
   "Handle window scroll to trigger lazy load/trim."
-  (vtermrs--maybe-trigger-virtual-scroll))
+  (when vtermrs-enable-virtual-scrollback
+    (vtermrs--maybe-trigger-virtual-scroll)))
 
 (defun vtermrs--window-at-bottom-p (win)
   "Return non-nil if WIN is currently following the live cursor/bottom."
@@ -1074,7 +1089,8 @@ Returns non-nil if successful."
 
 (defun vtermrs--scroll-to-bottom ()
   "Scroll windows displaying the current vtermrs buffer back to the live bottom."
-  (unless (bound-and-true-p vtermrs-copy-mode)
+  (when (and (not (bound-and-true-p vtermrs-copy-mode))
+             vtermrs--cursor-visible)
     (setq vtermrs--scroll-to-bottom-pending t)
     (let ((target (point-max)))
       (goto-char target)
@@ -1089,20 +1105,24 @@ Returns non-nil if successful."
 (defun vtermrs--sync-windows-to-cursor (pt &optional selected-was-at-bottom)
   "Sync windows displaying the current vtermrs buffer to cursor position PT.
 Moves `selected-window' to PT when `vtermrs--scroll-to-bottom-pending' or
-SELECTED-WAS-AT-BOTTOM is non-nil; preserves scrolled-up viewports otherwise."
+SELECTED-WAS-AT-BOTTOM is non-nil; preserves scrolled-up viewports otherwise.
+When the terminal cursor is hidden (DECTCEM ?25l, e.g. htop), keeps window
+points stationary unless `vtermrs--scroll-to-bottom-pending' was requested."
   (let ((force-bottom vtermrs--scroll-to-bottom-pending))
     (setq vtermrs--scroll-to-bottom-pending nil)
-    (when (or force-bottom selected-was-at-bottom (null vtermrs--last-cursor-point))
+    (when (and vtermrs--cursor-visible
+               (or force-bottom selected-was-at-bottom (null vtermrs--last-cursor-point)))
       (setq vtermrs--last-cursor-point pt))
-    (dolist (win (get-buffer-window-list (current-buffer) nil t))
-      (if (eq win (selected-window))
-          (when (or force-bottom selected-was-at-bottom)
-            (set-window-point win pt)
-            (when (and force-bottom (not (pos-visible-in-window-p pt win)))
-              (ignore-errors
-                (with-selected-window win
-                  (recenter -1)))))
-        (set-window-point win pt)))))
+    (when (or vtermrs--cursor-visible force-bottom)
+      (dolist (win (get-buffer-window-list (current-buffer) nil t))
+        (if (eq win (selected-window))
+            (when (or force-bottom selected-was-at-bottom)
+              (set-window-point win pt)
+              (when (and force-bottom (not (pos-visible-in-window-p pt win)))
+                (ignore-errors
+                  (with-selected-window win
+                    (recenter -1)))))
+          (set-window-point win pt))))))
 
 (defun vtermrs--do-render ()
   "Execute pending render."
@@ -1151,7 +1171,8 @@ SELECTED-WAS-AT-BOTTOM is non-nil; preserves scrolled-up viewports otherwise."
                                  (when (buffer-live-p buf)
                                    (with-current-buffer buf
                                      (vtermrs--do-render))))))))))
-    (vtermrs--maybe-trigger-virtual-scroll)))
+    (when vtermrs-enable-virtual-scrollback
+      (vtermrs--maybe-trigger-virtual-scroll))))
 
 (defun vtermrs--schedule-render ()
   "Schedule a render with frame coalescing."
@@ -3306,6 +3327,7 @@ Sends the clipboard content back to the terminal."
 
 (defun vtermrs--handle-cursor-visibility (visible)
   "Handle DECTCEM (?25h/?25l) cursor visibility change."
+  (setq vtermrs--cursor-visible (if visible t nil))
   (setq-local cursor-type (if visible vtermrs--cursor-shape nil)))
 
 (defun vtermrs--handle-notification (title body)
